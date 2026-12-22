@@ -718,7 +718,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert payment_application_count(checkout.order_id) == 1
   end
 
-  test "a download archived during hosted checkout remains recoverable after the last retry" do
+  test "a download archived during hosted checkout survives a transient failure after snoozing" do
     {variant_id, _, _} = published_variant_with_admin!("ZAR", :digital)
     link = create_digital_link_for_variant!(variant_id)
     create_pricing_rules!("ZA", "WC", "ZAR")
@@ -749,21 +749,50 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert [job] = grant_jobs(%{"order_id" => checkout.order_id})
     assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} = IssueGrantsForPaidOrderWorker.perform(job)
 
-    last =
+    waiting =
       job
       |> Ecto.Changeset.change(
         state: "executing",
-        attempt: job.max_attempts,
+        attempt: 2,
         attempted_at: DateTime.utc_now()
       )
       |> Repo.update!()
 
-    assert {:snooze, 3600} = IssueGrantsForPaidOrderWorker.perform(last)
-    assert :ok = Oban.Engine.snooze_job(%{Oban.config() | repo: Repo}, last, 3600)
-    scheduled = Repo.get!(Oban.Job, last.id)
+    assert {:snooze, 3600} =
+             IssueGrantsForPaidOrderWorker.perform(%{waiting | attempt: waiting.max_attempts})
+
+    assert {:snooze, 3600} = IssueGrantsForPaidOrderWorker.perform(waiting)
+    assert :ok = Oban.Engine.snooze_job(%{Oban.config() | repo: Repo}, waiting, 3600)
+    scheduled = Repo.get!(Oban.Job, waiting.id)
     assert scheduled.state == "scheduled"
     assert scheduled.meta["snoozed"] == 1
-    assert scheduled.attempt < scheduled.max_attempts
+    # A failed execution after the snooze must still have a retry available.
+    next =
+      scheduled
+      |> Ecto.Changeset.change(
+        state: "executing",
+        attempt: scheduled.attempt + 1,
+        attempted_at: DateTime.utc_now()
+      )
+      |> Repo.update!()
+
+    assert next.attempt < next.max_attempts
+
+    failure = %{
+      kind: :error,
+      reason: RuntimeError.exception("temporary lookup failure"),
+      stacktrace: []
+    }
+
+    assert :ok =
+             Oban.Engine.error_job(
+               %{Oban.config() | repo: Repo},
+               %{next | unsaved_error: failure},
+               1
+             )
+
+    retry = Repo.get!(Oban.Job, next.id)
+    assert retry.state == "retryable"
     {:ok, query} = DownloadGrantIndexQuery.new(%{})
     assert {:ok, []} = DigitalFacade.list_download_grants_for_user(user, query)
 
@@ -771,8 +800,8 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     |> Ash.Changeset.for_update(:update, %{status: :active}, context: %{system?: true})
     |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
 
-    assert :ok = IssueGrantsForPaidOrderWorker.perform(last)
-    assert :ok = IssueGrantsForPaidOrderWorker.perform(last)
+    assert :ok = IssueGrantsForPaidOrderWorker.perform(retry)
+    assert :ok = IssueGrantsForPaidOrderWorker.perform(retry)
     assert {:ok, [grant]} = DigitalFacade.list_download_grants_for_user(user, query)
     assert grant.digital_asset_id == link.digital_asset_id
     assert payment_application_count(checkout.order_id) == 1

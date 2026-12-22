@@ -163,13 +163,19 @@ defmodule Store.Digital.Facade do
            }}
           | {:error, term()}
   def ensure_paid_order_download_grants_for_system(order_id) when is_binary(order_id) do
-    with {:ok, order} <- fetch_order(order_id),
+    Repo.transact(fn -> issue_paid_order_grants(order_id) end)
+  end
+
+  defp issue_paid_order_grants(order_id) do
+    with {:ok, order} <- fetch_order(order_id, :lock),
          :ok <- ensure_order_state_paid(order),
          :ok <- ensure_order_has_user(order),
          {:ok, line_items} <- fetch_order_line_items(order_id),
          {:ok, plan} <- resolve_grant_plan(line_items),
-         :ok <- ensure_digital_lines_have_assets(line_items, plan),
-         {:ok, processed_count} <- persist_grants(order, plan) do
+         {:ok, refunds} <- succeeded_refunds(order_id),
+         {eligible_lines, eligible_plan} = eligible_grants(order, line_items, plan, refunds),
+         :ok <- ensure_digital_lines_have_assets(eligible_lines, eligible_plan),
+         {:ok, processed_count} <- persist_grants(order, eligible_plan) do
       {:ok,
        %{
          order_id: order_id,
@@ -223,94 +229,78 @@ defmodule Store.Digital.Facade do
           {:ok, %{policy: RevocationPolicy.t(), revoked_count: non_neg_integer()}}
           | {:error, term()}
   def apply_refund_revocation_for_system(%Refund{} = refund) do
-    with {:ok, order} <- fetch_order(refund.order_id),
-         policy <- RevocationPolicy.current(),
-         {:ok, revoked_count} <- apply_revocation_by_policy(policy, refund, order) do
-      {:ok, %{policy: policy, revoked_count: revoked_count}}
+    # Share the order lock with issuance so a concurrent refund cannot miss a new grant.
+    Repo.transact(fn ->
+      policy = RevocationPolicy.current()
+
+      with {:ok, order} <- fetch_order(refund.order_id, :lock),
+           {:ok, values} <- refund_values(policy, refund, order),
+           scope = revocation_scope(policy, refund, order, values),
+           {:ok, count} <- revoke_scope(scope, order.id, refund.id) do
+        {:ok, %{policy: policy, revoked_count: count}}
+      end
+    end)
+  end
+
+  defp succeeded_refunds(order_id) do
+    Refund
+    |> Ash.Query.filter(expr(order_id == ^order_id and state == :succeeded))
+    |> Ash.read(domain: Store.Payments, authorize?: false, context: %{system?: true})
+  end
+
+  defp eligible_grants(_order, lines, plan, []), do: {lines, plan}
+
+  defp eligible_grants(order, lines, plan, refunds) do
+    policy = RevocationPolicy.current()
+    values = digital_values(lines, plan)
+
+    excluded =
+      Enum.reduce_while(refunds, MapSet.new(), fn refund, ids ->
+        case revocation_scope(policy, refund, order, values) do
+          :all -> {:halt, :all}
+          line_ids -> {:cont, MapSet.union(ids, MapSet.new(line_ids))}
+        end
+      end)
+
+    case excluded do
+      :all ->
+        {[], []}
+
+      ids ->
+        {Enum.reject(lines, &MapSet.member?(ids, &1.id)),
+         Enum.reject(plan, fn {id, _} -> MapSet.member?(ids, id) end)}
     end
   end
 
-  defp apply_revocation_by_policy(policy, %Refund{} = refund, %Order{} = order) do
-    if refund_scope_kind(refund) == :shipping_refund do
-      {:ok, 0}
-    else
-      apply_revocation_by_policy_non_shipping(policy, refund, order)
-    end
-  end
+  defp revocation_scope(policy, refund, order, values) do
+    ids = refund_line_item_ids(refund)
 
-  defp apply_revocation_by_policy_non_shipping(
-         :strict_line_scoped,
-         %Refund{} = refund,
-         %Order{} = order
-       ) do
     cond do
-      full_refund?(refund, order) ->
-        revoke_all_grants_for_order(order.id, refund.id)
+      refund_scope_kind(refund) == :shipping_refund ->
+        []
 
-      refund_line_item_ids(refund) == [] ->
-        {:ok, 0}
+      full_refund?(refund, order) ->
+        :all
+
+      policy == :strict_order_scoped ->
+        if order_scoped_refund?(refund), do: :all, else: []
+
+      policy == :threshold ->
+        total = Enum.sum_by(ids, &Map.get(values, &1, 0))
+        if total > 0 and refund.requested_amount_minor >= total, do: ids, else: []
 
       true ->
-        revoke_line_item_grants(order.id, refund_line_item_ids(refund), refund.id)
+        ids
     end
   end
 
-  defp apply_revocation_by_policy_non_shipping(
-         :strict_order_scoped,
-         %Refund{} = refund,
-         %Order{} = order
-       ) do
-    if full_refund?(refund, order) or order_scoped_refund?(refund) do
-      revoke_all_grants_for_order(order.id, refund.id)
-    else
-      {:ok, 0}
-    end
-  end
+  defp revoke_scope(:all, order_id, refund_id),
+    do: revoke_all_grants_for_order(order_id, refund_id)
 
-  defp apply_revocation_by_policy_non_shipping(:threshold, %Refund{} = refund, %Order{} = order) do
-    cond do
-      full_refund?(refund, order) ->
-        revoke_all_grants_for_order(order.id, refund.id)
+  defp revoke_scope([], _, _), do: {:ok, 0}
 
-      refund_line_item_ids(refund) == [] ->
-        {:ok, 0}
-
-      true ->
-        apply_threshold_revocation(refund, order)
-    end
-  end
-
-  defp apply_revocation_by_policy_non_shipping(_policy, %Refund{} = refund, %Order{} = order) do
-    apply_revocation_by_policy_non_shipping(:strict_line_scoped, refund, order)
-  end
-
-  defp apply_threshold_revocation(%Refund{} = refund, %Order{} = order) do
-    line_item_ids = refund_line_item_ids(refund)
-
-    with {:ok, digital_total_minor} <- digital_value_minor_for_line_items(order.id, line_item_ids) do
-      maybe_revoke_threshold_lines(
-        digital_total_minor,
-        refund.requested_amount_minor,
-        order.id,
-        line_item_ids,
-        refund.id
-      )
-    end
-  end
-
-  defp maybe_revoke_threshold_lines(
-         digital_total_minor,
-         requested_amount_minor,
-         order_id,
-         line_item_ids,
-         refund_id
-       ) do
-    if digital_total_minor > 0 and requested_amount_minor >= digital_total_minor do
-      revoke_line_item_grants(order_id, line_item_ids, refund_id)
-    else
-      {:ok, 0}
-    end
-  end
+  defp revoke_scope(ids, order_id, refund_id),
+    do: revoke_line_item_grants(order_id, ids, refund_id)
 
   defp revoke_all_grants_for_order(order_id, refund_id) do
     query =
@@ -360,34 +350,26 @@ defmodule Store.Digital.Facade do
     end
   end
 
-  defp digital_value_minor_for_line_items(order_id, line_item_ids) do
-    query =
-      OrderLineItem
-      |> Ash.Query.filter(expr(order_id == ^order_id and id in ^line_item_ids))
+  defp refund_values(:threshold, refund, order) do
+    ids = refund_line_item_ids(refund)
+    query = OrderLineItem |> Ash.Query.filter(expr(order_id == ^order.id and id in ^ids))
 
-    with {:ok, line_items} <-
+    with {:ok, lines} <-
            Ash.read(query, domain: Store.Orders, authorize?: false, context: %{system?: true}),
-         {:ok, plan} <- resolve_grant_plan(line_items) do
-      digital_line_ids = digital_line_ids_from_plan(plan)
-      {:ok, sum_digital_line_total(line_items, digital_line_ids)}
+         {:ok, plan} <- resolve_grant_plan(lines) do
+      {:ok, digital_values(lines, plan)}
     end
   end
 
-  defp digital_line_ids_from_plan(plan) when is_list(plan) do
-    plan
-    |> Enum.filter(fn {_line_item_id, entries} -> entries != [] end)
-    |> Enum.map(fn {line_item_id, _entries} -> line_item_id end)
-    |> MapSet.new()
-  end
+  defp refund_values(_, _, _), do: {:ok, %{}}
 
-  defp sum_digital_line_total(line_items, digital_line_ids) when is_list(line_items) do
-    Enum.reduce(line_items, 0, fn line_item, acc ->
-      if MapSet.member?(digital_line_ids, line_item.id) do
-        acc + (line_item.net_line_total_minor || 0)
-      else
-        acc
-      end
-    end)
+  defp digital_values(lines, plan) do
+    entries = Map.new(plan)
+
+    for line <- lines,
+        line.digital_only_snapshot or Map.get(entries, line.id, []) != [],
+        into: %{},
+        do: {line.id, line.net_line_total_minor || 0}
   end
 
   defp full_refund?(%Refund{} = refund, %Order{} = order) do
@@ -780,8 +762,9 @@ defmodule Store.Digital.Facade do
   defp extract_actor_id(_actor),
     do: {:error, Error.new("DIGITAL_GRANT_DENIED", "authenticated user is required")}
 
-  defp fetch_order(order_id) when is_binary(order_id) do
+  defp fetch_order(order_id, mode \\ :read) when is_binary(order_id) do
     query = Order |> Ash.Query.filter(expr(id == ^order_id))
+    query = if mode == :lock, do: Ash.Query.lock(query, "FOR UPDATE"), else: query
 
     case Ash.read(query, domain: Store.Orders, authorize?: false, context: %{system?: true}) do
       {:ok, [order | _]} -> {:ok, order}

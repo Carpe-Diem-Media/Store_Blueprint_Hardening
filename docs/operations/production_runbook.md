@@ -154,14 +154,14 @@ The migration refuses rollback while any generation remains pending. Its transac
 
 ## Paid downloads awaiting asset restoration
 
-Investigate a `Paid download awaiting asset restoration` warning immediately. After normal retries, the original Oban job stays scheduled and rechecks hourly. Find open cases with this read-only query.
+Investigate a `Paid download awaiting asset restoration` warning immediately. On the second attempt with a missing asset, the original Oban job starts hourly checks. This leaves retries available for transient failures. Find open cases with this read-only query.
 
 ```sql
 SELECT id, args->>'order_id' AS order_id, scheduled_at
 FROM oban_jobs
 WHERE worker = 'Store.Digital.Workers.IssueGrantsForPaidOrderWorker'
-  AND state IN ('scheduled', 'available', 'executing', 'retryable')
+  AND state IN ('scheduled', 'available', 'executing', 'retryable', 'discarded')
   AND meta ? 'snoozed';
 ```
 
-Compare the paid line to its product and variant links. Verify the file is correct and safe to distribute before setting its status to active in Admin → Digital Assets. Restore the correct link if missing. Allow the scheduled job to run and confirm the buyer has the expected download grant. Never initiate another payment. If delivery is impossible, escalate the order for customer contact and refund review. Keep the case open until delivery or financial resolution is confirmed.
+Compare the paid line to its product and variant links. Verify the file is correct and safe to distribute before setting its status to active in Admin → Digital Assets. Restore the correct link if missing. Check completed refunds before restoring access. A line excluded by the refund policy must remain without an active grant. For a discarded job, resolve the underlying failure and retry the original job with `Oban.retry_job(job_id)` before pruning. Confirm the buyer receives exactly the eligible downloads. Never initiate another payment. If delivery is impossible, escalate the order for customer contact and refund review. Keep the case open until delivery or financial resolution is confirmed.

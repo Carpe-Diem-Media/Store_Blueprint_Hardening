@@ -17,8 +17,8 @@ defmodule Store.Digital.Workers.IssueGrantsForPaidOrderWorker do
         :ok
 
       {:error, %{code: "DIGITAL_GRANT_DENIED", meta: %{reason: :digital_asset_unavailable}}}
-      when job.attempt >= job.max_attempts ->
-        # Keep the paid order visible and recoverable beyond the normal retry budget.
+      when job.attempt >= 2 ->
+        # Snooze early so unrelated failures still have normal retries after restoration.
         Logger.warning("Paid download awaiting asset restoration order_id=#{order_id}")
         {:snooze, 3600}
 
