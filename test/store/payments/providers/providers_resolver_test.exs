@@ -70,6 +70,21 @@ defmodule Store.Payments.ProvidersResolverTest do
     assert error.meta.provider == "yoco"
   end
 
+  test "an unset storefront provider preserves Stripe only when enabled" do
+    Application.put_env(:store, :payments, enabled_providers: [:stripe])
+    assert Providers.default_purchase_provider_for_ui() == :stripe
+
+    Application.put_env(:store, :payments, enabled_providers: [:paystack])
+    assert Providers.default_purchase_provider_for_ui() == nil
+
+    Application.put_env(:store, :payments,
+      enabled_providers: [:stripe],
+      default_purchase_provider_for_ui: :paystack
+    )
+
+    assert Providers.default_purchase_provider_for_ui() == nil
+  end
+
   defp unknown_event_code do
     [:payment, :event, :unknown]
     |> Enum.map_join("_", fn part ->

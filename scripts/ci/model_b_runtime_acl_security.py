@@ -12,14 +12,19 @@ def prepare_contract(h, owner, env):
                MODEL_B_DIRECT_RUNTIME_USER=h.DIRECT_RUNTIME,
                MODEL_B_DIRECT_RUNTIME_PASSWORD=h.PASSWORDS[h.DIRECT_RUNTIME])
 
-    def migrate(success, postflight=False):
+    def migrate(success, postflight=False, missing_checkout_grants=False):
         result = subprocess.run(['mix', 'run', '--no-start', 'scripts/ci/model_b_contract_migrate.exs'],
                                 env=env, text=True, capture_output=True, timeout=180, check=False)
         if (result.returncode == 0) != success:
             raise RuntimeError('supported migration preflight disposition mismatch')
+        if missing_checkout_grants and 'allocation runtime preflight failed: exact_legacy_column_grants' not in result.stdout:
+            raise RuntimeError('expected refusal after checkout columns were added')
         if postflight and 'allocation protection postflight failed:' not in result.stdout:
             raise RuntimeError('expected protection postflight refusal was not observed')
-        print('PASS supported_migration_' + ('postflight_rejected' if postflight else 'preflight_' + ('accepted' if success else 'rejected_before_triggers')), flush=True)
+        if missing_checkout_grants:
+            print('PASS supported_migration_missing_checkout_grants_rejected', flush=True)
+        else:
+            print('PASS supported_migration_' + ('postflight_rejected' if postflight else 'preflight_' + ('accepted' if success else 'rejected_before_triggers')), flush=True)
         # Every successful and refused operator invocation closes temporary sessions.
         h.equal(h.ADMIN, "SELECT count(*) FROM pg_stat_activity WHERE application_name IN ('jc382_allocation_migration','jc382_allocation_identity');",
                 '0', 'preflight_identity_and_migration_connection_cleanup')
@@ -43,7 +48,27 @@ def prepare_contract(h, owner, env):
             owner(f'REVOKE {permission} ON {target} FROM {role};')
             migrate(False)
             owner(f'GRANT {permission} ON {target} TO {role};')
+
+    def check_checkout_grants(success):
+        result = subprocess.run(['mix', 'run', '--no-start', 'scripts/ci/model_b_contract_migrate.exs',
+                                 'checkout-grants'], env=env, text=True, capture_output=True,
+                                timeout=180, check=False)
+        if (result.returncode == 0) != success or (not success and 'checkout grants missing' not in result.stdout):
+            raise RuntimeError('ordinary checkout grant guard disposition mismatch')
+
+    # The checkout columns appear only after the foundation preflight.
+    migrate(False, missing_checkout_grants=True)
+    check_checkout_grants(False)
+    checkout = Path('scripts/deployment/digital_checkout_runtime_grants.sql').resolve()
+    owner(f'\\set repo_role {h.RUNTIME}\n\\set direct_repo_role {h.DIRECT_RUNTIME}\n\\i {checkout}\n')
     migrate(True)
+
+    check_checkout_grants(True)
+    owner(f'REVOKE UPDATE (billing_region_code) ON public.orders FROM {h.DIRECT_RUNTIME};')
+    check_checkout_grants(False)
+    owner(f'GRANT UPDATE (billing_region_code) ON public.orders TO {h.DIRECT_RUNTIME};')
+    check_checkout_grants(True)
+    print('PASS checkout_write_guard_both_runtime_logins', flush=True)
 
     table = 'public.order_line_component_allocation_sets'
     trigger = 'membership_allocation_validate_accept'

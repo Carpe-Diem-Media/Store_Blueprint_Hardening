@@ -105,9 +105,15 @@ defmodule Store.Release do
   end
 
   defp run_repo_migrations(repo) do
-    {:ok, _, migrated_versions} =
+    {:ok, migrated_versions, _} =
       Migrator.with_repo(repo, fn migration_repo ->
         AllocationRuntimeContract.guard_standard_migrations!(migration_repo)
+        # Both runtime logins need the new columns even when they share a migration target.
+        for runtime <- [Store.Repo, Store.DirectRepo] do
+          {:ok, :ok, _} =
+            Migrator.with_repo(runtime, &AllocationRuntimeContract.check_checkout_grants!/1)
+        end
+
         Migrator.run(migration_repo, :up, all: true)
       end)
 

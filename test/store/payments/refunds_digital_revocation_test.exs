@@ -27,39 +27,7 @@ defmodule Store.Payments.RefundsDigitalRevocationTest do
     %{order: order, payment_intent: payment_intent, line_a: line_a, line_b: line_b} =
       create_paid_order_with_two_digital_lines!()
 
-    admin = TestFixtures.register_user!(email: TestFixtures.unique_email("refund_digital_admin"))
-    _admin_role = TestFixtures.assign_role!(admin, :admin)
-
-    assert {:ok, refund} =
-             Store.Payments.request_refund(
-               %{
-                 order_id: order.id,
-                 payment_intent_id: payment_intent.id,
-                 requested_amount_minor: 1_000,
-                 currency: "USD",
-                 provider: :stripe,
-                 reason: "line-scoped",
-                 line_item_ids: [line_a.id],
-                 scope_kind: :partial_refund
-               },
-               actor: admin,
-               context: %{step_up_at_mono_usec: Time.now_mono_usec()}
-             )
-
-    receipt =
-      create_refund_webhook_receipt!(
-        "stripe",
-        %{
-          "event_type" => "refund.succeeded",
-          "provider_event_id" => "evt_refund_digital_scope_#{System.unique_integer([:positive])}",
-          "refund" => %{
-            "id" => "re_digital_scope_#{System.unique_integer([:positive])}",
-            "idempotency_key" => refund.idempotency_key
-          }
-        }
-      )
-
-    assert :ok = Store.Payments.process_refund_webhook_receipt(receipt)
+    refund_line!(order, payment_intent, line_a)
 
     assert :revoked == fetch_line_grant!(line_a.id).status
     assert :active == fetch_line_grant!(line_b.id).status
@@ -111,7 +79,98 @@ defmodule Store.Payments.RefundsDigitalRevocationTest do
     assert :active == fetch_line_grant!(line_b.id).status
   end
 
-  defp create_paid_order_with_two_digital_lines! do
+  test "restoration after a partial refund grants only the unrefunded line" do
+    %{order: order, payment_intent: intent, line_a: a, line_b: b, asset: asset} =
+      create_paid_order_with_two_digital_lines!(false)
+
+    archived =
+      asset
+      |> Ash.Changeset.for_update(:archive, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
+
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+             Facade.ensure_paid_order_download_grants_for_system(order.id)
+
+    refund_line!(order, intent, a)
+
+    archived
+    |> Ash.Changeset.for_update(:update, %{status: :active}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
+
+    for _ <- 1..2 do
+      assert {:ok, %{processed_count: 1}} =
+               Facade.ensure_paid_order_download_grants_for_system(order.id)
+
+      refute Store.Repo.get_by(DownloadGrant, order_line_item_id: a.id)
+      assert :active == fetch_line_grant!(b.id).status
+    end
+  end
+
+  for {policy, amount, expected} <- [
+        {:threshold, 1_000, 2},
+        {:threshold, 2_000, 1},
+        {:strict_order_scoped, 1_000, 2}
+      ] do
+    test "delayed issuance respects #{policy} for a #{amount} minor unit line refund" do
+      Application.put_env(
+        :store,
+        :digital,
+        Keyword.put(
+          Application.fetch_env!(:store, :digital),
+          :refund_revocation_policy,
+          unquote(policy)
+        )
+      )
+
+      %{order: order, payment_intent: intent, line_a: a, line_b: b} =
+        create_paid_order_with_two_digital_lines!(false)
+
+      refund_line!(order, intent, a, unquote(amount))
+
+      assert {:ok, %{processed_count: unquote(expected)}} =
+               Facade.ensure_paid_order_download_grants_for_system(order.id)
+
+      assert :active == fetch_line_grant!(b.id).status
+    end
+  end
+
+  defp refund_line!(order, payment_intent, line_a, amount \\ 1_000) do
+    admin = TestFixtures.register_user!(email: TestFixtures.unique_email("refund_digital_admin"))
+    _admin_role = TestFixtures.assign_role!(admin, :admin)
+
+    assert {:ok, refund} =
+             Store.Payments.request_refund(
+               %{
+                 order_id: order.id,
+                 payment_intent_id: payment_intent.id,
+                 requested_amount_minor: amount,
+                 currency: "USD",
+                 provider: :stripe,
+                 reason: "line-scoped",
+                 line_item_ids: [line_a.id],
+                 scope_kind: :partial_refund
+               },
+               actor: admin,
+               context: %{step_up_at_mono_usec: Time.now_mono_usec()}
+             )
+
+    receipt =
+      create_refund_webhook_receipt!(
+        "stripe",
+        %{
+          "event_type" => "refund.succeeded",
+          "provider_event_id" => "evt_refund_digital_scope_#{System.unique_integer([:positive])}",
+          "refund" => %{
+            "id" => "re_digital_scope_#{System.unique_integer([:positive])}",
+            "idempotency_key" => refund.idempotency_key
+          }
+        }
+      )
+
+    assert :ok = Store.Payments.process_refund_webhook_receipt(receipt)
+  end
+
+  defp create_paid_order_with_two_digital_lines!(issue? \\ true) do
     customer =
       TestFixtures.register_user!(email: TestFixtures.unique_email("refund_digital_customer"))
 
@@ -125,13 +184,16 @@ defmodule Store.Payments.RefundsDigitalRevocationTest do
     line_a = create_order_line_item!(paid_order.id, variant_id, 1)
     line_b = create_order_line_item!(paid_order.id, variant_id, 2)
 
-    assert {:ok, _grants_result} =
-             Facade.ensure_paid_order_download_grants_for_system(paid_order.id)
+    if issue? do
+      assert {:ok, _grants_result} =
+               Facade.ensure_paid_order_download_grants_for_system(paid_order.id)
 
-    assert :active == fetch_line_grant!(line_a.id).status
-    assert :active == fetch_line_grant!(line_b.id).status
+      assert :active == fetch_line_grant!(line_a.id).status
+      assert :active == fetch_line_grant!(line_b.id).status
+    end
 
     %{
+      asset: asset,
       order: paid_order,
       payment_intent: payment_intent,
       line_a: line_a,
@@ -208,6 +270,7 @@ defmodule Store.Payments.RefundsDigitalRevocationTest do
     |> Ash.Changeset.for_create(:create, %{
       order_id: order_id,
       line_no: line_no,
+      digital_only_snapshot: true,
       currency: "USD",
       quantity: 1,
       unit_price_minor: 2_000,

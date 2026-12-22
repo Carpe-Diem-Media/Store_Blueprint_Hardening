@@ -5,6 +5,7 @@ defmodule Store.Digital.FacadeTest do
   require Ash.Query
 
   alias Store.Digital.{DigitalAsset, DownloadGrant, Facade, ProductDigitalLink}
+  alias Store.Digital.Workers.IssueGrantsForPaidOrderWorker
   alias Store.Orders.{Order, OrderLineItem}
   alias Store.TestFixtures
 
@@ -106,6 +107,60 @@ defmodule Store.Digital.FacadeTest do
     after
       :telemetry.detach(handler_id)
     end
+  end
+
+  test "digital lines without active assets block checkout and retry paid grant issuance" do
+    %{order: order, user: user, variant_id: variant_id} = create_paid_order_line_fixture!()
+    {missing_variant_id, _, _} = published_variant_with_admin!()
+    missing_line = create_order_line_item!(order.id, missing_variant_id, 2, true)
+    asset = create_digital_asset!("available")
+    create_product_digital_link!(%{variant_id: variant_id, digital_asset_id: asset.id})
+
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+             Facade.ensure_checkout_actor_allowed_for_system(user, order.id)
+
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+             IssueGrantsForPaidOrderWorker.perform(%Oban.Job{
+               args: %{"order_id" => order.id}
+             })
+
+    assert fetch_grants_for_line_item!(missing_line.id) == []
+
+    missing_asset = create_digital_asset!("missing")
+
+    create_product_digital_link!(%{
+      variant_id: missing_variant_id,
+      digital_asset_id: missing_asset.id
+    })
+
+    assert :ok = Facade.ensure_checkout_actor_allowed_for_system(user, order.id)
+
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+             Facade.ensure_checkout_actor_allowed_for_system(nil, order.id)
+
+    assert :ok =
+             IssueGrantsForPaidOrderWorker.perform(%Oban.Job{
+               args: %{"order_id" => order.id}
+             })
+
+    assert length(fetch_grants_for_line_item!(missing_line.id)) == 1
+  end
+
+  test "an archived asset does not satisfy a digital line" do
+    %{order: order, variant_id: variant_id} = create_paid_order_line_fixture!()
+    create_order_line_item!(order.id, variant_id, 2, true)
+    asset = create_digital_asset!("archived")
+    create_product_digital_link!(%{variant_id: variant_id, digital_asset_id: asset.id})
+
+    asset
+    |> Ash.Changeset.for_update(:archive, %{}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
+
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+             Facade.order_has_digital_assets_for_system(order.id)
+
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+             Facade.ensure_paid_order_download_grants_for_system(order.id)
   end
 
   test "signed URL issuance validates grant state and applies rate limiting" do
@@ -210,10 +265,11 @@ defmodule Store.Digital.FacadeTest do
     |> Ash.update!(domain: Store.Orders, authorize?: false, context: %{system?: true})
   end
 
-  defp create_order_line_item!(order_id, variant_id, line_no) do
+  defp create_order_line_item!(order_id, variant_id, line_no, digital_only \\ false) do
     OrderLineItem
     |> Ash.Changeset.for_create(:create, %{
       order_id: order_id,
+      digital_only_snapshot: digital_only,
       line_no: line_no,
       currency: "USD",
       quantity: 1,

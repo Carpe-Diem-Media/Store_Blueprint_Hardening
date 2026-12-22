@@ -9,8 +9,8 @@
   - `bin/store eval "Store.Release.preflight()"`
 - Restore audit:
   - `bin/store eval "Store.Release.restore_audit()"`
-- Migrations:
-  - `bin/store eval "Store.Release.migrate_all()"`
+- For a new installation or an upgrade from before digital checkout (migration `20261125182533`), keep traffic paused and follow the [owner migration and grant procedure](../deployment/allocation-runtime-acl.md#staging-and-fail-closed-preflight). Run `bin/store eval "Store.Release.migrate_allocation_foundation()"` again after the approved grants. Require a successful postflight before resuming traffic.
+- For subsequent migrations, run `bin/store eval "Store.Release.migrate_all()"`. A pending checkout migration or missing checkout permissions on either login requires the owner procedure.
 
 ## Go-Live Checklist
 - Verify required-always production env vars are present:
@@ -38,7 +38,7 @@
   - `DNS_CLUSTER_QUERY` must be set explicitly when clustering is enabled
 - Run preflight from the release:
   - `bin/store eval "Store.Release.preflight()"`
-- Before allocation trigger installation, follow the operator-only [allocation runtime ACL procedure](../deployment/allocation-runtime-acl.md). The ordinary `Store.Release.migrate_all/0` route rejects a pending foundation. Railway is not a deployment target; no platform migration hook is supplied.
+- Complete the applicable migration procedure above before switching traffic. Railway is not a deployment target; no platform migration hook is supplied.
 - Do not run migrations manually after traffic has already shifted to the new web containers.
 - Confirm health endpoints:
   - `GET /health/live`
@@ -151,3 +151,17 @@ The migration refuses rollback while any generation remains pending. Its transac
   - `Phoenix.Router.NoRouteError`
   - `Ecto.NoResultsError`
 - Use `request_id`, `order_ref`, `provider_event_id`, `error_code`, `oban_job_id`, and `worker` metadata when correlating incidents.
+
+## Paid downloads awaiting asset restoration
+
+Investigate a `Paid download awaiting asset restoration` warning immediately. On the second attempt with a missing asset, the original Oban job starts hourly checks. This leaves retries available for transient failures. Find open cases with this read-only query.
+
+```sql
+SELECT id, args->>'order_id' AS order_id, scheduled_at
+FROM oban_jobs
+WHERE worker = 'Store.Digital.Workers.IssueGrantsForPaidOrderWorker'
+  AND state IN ('scheduled', 'available', 'executing', 'retryable', 'discarded')
+  AND meta ? 'snoozed';
+```
+
+Compare the paid line to its product and variant links. Verify the file is correct and safe to distribute before setting its status to active in Admin → Digital Assets. Restore the correct link if missing. Check completed refunds before restoring access. A line excluded by the refund policy must remain without an active grant. For a discarded job, resolve the underlying failure and retry the original job with `Oban.retry_job(job_id)` before pruning. Confirm the buyer receives exactly the eligible downloads. Never initiate another payment. If delivery is impossible, escalate the order for customer contact and refund review. Keep the case open until delivery or financial resolution is confirmed.

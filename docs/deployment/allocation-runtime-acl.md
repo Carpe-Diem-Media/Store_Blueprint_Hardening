@@ -37,7 +37,10 @@ if that inventory is unknown. Do not infer authority from a role's name.
 ## Staging and fail-closed preflight
 
 The ordinary `Store.Release.migrate`, `migrate_direct_repo` and `migrate_all`
-entrypoints reject a pending allocation trigger migration. Use the dedicated
+entrypoints reject pending allocation triggers and digital checkout migration
+`20261125182533`, including upgrades with all nine foundation migrations installed.
+They also check the checkout column privileges through both runtime logins, so
+retrying after a failed grant postflight cannot silently pass. Use the dedicated
 entrypoint with operator-only environment injection:
 
 ```sh
@@ -76,7 +79,16 @@ baseline permissions are prerequisites, not silently repaired by this file.
 
 Rerun the dedicated entrypoint after approval and provisioning. Any inadequate,
 unknown or excessive effective ACL fails closed before the trigger migrations.
-The ACL preflight checks again after migration. A separate read-only postflight
+The ACL preflight checks again after migration. When migration
+`20261125182533` first adds the digital checkout columns, this check will report
+`exact_legacy_column_grants` until the owner provisions the new columns.
+Keep traffic paused. Verify the migration and both principal names, then apply
+`scripts/deployment/digital_checkout_runtime_grants.sql` with explicit approval
+and the same psql variables. It grants only UPDATE on the two order billing
+location columns and INSERT on the line's digital snapshot. Rerun the dedicated
+entrypoint and require all checks to pass before starting traffic.
+
+A separate read-only postflight
 then requires all 20 allocation locking, immutability, completeness, acceptance,
 tax-evidence and truncate triggers, bound to their expected public tables and
 functions with exact events, row/statement and deferred semantics. Every trigger
