@@ -820,6 +820,14 @@ defmodule Store.Checkout do
     end
   end
 
+  # A country-wide tax rate must not turn an unknown ZA province into billing evidence.
+  defp evaluate_digital_tax(_priced, %CheckoutFinalizeInput{
+         billing_country_code: "ZA",
+         billing_region_code: region
+       })
+       when region not in ~w(EC FS GP KZN LP MP NC NW WC),
+       do: {:error, Error.new("INVALID_ADDRESS", "Invalid South African billing province")}
+
   defp evaluate_digital_tax(priced, %CheckoutFinalizeInput{
          billing_country_code: country,
          billing_region_code: region

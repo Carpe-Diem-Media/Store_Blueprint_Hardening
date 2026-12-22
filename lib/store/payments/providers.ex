@@ -222,15 +222,8 @@ defmodule Store.Payments.Providers do
       |> Application.get_env(:payments, [])
       |> Keyword.get(:default_purchase_provider_for_ui)
 
-    enabled = enabled_providers()
-
-    case normalize_provider(configured) do
-      known when known in @known_providers ->
-        if known in enabled, do: known, else: nil
-
-      _ ->
-        nil
-    end
+    provider = if is_nil(configured), do: :stripe, else: normalize_provider(configured)
+    if provider in enabled_providers(), do: provider
   end
 
   @spec ensure_enabled_provider(known_provider()) :: :ok | {:error, Error.t()}

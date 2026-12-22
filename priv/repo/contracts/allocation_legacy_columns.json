@@ -66,6 +66,8 @@
       "free_shipping_reason",
       "shipping_tax_minor",
       "tax_total_minor",
+      "billing_country_code",
+      "billing_region_code",
       "shipping_country_code",
       "shipping_region_code",
       "shipping_postal_code",
@@ -105,6 +107,7 @@
       "tax_rate_code_snapshot",
       "tax_rate_bps_snapshot",
       "tax_minor",
+      "digital_only_snapshot",
       "inserted_at",
       "updated_at"
     ],

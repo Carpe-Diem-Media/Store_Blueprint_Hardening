@@ -168,6 +168,7 @@ defmodule Store.Digital.Facade do
          :ok <- ensure_order_has_user(order),
          {:ok, line_items} <- fetch_order_line_items(order_id),
          {:ok, plan} <- resolve_grant_plan(line_items),
+         :ok <- ensure_digital_lines_have_assets(line_items, plan),
          {:ok, processed_count} <- persist_grants(order, plan) do
       {:ok,
        %{
@@ -196,7 +197,8 @@ defmodule Store.Digital.Facade do
   def order_has_digital_assets_for_system(order_id) when is_binary(order_id) do
     with {:ok, _order} <- fetch_order(order_id),
          {:ok, line_items} <- fetch_order_line_items(order_id),
-         {:ok, plan} <- resolve_grant_plan(line_items) do
+         {:ok, plan} <- resolve_grant_plan(line_items),
+         :ok <- ensure_digital_lines_have_assets(line_items, plan) do
       {:ok, Enum.any?(plan, fn {_line_id, entries} -> entries != [] end)}
     end
   end
@@ -519,6 +521,18 @@ defmodule Store.Digital.Facade do
 
   defp normalize_max_downloads(value) when is_integer(value) and value > 0, do: value
   defp normalize_max_downloads(_value), do: nil
+
+  defp ensure_digital_lines_have_assets(line_items, plan) do
+    entries_by_line_id = Map.new(plan)
+
+    if Enum.any?(line_items, fn line_item ->
+         line_item.digital_only_snapshot and Map.get(entries_by_line_id, line_item.id, []) == []
+       end) do
+      {:error, Error.new("DIGITAL_GRANT_DENIED", "digital product asset is unavailable")}
+    else
+      :ok
+    end
+  end
 
   defp resolve_grant_plan(line_items) when is_list(line_items) do
     variant_ids =

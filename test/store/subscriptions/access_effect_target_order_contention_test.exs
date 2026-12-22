@@ -121,7 +121,10 @@ defmodule Store.Subscriptions.AccessEffectTargetOrderContentionTest do
       refute backend_a == backend_b
       [creator, replay] = tasks
       send(creator.pid, {run_ref, :run})
-      assert_receive {^run_ref, :order_locked, creator_pid, creator_backend}, @task_timeout
+
+      assert_receive {^run_ref, :order_locked, creator_pid, creator_backend, _query},
+                     @task_timeout
+
       assert creator_pid == creator.pid
       assert creator_backend in [backend_a, backend_b]
       replay_backend = if creator_backend == backend_a, do: backend_b, else: backend_a
@@ -136,9 +139,10 @@ defmodule Store.Subscriptions.AccessEffectTargetOrderContentionTest do
                )
 
       normalized_query = blocked_query |> String.downcase() |> String.replace("\"", "")
-      assert String.contains?(normalized_query, "from orders")
-      # pg_stat_activity can truncate the wide Order SELECT before its FOR UPDATE suffix.
-      # Verify the relation lock as well as the blocked Order query and blocker identity.
+      assert String.starts_with?(normalized_query, "select ")
+      # pg_stat_activity can truncate the wide Order SELECT before its FROM clause.
+      # The relation lock and blocker identify the wait; telemetry verifies the complete
+      # Order FOR UPDATE query when it resumes below.
       assert %{rows: [[true]]} =
                Repo.query!(
                  """
@@ -151,7 +155,7 @@ defmodule Store.Subscriptions.AccessEffectTargetOrderContentionTest do
                  [replay_backend]
                )
 
-      refute_received {^run_ref, :order_locked, _, ^replay_backend}
+      refute_received {^run_ref, :order_locked, _, ^replay_backend, _}
       refute_received {^run_ref, :activation_result, _, _}
       refute_received {^run_ref, :gate_timeout, _, _}
 
@@ -167,8 +171,12 @@ defmodule Store.Subscriptions.AccessEffectTargetOrderContentionTest do
               }} = await_activation_result!(creator, run_ref)
 
       assert order_id == fixture.order.id
-      assert_receive {^run_ref, :order_locked, replay_pid, ^replay_backend}, @task_timeout
+
+      assert_receive {^run_ref, :order_locked, replay_pid, ^replay_backend, replay_query},
+                     @task_timeout
+
       assert replay_pid == replay.pid
+      assert String.starts_with?(replay_query, normalized_query)
       # Capture committed identities while replay holds the Order lock but has not read a source.
       pairs = assert_activation_pairs!(fixture)
       send(replay.pid, {run_ref, :release})
@@ -1117,7 +1125,7 @@ defmodule Store.Subscriptions.AccessEffectTargetOrderContentionTest do
       assert {:ok, %Postgrex.Result{num_rows: 1}} = metadata[:result]
       Process.put(:jc274_order_lock_seen, true)
       backend_pid = Process.get(:jc360_followup_backend_pid)
-      send(parent, {run_ref, :order_locked, self(), backend_pid})
+      send(parent, {run_ref, :order_locked, self(), backend_pid, query})
 
       receive do
         {^run_ref, :release} -> :ok

@@ -431,10 +431,29 @@ defmodule Store.CheckoutTest do
 
     assert Repo.all(from row in OrderLineItem, where: row.order_id == ^order_id) == []
 
+    {:ok, unpriced_location} =
+      CheckoutFinalizeInput.new(%{billing_country_code: "ZA", billing_region_code: "EC"})
+
+    assert {:error, %{code: "TAX_RATE_NOT_FOUND"}} =
+             Checkout.finalize_totals(buyer, checkout.checkout_key, unpriced_location)
+
+    TaxRate
+    |> Ash.Changeset.for_create(
+      :create,
+      %{
+        code: "ZA-NATIONAL-#{System.unique_integer([:positive])}",
+        country_code: "ZA",
+        rate_basis_points: 800,
+        active: true
+      },
+      context: %{system?: true}
+    )
+    |> Ash.create!(domain: Store.Pricing, authorize?: false, context: %{system?: true})
+
     {:ok, unknown_location} =
       CheckoutFinalizeInput.new(%{billing_country_code: "ZA", billing_region_code: "ZZ"})
 
-    assert {:error, %{code: "TAX_RATE_NOT_FOUND"}} =
+    assert {:error, %{code: "INVALID_ADDRESS"}} =
              Checkout.finalize_totals(buyer, checkout.checkout_key, unknown_location)
 
     assert {:ok, input} =

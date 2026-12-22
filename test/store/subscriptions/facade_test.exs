@@ -2002,7 +2002,7 @@ defmodule Store.Subscriptions.FacadeTest do
     attempt = fetch_latest_attempt!(subscription.id)
     assert attempt.status == :processing
     assert Repo.get_by!(InventoryItem, variant_id: variant.id).reserved_count == 0
-    assert Repo.aggregate(PaymentApplication, :count, :id) == 0
+    assert payment_application_count(attempt.order_id) == 0
   end
 
   test "physical renewal retains inventory through unresolved and successful exact-ID observations" do
@@ -2069,7 +2069,7 @@ defmodule Store.Subscriptions.FacadeTest do
     assert :processing == fetch_latest_attempt!(subscription.id).status
     assert :pending_payment == fetch_order!(attempt.order_id).state
     assert :active == fetch_reservation!(attempt.order_id, variant.id).state
-    assert 0 == Repo.aggregate(PaymentApplication, :count, :id)
+    assert 0 == payment_application_count(attempt.order_id)
 
     StripeAPIStub.stub_payment_observation(
       payment_intent.provider_payment_id,
@@ -2083,7 +2083,7 @@ defmodule Store.Subscriptions.FacadeTest do
 
     assert :paid == fetch_order!(attempt.order_id).state
     assert :succeeded == fetch_payment_intent!(payment_intent.id).state
-    assert 1 == Repo.aggregate(PaymentApplication, :count, :id)
+    assert 1 == payment_application_count(attempt.order_id)
     assert :consumed == fetch_reservation!(attempt.order_id, variant.id).state
   end
 
@@ -2409,6 +2409,12 @@ defmodule Store.Subscriptions.FacadeTest do
     assert payment_intent.provider_customer_ref == "cus_setup_001"
     assert payment_intent.provider_payment_id =~ "seti_test_"
     assert payment_intent.state == :submitted
+  end
+
+  defp payment_application_count(order_id) do
+    PaymentApplication
+    |> Ash.Query.filter(expr(order_id == ^order_id))
+    |> Ash.count!(domain: Store.Orders, authorize?: false, context: %{system?: true})
   end
 
   defp create_paid_order_fixture!(prefix, plan_overrides \\ %{}, order_overrides \\ %{}) do
