@@ -23,6 +23,23 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
     :ok
   end
 
+  test "missing refund stays retryable with its evidence" do
+    receipt =
+      create_refund_webhook_receipt!(:stripe, %{
+        "event_type" => "refund.succeeded",
+        "provider_event_id" => "evt_refund_missing_retry",
+        "refund" => %{"id" => "re_missing_retry"}
+      })
+
+    assert {:error, %Error{code: "NOT_FOUND"}} =
+             perform_job(ProcessRefundWebhookReceiptWorker, %{"webhook_receipt_id" => receipt.id})
+
+    failed = fetch_receipt!(receipt.id)
+    assert failed.processing_status == "failed"
+    assert failed.error_code == "NOT_FOUND"
+    assert failed.raw_body == receipt.raw_body
+  end
+
   test "worker is replay-safe and marks order refunded only at refundable threshold" do
     %{order: order, payment_intent: payment_intent} = create_refundable_order_fixture!()
 

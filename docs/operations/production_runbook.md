@@ -165,3 +165,37 @@ WHERE worker = 'Store.Digital.Workers.IssueGrantsForPaidOrderWorker'
 ```
 
 Compare the paid line to its product and variant links. Verify the file is correct and safe to distribute before setting its status to active in Admin → Digital Assets. Restore the correct link if missing. Check completed refunds before restoring access. A line excluded by the refund policy must remain without an active grant. For a discarded job, resolve the underlying failure and retry the original job with `Oban.retry_job(job_id)` before pruning. Confirm the buyer receives exactly the eligible downloads. Never initiate another payment. If delivery is impossible, escalate the order for customer contact and refund review. Keep the case open until delivery or financial resolution is confirmed.
+
+## Verified webhook recovery
+
+Every minute the ops queue checks up to 50 stale processing jobs and then up to
+50 due verified receipts, oldest deadline first. The system entrypoint caps each
+batch at 100. Executions older than 15 minutes return to the retry queue with
+their attempt count intact. A job at its limit is discarded. Active jobs,
+including suspended jobs, prevent another dispatch for that receipt.
+
+A matching signed redelivery can repair a missing job immediately. The sweep
+waits 1, 2, 4, 8 and 16 minutes after successive dispatch attempts, including
+rejected inserts. A receipt with no active job after five attempts, or with
+purged evidence, moves to manual investigation. HTTP acknowledgement alone
+does not establish payment or receipt completion.
+
+Use this read-only query to find unresolved receipts without exposing payloads.
+
+```sql
+SELECT id, provider, processing_status, error_code, recovery_attempts,
+       recovery_due_at, recovery_exhausted_at, evidence_purged_at
+FROM webhook_receipts
+WHERE verification_status = 'verified'
+  AND processing_status IN ('new', 'processing', 'failed')
+ORDER BY recovery_exhausted_at NULLS LAST, recovery_due_at, id
+LIMIT 100;
+```
+
+For `NOT_FOUND`, check for a delayed payment intent or refund. For
+`PAYMENT_OUTCOME_UNRESOLVED`, reconcile the original provider reference with
+the stored evidence and payment application. Escalate exhausted receipts to
+payments operations with the receipt ID. Preserve the original hash and
+verification record. Never resubmit a collection, restore purged payloads,
+or mark a receipt processed based on redelivery. Track missing fulfillment,
+activation or receipt email after payment separately under JC-365.

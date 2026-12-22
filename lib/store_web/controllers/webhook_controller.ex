@@ -3,23 +3,14 @@ defmodule StoreWeb.WebhookController do
 
   use StoreWeb, :controller
 
-  alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Providers
-  alias Store.Payments.WebhookReceipt
+  alias Store.Payments.WebhookRecovery
   alias Store.Support.Errors.Error
-  alias Store.Workers.ProcessRefundWebhookReceiptWorker
-  alias Store.Workers.ProcessWebhookReceiptWorker
   alias StoreWeb.API.ErrorResponder
   alias StoreWeb.PaymentIngressTelemetry
 
   plug(StoreWeb.Plugs.RequestRateLimit, [scope: :webhook] when action in [:create])
-
-  @job_unique_opts [
-    fields: [:worker, :args],
-    states: [:available, :scheduled, :executing, :retryable, :completed],
-    period: 86_400
-  ]
 
   @spec create(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def create(conn, %{"provider" => provider}) when is_binary(provider) do
@@ -111,7 +102,7 @@ defmodule StoreWeb.WebhookController do
            ),
          enqueue_started_at = System.monotonic_time(),
          {:ok, enqueue_result} <-
-           enqueue_processing_job(receipt_result, canonical_receipt.event_type, :webhook),
+           enqueue_processing_job(receipt_result, :webhook),
          :ok <-
            emit_webhook_enqueued(
              normalized_provider,
@@ -155,17 +146,12 @@ defmodule StoreWeb.WebhookController do
 
   defp ingest_receipt(provider, raw_body, headers, canonical_receipt, route) do
     PaymentIngressTelemetry.capture_repo_stage(:persist, route, provider, fn ->
-      idempotency_key =
-        canonical_receipt.provider_idempotency_key ||
-          "#{provider}:#{canonical_receipt.provider_event_id}"
-
       {stored_body, stored_headers} =
         receipt_evidence(provider, raw_body, headers, canonical_receipt)
 
       with {:ok, input} <-
              WebhookReceiptIngestInput.new(%{
                provider: provider,
-               idempotency_key: idempotency_key,
                payload_sha256: sha256_hex(raw_body),
                verification_status: "verified",
                processing_status: "new",
@@ -175,7 +161,7 @@ defmodule StoreWeb.WebhookController do
                raw_body: stored_body,
                headers: stored_headers
              }) do
-        PaymentsFacade.ingest_webhook_receipt_for_system(input)
+        WebhookRecovery.ingest_for_system(input, route)
       end
     end)
   end
@@ -186,32 +172,9 @@ defmodule StoreWeb.WebhookController do
   defp receipt_evidence(_provider, raw_body, headers, _canonical_receipt),
     do: {raw_body, headers}
 
-  # A resend also repairs a receipt left without an Oban job by an interrupted handoff.
-  defp enqueue_processing_job(
-         %{
-           receipt: %WebhookReceipt{provider: :paystack, processing_status: status} = receipt,
-           duplicate?: true
-         },
-         event_type,
-         route
-       )
-       when status != "processed" do
-    enqueue_processing_job(%{receipt: receipt}, event_type, route)
-  end
-
-  defp enqueue_processing_job(%{receipt: receipt, duplicate?: true}, _event_type, route) do
+  defp enqueue_processing_job(%{receipt: receipt}, route) do
     PaymentIngressTelemetry.capture_repo_stage(:enqueue, route, receipt.provider, fn ->
-      {:ok, :duplicate}
-    end)
-  end
-
-  defp enqueue_processing_job(%{receipt: receipt}, event_type, route) do
-    worker = processing_worker(event_type)
-
-    PaymentIngressTelemetry.capture_repo_stage(:enqueue, route, receipt.provider, fn ->
-      %{"webhook_receipt_id" => receipt.id}
-      |> worker.new(unique: @job_unique_opts)
-      |> Oban.insert()
+      WebhookRecovery.enqueue_for_system(receipt)
     end)
   end
 
@@ -240,20 +203,6 @@ defmodule StoreWeb.WebhookController do
       enqueue_result,
       started_at
     )
-  end
-
-  defp processing_worker(event_type) when is_binary(event_type) do
-    if refund_event_type?(event_type) do
-      ProcessRefundWebhookReceiptWorker
-    else
-      ProcessWebhookReceiptWorker
-    end
-  end
-
-  defp processing_worker(_event_type), do: ProcessWebhookReceiptWorker
-
-  defp refund_event_type?(event_type) do
-    String.starts_with?(event_type, "refund.") or event_type == "charge.refunded"
   end
 
   defp headers_to_map(headers) when is_list(headers) do

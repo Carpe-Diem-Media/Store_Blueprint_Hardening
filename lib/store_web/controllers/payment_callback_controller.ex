@@ -3,21 +3,14 @@ defmodule StoreWeb.PaymentCallbackController do
 
   use StoreWeb, :controller
 
-  alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Providers
+  alias Store.Payments.WebhookRecovery
   alias Store.Support.Errors.Error
-  alias Store.Workers.ProcessWebhookReceiptWorker
   alias StoreWeb.API.ErrorResponder
   alias StoreWeb.PaymentIngressTelemetry
 
   plug(StoreWeb.Plugs.RequestRateLimit, [scope: :webhook] when action in [:create])
-
-  @job_unique_opts [
-    fields: [:worker, :args],
-    states: [:available, :scheduled, :executing, :retryable, :completed],
-    period: 86_400
-  ]
 
   @spec create(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def create(conn, %{"provider" => provider}) when is_binary(provider) do
@@ -139,14 +132,9 @@ defmodule StoreWeb.PaymentCallbackController do
 
   defp ingest_receipt(provider, raw_body, headers, canonical_receipt, route) do
     PaymentIngressTelemetry.capture_repo_stage(:persist, route, provider, fn ->
-      idempotency_key =
-        canonical_receipt.provider_idempotency_key ||
-          "#{provider}:#{canonical_receipt.provider_event_id}"
-
       with {:ok, input} <-
              WebhookReceiptIngestInput.new(%{
                provider: provider,
-               idempotency_key: idempotency_key,
                payload_sha256: sha256_hex(raw_body),
                verification_status: "verified",
                processing_status: "new",
@@ -156,22 +144,14 @@ defmodule StoreWeb.PaymentCallbackController do
                raw_body: raw_body,
                headers: headers
              }) do
-        PaymentsFacade.ingest_webhook_receipt_for_system(input)
+        WebhookRecovery.ingest_for_system(input, route)
       end
-    end)
-  end
-
-  defp enqueue_processing_job(%{receipt: receipt, duplicate?: true}, route) do
-    PaymentIngressTelemetry.capture_repo_stage(:enqueue, route, receipt.provider, fn ->
-      {:ok, :duplicate}
     end)
   end
 
   defp enqueue_processing_job(%{receipt: receipt}, route) do
     PaymentIngressTelemetry.capture_repo_stage(:enqueue, route, receipt.provider, fn ->
-      %{"webhook_receipt_id" => receipt.id}
-      |> ProcessWebhookReceiptWorker.new(unique: @job_unique_opts)
-      |> Oban.insert()
+      WebhookRecovery.enqueue_for_system(receipt)
     end)
   end
 
