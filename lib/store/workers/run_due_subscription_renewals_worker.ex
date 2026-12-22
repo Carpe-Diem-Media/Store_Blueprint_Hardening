@@ -59,9 +59,10 @@ defmodule Store.Workers.RunDueSubscriptionRenewalsWorker do
         do: Map.put(args, "after_renewal_at", DateTime.to_iso8601(timestamp)),
         else: args
 
-    # The same cursor may already have been processed by a prior page retry.
+    # A cursor may already be complete. Oban Basic also returns a built,
+    # unpersisted job when it cannot acquire the uniqueness lock.
     case new(args) |> Oban.insert() do
-      {:ok, %Oban.Job{id: id}} when is_integer(id) -> :ok
+      {:ok, %Oban.Job{__meta__: %{state: :loaded}}} -> :ok
       {:ok, %Oban.Job{}} -> {:error, :renewal_page_insert_unconfirmed}
       {:error, reason} -> {:error, reason}
     end
