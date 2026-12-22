@@ -80,6 +80,30 @@ defmodule Store.Workers.ProcessWebhookReceiptWorkerTest do
     assert is_nil(processed.error_detail)
   end
 
+  test "a second intent for an applied order remains visible for reconciliation" do
+    order = create_order!()
+    first = create_submitted_payment_intent!(order.id)
+
+    original =
+      create_payment_receipt!("evt_first", "payment_intent.succeeded", first, "succeeded")
+
+    assert :ok = perform_job(ProcessWebhookReceiptWorker, %{"webhook_receipt_id" => original.id})
+    other = create_submitted_payment_intent!(order.id)
+
+    conflict =
+      create_payment_receipt!("evt_other", "payment_intent.succeeded", other, "succeeded")
+
+    assert {:error, %Error{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             perform_job(ProcessWebhookReceiptWorker, %{"webhook_receipt_id" => conflict.id})
+
+    failed = fetch_receipt!(conflict.id)
+    assert failed.processing_status == "failed"
+    assert failed.error_detail =~ "reconciliation_required"
+
+    assert Store.Repo.get_by!(PaymentApplication, order_id: order.id).payment_intent_id ==
+             first.id
+  end
+
   test "missing payment intent stays retryable" do
     intent = %{
       id: Ecto.UUID.generate(),

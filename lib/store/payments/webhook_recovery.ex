@@ -59,17 +59,19 @@ defmodule Store.Payments.WebhookRecovery do
 
   def recover_for_system(opts \\ []) do
     limit = Keyword.get(opts, :limit, 50) |> max(1) |> min(100)
-    _ = rescue_stale_jobs(limit)
+    receipt_id = Keyword.get(opts, :receipt_id)
+    _ = rescue_stale_jobs(limit, receipt_id)
 
     %{rows: ids} =
       Repo.query!(
         """
         SELECT r.id::text FROM webhook_receipts r
         WHERE #{@pending} AND r.recovery_due_at <= timezone('utc', now())
+          AND ($2::text IS NULL OR r.id = $2::text::uuid)
           AND NOT #{@active}
         ORDER BY r.recovery_due_at, r.id LIMIT $1
         """,
-        [limit]
+        [limit, receipt_id]
       )
 
     count = Enum.count(ids, fn [id] -> match?({:ok, %Oban.Job{}}, dispatch(id, :sweep)) end)
@@ -162,11 +164,12 @@ defmodule Store.Payments.WebhookRecovery do
 
   # Only reclaim this pair of workers. Keep the attempt count and let the
   # normal receipt sweep reconcile exhausted or pruned jobs.
-  defp rescue_stale_jobs(limit) do
+  defp rescue_stale_jobs(limit, receipt_id) do
     Repo.query!(
       """
       WITH stale AS (
         SELECT id FROM oban_jobs WHERE worker IN #{@workers} AND state = 'executing'
+          AND ($2::text IS NULL OR args->>'webhook_receipt_id' = $2::text)
           AND attempted_at < timezone('utc', now()) - interval '15 minutes'
         ORDER BY attempted_at, id LIMIT $1 FOR UPDATE SKIP LOCKED
       )
@@ -176,7 +179,7 @@ defmodule Store.Payments.WebhookRecovery do
         discarded_at = CASE WHEN attempt >= max_attempts THEN timezone('utc', now()) END
       FROM stale WHERE stale.id = j.id
       """,
-      [limit]
+      [limit, receipt_id]
     )
   end
 end

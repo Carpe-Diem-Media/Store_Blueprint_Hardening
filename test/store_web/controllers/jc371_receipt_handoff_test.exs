@@ -4,7 +4,10 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
   import Phoenix.ConnTest
   import Plug.Conn
 
+  import Ecto.Query, only: [from: 2]
   alias Ecto.Adapters.SQL.Sandbox
+  alias Oban.Engine
+  alias Oban.Queues.Executor
   alias Store.DirectRepo
   alias Store.Orders.Order
   alias Store.Payments.PaymentIntent
@@ -156,7 +159,7 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
     {:ok, tasks} =
       Repo.transaction(fn ->
         Repo.query!("SELECT id FROM webhook_receipts WHERE id = $1::text::uuid FOR UPDATE", [id])
-        workers = Enum.map(1..2, fn _ -> Task.async(fn -> sweep(observer) end) end)
+        workers = Enum.map(1..2, fn _ -> Task.async(fn -> sweep(observer, id) end) end)
         assert_receive {:sweeper, first}, 5_000
         assert_receive {:sweeper, second}, 5_000
         assert first != second
@@ -187,7 +190,7 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
 
     assert {:ok, _count} =
              Sandbox.unboxed_run(DirectRepo, fn ->
-               WebhookRecovery.recover_for_system(limit: 50)
+               WebhookRecovery.recover_for_system(receipt_id: receipt.id)
              end)
 
     assert %{rows: rows} =
@@ -235,16 +238,21 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
     refute_received {:provider_request, "POST", _}
   end
 
-  for boundary <- [:claimed, :webhook_evidence_recorded, :webhook_processed] do
+  for boundary <- [
+        :claimed,
+        :webhook_evidence_recorded,
+        :webhook_outcome_applied,
+        :webhook_processed
+      ] do
     test "death after #{boundary} preserves one application after recovery", ctx do
       crash_and_recover!(ctx, unquote(boundary))
     end
   end
 
-  defp sweep(observer) do
+  defp sweep(observer, id) do
     Sandbox.unboxed_run(Repo, fn ->
       send(observer, {:sweeper, backend()})
-      WebhookRecovery.recover_for_system(limit: 1)
+      WebhookRecovery.recover_for_system(receipt_id: id, limit: 1)
     end)
   end
 
@@ -289,7 +297,7 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
       receipt_id
     ])
 
-    assert {:ok, count} = WebhookRecovery.recover_for_system(limit: 50)
+    assert {:ok, count} = WebhookRecovery.recover_for_system(receipt_id: receipt.id)
     assert count >= 1
     assert [[job_id]] = jobs(receipt_id)
 
@@ -316,9 +324,10 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
     assert_receive {:committed, ^pid, worker_backend, ^receipt_id}, 10_000
     refute worker_backend == ctx.observer
 
-    if boundary == :webhook_processed do
+    if boundary in [:webhook_outcome_applied, :webhook_processed] do
       assert_paid_once!(fixture)
-      assert Repo.get!(WebhookReceipt, receipt_id).processing_status == "processed"
+      expected = if boundary == :webhook_processed, do: "processed", else: "processing"
+      assert Repo.get!(WebhookReceipt, receipt_id).processing_status == expected
     else
       assert [[0]] ==
                Repo.query!(
@@ -343,9 +352,14 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
       job_id
     ])
 
-    assert {:ok, _} = WebhookRecovery.recover_for_system(limit: 1)
+    assert {:ok, _} = WebhookRecovery.recover_for_system(receipt_id: receipt_id, limit: 1)
     assert Repo.get!(Oban.Job, job_id).state == "retryable"
-    assert :ok = run_worker(receipt_id)
+    assert :success = restart_persisted_job(job_id)
+
+    assert %Oban.Job{state: "completed", attempt: 2, completed_at: %DateTime{}} =
+             Repo.get!(Oban.Job, job_id)
+
+    assert [[^job_id]] = jobs(receipt_id)
     assert_paid_once!(fixture)
     current = Repo.get!(WebhookReceipt, receipt_id)
     assert current.processing_status == "processed"
@@ -353,6 +367,36 @@ defmodule StoreWeb.JC371ReceiptHandoffTest do
     assert current.verified_at == receipt.verified_at
     assert current.provider_event_id == ctx.event
     refute_received {:provider_request, "POST", _}
+  end
+
+  defp restart_persisted_job(job_id) do
+    # Scope the producer to this fixture so it cannot claim another test's work.
+    queue = "jc371_#{job_id}"
+
+    assert %{num_rows: 1} =
+             Repo.query!("UPDATE oban_jobs SET queue=$1 WHERE id=$2 AND state='retryable'", [
+               queue,
+               job_id
+             ])
+
+    Task.async(fn ->
+      Sandbox.unboxed_run(Repo, fn -> execute_recovered_job(queue, job_id) end)
+    end)
+    |> Task.await(15_000)
+  end
+
+  defp execute_recovered_job(queue, job_id) do
+    Sandbox.unboxed_run(DirectRepo, fn ->
+      conf = Oban.config()
+      query = from j in Oban.Job, where: j.id == ^job_id
+      assert {:ok, [%{id: ^job_id}]} = Engine.stage_jobs(conf, query, limit: 1)
+      assert {:ok, meta} = Engine.init(conf, queue: queue, limit: 1)
+
+      assert {:ok, {_, [%Oban.Job{id: ^job_id, attempt: 2} = job]}} =
+               Engine.fetch_jobs(conf, meta, %{})
+
+      conf |> Executor.new(job, safe: false, ack: true) |> Executor.call() |> Map.fetch!(:state)
+    end)
   end
 
   defp claim_and_perform(ctx, parent, boundary, job_id, receipt_id) do

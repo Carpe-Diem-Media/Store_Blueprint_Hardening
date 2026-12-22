@@ -155,6 +155,9 @@ defmodule Store.Payments.Facade do
       {:already_processed, _receipt} ->
         :ok
 
+      {:ok, %WebhookReceipt{evidence_purged_at: purged_at} = purged} when not is_nil(purged_at) ->
+        escalate_purged(purged)
+
       {:ok, processing_receipt} ->
         result =
           with :ok <- Providers.ensure_enabled_provider(processing_receipt.provider) do
@@ -164,6 +167,15 @@ defmodule Store.Payments.Facade do
             )
           end
           |> classify_delayed_dependency()
+
+        if result == :ok do
+          emit_webhook_processed_telemetry(
+            :webhook_outcome_applied,
+            processing_receipt,
+            result,
+            started_at
+          )
+        end
 
         case mark_terminal_status(processing_receipt, result) do
           :ok ->
@@ -193,6 +205,9 @@ defmodule Store.Payments.Facade do
     case mark_processing(receipt) do
       {:already_processed, _receipt} ->
         :ok
+
+      {:ok, %WebhookReceipt{evidence_purged_at: purged_at} = purged} when not is_nil(purged_at) ->
+        escalate_purged(purged)
 
       {:ok, processing_receipt} ->
         result =
@@ -275,6 +290,14 @@ defmodule Store.Payments.Facade do
     |> Ash.Changeset.filter(expr(processing_status != "processed"))
     |> Ash.update(domain: Store.Payments, context: %{system?: true}, authorize?: false)
     |> processed_on_stale(receipt.id)
+  end
+
+  defp escalate_purged(receipt) do
+    reason = "webhook evidence purged before completion"
+
+    with :ok <- mark_failed(receipt, Error.new("PAYMENT_OUTCOME_UNRESOLVED", reason)) do
+      {:discard, reason}
+    end
   end
 
   defp classify_delayed_dependency({:discard, reason})

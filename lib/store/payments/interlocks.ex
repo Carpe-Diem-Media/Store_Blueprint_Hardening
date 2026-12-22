@@ -123,8 +123,9 @@ defmodule Store.Payments.Interlocks do
              provider_event_key,
              evidence
            ) do
-      if outcome == :unresolved and Keyword.get(opts, :receipt_tracking?, false) do
-        {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "payment webhook outcome is unresolved")}
+      if outcome in [:unresolved, :reconciliation_required] and
+           Keyword.get(opts, :receipt_tracking?, false) do
+        {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "payment webhook outcome: #{outcome}")}
       else
         :ok
       end
