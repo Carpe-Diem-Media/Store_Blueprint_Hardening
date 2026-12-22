@@ -113,34 +113,32 @@ defmodule Store.Catalog.StockFastPath do
   end
 
   defp load_qty_from_db(variant_ids) do
-    rows =
-      Variant
-      |> join(:inner, [variant], product in Product, on: variant.product_id == product.id)
-      |> join(:left, [variant, _product], item in InventoryItem,
-        on: item.variant_id == variant.id
-      )
-      |> where([variant], variant.id in ^variant_ids)
-      |> select(
-        [variant, product, item],
-        {variant.id, product.product_kind, item.stock_on_hand, item.reserved_count,
-         item.allow_oversell}
-      )
-      |> Repo.all()
+    # Inventory can exist without a catalog row, and digital variants need no stock row.
+    query =
+      from requested in fragment(
+             "SELECT unnest(?::uuid[]) AS id",
+             type(^variant_ids, {:array, Ecto.UUID})
+           ),
+           left_join: item in InventoryItem,
+           on: item.variant_id == requested.id,
+           left_join: variant in Variant,
+           on: variant.id == requested.id,
+           left_join: product in Product,
+           on: product.id == variant.product_id,
+           select:
+             {type(requested.id, Ecto.UUID), product.product_kind, item.stock_on_hand,
+              item.reserved_count, item.allow_oversell}
 
-    base_map =
-      Map.new(rows, fn {variant_id, product_kind, stock_on_hand, reserved_count, allow_oversell} ->
-        qty =
-          if product_kind == :digital or allow_oversell == true do
-            :infinite
-          else
-            max((stock_on_hand || 0) - (reserved_count || 0), 0)
-          end
+    Map.new(Repo.all(query), fn {variant_id, product_kind, stock_on_hand, reserved_count,
+                                 allow_oversell} ->
+      qty =
+        if product_kind == :digital or allow_oversell == true do
+          :infinite
+        else
+          max((stock_on_hand || 0) - (reserved_count || 0), 0)
+        end
 
-        {variant_id, qty}
-      end)
-
-    Enum.reduce(variant_ids, base_map, fn variant_id, acc ->
-      Map.put_new(acc, variant_id, 0)
+      {variant_id, qty}
     end)
   end
 
