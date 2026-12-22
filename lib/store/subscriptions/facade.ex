@@ -2988,14 +2988,20 @@ defmodule Store.Subscriptions.Facade do
     now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
 
     case due_renewal_key(subscription, now) do
-      {:ok, renewal_key} ->
-        %{"subscription_id" => subscription.id, "renewal_key" => renewal_key}
-        |> ProcessSubscriptionRenewalWorker.new()
-        |> Oban.insert()
+      {:ok, key} ->
+        case ProcessSubscriptionRenewalWorker.enqueue(subscription.id, key) do
+          {:ok, :protected} ->
+            {:error, Error.new("INTERNAL_ERROR", "renewal retry is cancelled or suspended")}
 
-        :ok
+          {:ok, _outcome} ->
+            :ok
 
-      _ ->
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      # A replay without a resolved occurrence has no authority to enqueue.
+      {:error, _reason} ->
         :ok
     end
   end
