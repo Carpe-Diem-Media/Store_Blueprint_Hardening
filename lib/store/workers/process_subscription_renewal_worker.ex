@@ -1,6 +1,7 @@
 defmodule Store.Workers.ProcessSubscriptionRenewalWorker do
   @moduledoc false
 
+  # A completed technical noop must not block a later business retry.
   # Retained cancelled jobs deduplicate later sweeps. Normal Oban pruning can
   # permit another job; strict rejection still prevents provider submission.
   use Oban.Worker,
@@ -9,10 +10,34 @@ defmodule Store.Workers.ProcessSubscriptionRenewalWorker do
     unique: [
       period: :infinity,
       fields: [:worker, :args],
-      states: [:suspended, :available, :scheduled, :executing, :retryable, :completed, :cancelled]
+      states: [:suspended, :available, :scheduled, :executing, :retryable, :cancelled]
     ]
 
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+  alias Store.Support.Errors.Error
+
+  @doc false
+  def enqueue(subscription_id, renewal_key, opts \\ []) do
+    %{"subscription_id" => subscription_id, "renewal_key" => renewal_key}
+    |> new(opts)
+    |> Oban.insert()
+    |> enqueue_result()
+  end
+
+  # Oban Basic may return a conflict with no row when the unique lock is busy.
+  @doc false
+  def enqueue_result({:ok, %Oban.Job{id: id, conflict?: true, state: state}})
+      when is_integer(id) and state in ["cancelled", "suspended"], do: {:ok, :protected}
+
+  def enqueue_result({:ok, %Oban.Job{id: id, state: state, conflict?: conflict?}})
+      when is_integer(id) and state in ["available", "scheduled", "executing", "retryable"] do
+    if conflict?, do: {:ok, :existing}, else: {:ok, :inserted}
+  end
+
+  def enqueue_result({:ok, %Oban.Job{}}),
+    do: {:error, Error.new("INTERNAL_ERROR", "renewal job insertion was not confirmed")}
+
+  def enqueue_result({:error, reason}), do: {:error, reason}
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"subscription_id" => subscription_id} = args})

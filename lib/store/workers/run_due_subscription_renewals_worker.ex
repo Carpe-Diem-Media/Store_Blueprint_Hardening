@@ -13,9 +13,9 @@ defmodule Store.Workers.RunDueSubscriptionRenewalsWorker do
   def perform(%Oban.Job{args: args}) when is_map(args) do
     with {:ok, opts} <- parse_opts(args),
          {:ok, page} <- SubscriptionsFacade.list_due_renewal_job_page_for_system(opts),
-         :ok <- enqueue_due_jobs(page.jobs),
+         result = enqueue_due_jobs(page.jobs),
          :ok <- enqueue_next_page(page, Keyword.fetch!(opts, :limit)) do
-      :ok
+      result
     else
       {:error, reason} -> {:error, reason}
       {:discard, _reason} = discard -> discard
@@ -59,32 +59,24 @@ defmodule Store.Workers.RunDueSubscriptionRenewalsWorker do
         do: Map.put(args, "after_renewal_at", DateTime.to_iso8601(timestamp)),
         else: args
 
+    # The same cursor may already have been processed by a prior page retry.
     case new(args) |> Oban.insert() do
-      {:ok, _job} -> :ok
+      {:ok, %Oban.Job{id: id}} when is_integer(id) -> :ok
+      {:ok, %Oban.Job{}} -> {:error, :renewal_page_insert_unconfirmed}
       {:error, reason} -> {:error, reason}
     end
   end
 
   defp enqueue_due_jobs(due_jobs) do
-    Enum.reduce_while(due_jobs, :ok, fn due_job, :ok ->
-      case enqueue_due_job(due_job) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
+    # One contended insert must not starve the rest of the batch or its continuation.
+    Enum.reduce(due_jobs, :ok, fn job, result ->
+      case ProcessSubscriptionRenewalWorker.enqueue(job.subscription_id, job.renewal_key,
+             schedule_in: job.schedule_in
+           ) do
+        {:ok, _outcome} -> result
+        {:error, reason} -> {:error, reason}
       end
     end)
-  end
-
-  defp enqueue_due_job(due_job) do
-    %{
-      "subscription_id" => due_job.subscription_id,
-      "renewal_key" => due_job.renewal_key
-    }
-    |> ProcessSubscriptionRenewalWorker.new(schedule_in: due_job.schedule_in)
-    |> Oban.insert()
-    |> case do
-      {:ok, _job} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
   end
 
   defp parse_datetime(nil), do: {:ok, nil}
