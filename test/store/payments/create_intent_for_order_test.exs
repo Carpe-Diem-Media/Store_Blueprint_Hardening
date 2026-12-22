@@ -718,6 +718,66 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert payment_application_count(checkout.order_id) == 1
   end
 
+  test "a download archived during hosted checkout remains recoverable after the last retry" do
+    {variant_id, _, _} = published_variant_with_admin!("ZAR", :digital)
+    link = create_digital_link_for_variant!(variant_id)
+    create_pricing_rules!("ZA", "WC", "ZAR")
+    {user, checkout} = start_paystack_checkout!(variant_id)
+
+    {:ok, finalize} =
+      CheckoutFinalizeInput.new(%{billing_country_code: "ZA", billing_region_code: "WC"})
+
+    {:ok, checkout} = Checkout.finalize_totals(user, checkout.checkout_key, finalize)
+    configure_paystack!(checkout.grand_total_minor, "success")
+    {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+    assert {:ok, _} = Payments.create_intent_for_order(user, checkout.checkout_key, input)
+    receive_paystack_initialization!()
+
+    archived =
+      DigitalAsset
+      |> Repo.get!(link.digital_asset_id)
+      |> Ash.Changeset.for_update(:archive, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
+
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    verify = %ObservePaymentIntentInput{payment_intent_id: intent.id}
+    assert {:ok, verified} = PaymentsFacade.observe_payment_intent_for_system(verify)
+
+    assert {:ok, %{outcome: :authoritative_success}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(verified)
+
+    assert [job] = grant_jobs(%{"order_id" => checkout.order_id})
+    assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} = IssueGrantsForPaidOrderWorker.perform(job)
+
+    last =
+      job
+      |> Ecto.Changeset.change(
+        state: "executing",
+        attempt: job.max_attempts,
+        attempted_at: DateTime.utc_now()
+      )
+      |> Repo.update!()
+
+    assert {:snooze, 3600} = IssueGrantsForPaidOrderWorker.perform(last)
+    assert :ok = Oban.Engine.snooze_job(%{Oban.config() | repo: Repo}, last, 3600)
+    scheduled = Repo.get!(Oban.Job, last.id)
+    assert scheduled.state == "scheduled"
+    assert scheduled.meta["snoozed"] == 1
+    assert scheduled.attempt < scheduled.max_attempts
+    {:ok, query} = DownloadGrantIndexQuery.new(%{})
+    assert {:ok, []} = DigitalFacade.list_download_grants_for_user(user, query)
+
+    archived
+    |> Ash.Changeset.for_update(:update, %{status: :active}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
+
+    assert :ok = IssueGrantsForPaidOrderWorker.perform(last)
+    assert :ok = IssueGrantsForPaidOrderWorker.perform(last)
+    assert {:ok, [grant]} = DigitalFacade.list_download_grants_for_user(user, query)
+    assert grant.digital_asset_id == link.digital_asset_id
+    assert payment_application_count(checkout.order_id) == 1
+  end
+
   defp grant_jobs(args) do
     Oban.Testing.all_enqueued(Repo, worker: IssueGrantsForPaidOrderWorker, args: args)
   end

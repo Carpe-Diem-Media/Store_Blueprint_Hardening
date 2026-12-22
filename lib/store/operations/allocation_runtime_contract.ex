@@ -64,7 +64,27 @@ defmodule Store.Operations.AllocationRuntimeContract do
     unless installed?,
       do: raise("allocation triggers pending; use Store.Release.migrate_allocation_foundation/0")
 
+    unless SQL.query!(repo, "SELECT 1 FROM schema_migrations WHERE version = 20261125182533", []).rows ==
+             [[1]] do
+      raise "digital checkout migration pending; use Store.Release.migrate_allocation_foundation/0"
+    end
+
     check_protections!(repo)
+  end
+
+  @doc "Checks the checkout writes using the connected runtime login."
+  def check_checkout_grants!(repo) do
+    sql = """
+    SELECT has_column_privilege('public.order_line_items', 'digital_only_snapshot', 'INSERT')
+       AND has_column_privilege('public.orders', 'billing_country_code', 'UPDATE')
+       AND has_column_privilege('public.orders', 'billing_region_code', 'UPDATE')
+    """
+
+    unless SQL.query!(repo, sql, []).rows == [[true]] do
+      raise "checkout grants missing; use Store.Release.migrate_allocation_foundation/0"
+    end
+
+    :ok
   end
 
   @doc "Checks the fixed protection trigger manifest after installation. No writes."

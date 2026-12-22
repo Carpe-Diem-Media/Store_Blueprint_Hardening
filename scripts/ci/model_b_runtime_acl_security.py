@@ -48,11 +48,27 @@ def prepare_contract(h, owner, env):
             owner(f'REVOKE {permission} ON {target} FROM {role};')
             migrate(False)
             owner(f'GRANT {permission} ON {target} TO {role};')
+
+    def check_checkout_grants(success):
+        result = subprocess.run(['mix', 'run', '--no-start', 'scripts/ci/model_b_contract_migrate.exs',
+                                 'checkout-grants'], env=env, text=True, capture_output=True,
+                                timeout=180, check=False)
+        if (result.returncode == 0) != success or (not success and 'checkout grants missing' not in result.stdout):
+            raise RuntimeError('ordinary checkout grant guard disposition mismatch')
+
     # The checkout columns appear only after the foundation preflight.
     migrate(False, missing_checkout_grants=True)
+    check_checkout_grants(False)
     checkout = Path('scripts/deployment/digital_checkout_runtime_grants.sql').resolve()
     owner(f'\\set repo_role {h.RUNTIME}\n\\set direct_repo_role {h.DIRECT_RUNTIME}\n\\i {checkout}\n')
     migrate(True)
+
+    check_checkout_grants(True)
+    owner(f'REVOKE UPDATE (billing_region_code) ON public.orders FROM {h.DIRECT_RUNTIME};')
+    check_checkout_grants(False)
+    owner(f'GRANT UPDATE (billing_region_code) ON public.orders TO {h.DIRECT_RUNTIME};')
+    check_checkout_grants(True)
+    print('PASS checkout_write_guard_both_runtime_logins', flush=True)
 
     table = 'public.order_line_component_allocation_sets'
     trigger = 'membership_allocation_validate_accept'

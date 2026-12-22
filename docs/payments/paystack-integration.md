@@ -317,6 +317,16 @@ Sandbox initialization and verification use the decoder, including the verificat
 The workstation tunnel and its access proxy are temporary test infrastructure. The browser access form reached Store sign-in with an HTTP `303` followed by `200` after its referrer policy was corrected to preserve the form's same-origin `Origin` header. Cross-origin form submissions still returned `403`. The signed ping returned `200` and the unsigned webhook request returned `401` on the same hostname. The subsequent hosted payment also returned the buyer to Store automatically, as recorded below.
 
 
+## Test Mode API recheck on 2026-12-22
+
+At 19:19 UTC a direct authenticated lookup of a fresh unused checkout reference
+returned HTTP 400 with `transaction_not_found`. A card-only initialization for
+1,000 ZAR minor units using a different fresh reference returned HTTP 200.
+Immediate verification returned HTTP 200 with the exact reference, amount,
+currency, `domain=test` and `status=abandoned`. The hosted page was never opened.
+This probe checked authentication and unpaid checkout only. It did not charge
+a card, acquire a reusable authorization or exercise the Store renewal worker.
+
 ## Reproduce the provider evidence
 
 1. Use a restricted key in Paystack Test Mode with `transactions:write`, which includes transaction reads. The direct probe used `NEWYOU_PAYSTACK_TEST_RESTRICTED_KEY` supplied from a private, owner-readable file outside the repository. Supply separate test webhook signing credentials and additional API scopes only for the endpoints under test. [Restricted scopes and authentication](https://paystack.com/docs/v2/api/authentication)

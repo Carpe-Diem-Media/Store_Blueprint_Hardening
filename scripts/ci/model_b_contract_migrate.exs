@@ -28,7 +28,21 @@ configs =
 owner = config.(System.fetch_env!("PGUSER"), System.fetch_env!("PGPASSWORD"))
 
 try do
-  Store.Operations.AllocationRuntimeContract.migrate!(configs, owner, "model_b_owner")
+  if "checkout-grants" in System.argv() do
+    for config <- configs do
+      repo = Store.Operations.AllocationRuntimeContract.MigrationRepo
+      {:ok, _} = Application.ensure_all_started(:ecto_sql)
+      {:ok, pid} = repo.start_link(Keyword.put(config, :pool_size, 1))
+
+      try do
+        Store.Operations.AllocationRuntimeContract.check_checkout_grants!(repo)
+      after
+        Supervisor.stop(pid)
+      end
+    end
+  else
+    Store.Operations.AllocationRuntimeContract.migrate!(configs, owner, "model_b_owner")
+  end
   IO.puts("PASS supported_allocation_runtime_preflight_and_migration")
 rescue
   error in RuntimeError ->

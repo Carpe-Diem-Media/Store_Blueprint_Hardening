@@ -37,7 +37,10 @@ if that inventory is unknown. Do not infer authority from a role's name.
 ## Staging and fail-closed preflight
 
 The ordinary `Store.Release.migrate`, `migrate_direct_repo` and `migrate_all`
-entrypoints reject a pending allocation trigger migration. Use the dedicated
+entrypoints reject pending allocation triggers and digital checkout migration
+`20261125182533`, including upgrades with all nine foundation migrations installed.
+They also check the checkout column privileges through both runtime logins, so
+retrying after a failed grant postflight cannot silently pass. Use the dedicated
 entrypoint with operator-only environment injection:
 
 ```sh

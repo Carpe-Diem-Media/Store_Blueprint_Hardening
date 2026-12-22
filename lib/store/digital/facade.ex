@@ -528,7 +528,10 @@ defmodule Store.Digital.Facade do
     if Enum.any?(line_items, fn line_item ->
          line_item.digital_only_snapshot and Map.get(entries_by_line_id, line_item.id, []) == []
        end) do
-      {:error, Error.new("DIGITAL_GRANT_DENIED", "digital product asset is unavailable")}
+      {:error,
+       Error.new("DIGITAL_GRANT_DENIED", "digital product asset is unavailable", %{
+         reason: :digital_asset_unavailable
+       })}
     else
       :ok
     end

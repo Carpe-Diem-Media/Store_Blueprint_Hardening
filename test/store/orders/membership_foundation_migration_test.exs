@@ -30,7 +30,15 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
                  []
                )
 
-      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 11
+      assert length(Ecto.Migrator.run(db.repo, path, :up, to: 20_261_117_120_000, log: false)) ==
+               9
+
+      assert_raise RuntimeError, ~r/digital checkout migration pending/, fn ->
+        AllocationRuntimeContract.guard_standard_migrations!(db.repo)
+      end
+
+      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 2
+      assert :ok = AllocationRuntimeContract.check_checkout_grants!(db.repo)
 
       assert length(Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_195_399, log: false)) ==
                7
