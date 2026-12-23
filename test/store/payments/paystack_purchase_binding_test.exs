@@ -802,6 +802,104 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  test "replacement cannot redirect failed verification or suppress a later success", ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    configure_renewal(ctx, "failed")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert_receive {:observed, ^reference}
+    original = collection_for(subscription)
+    assert {:ok, _} = select_card(ctx.actor, subscription, selected)
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+
+    receipt = renewal_receipt(reference, amount, 876_124)
+
+    configure_renewal(
+      Map.merge(ctx, %{authorization: "AUTH_selected", email: "selected@example.test"}),
+      "success"
+    )
+
+    assert {:error, %{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    current = Repo.get!(Subscription, subscription.id)
+    assert current.current_period_end_at == subscription.current_period_end_at
+    assert current.dunning_attempt_count == subscription.dunning_attempt_count
+    assert current.paystack_purchase_intent_id == selected.id
+    assert excess_rows(original.renewal_attempt_id) == []
+
+    configure_renewal(ctx, "success")
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    settled = collection_for(subscription)
+    assert settled.id == original.id
+    assert settled.paystack_purchase_intent_id == ctx.intent.id
+    assert settled.financial_outcome == :verified_success
+
+    assert DateTime.after?(
+             Repo.get!(Subscription, subscription.id).current_period_end_at,
+             subscription.current_period_end_at
+           )
+
+    refute_received {:posted, _}
+  end
+
+  for {winner, extra} <- [{876_124, 876_125}, {876_125, 876_124}] do
+    @tag winner: winner, extra: extra
+    test "after replacement the first verified success #{winner} wins despite callback replay",
+         ctx do
+      {subscription, job} = due_paystack(ctx)
+
+      selected =
+        another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+      configure_renewal(ctx, "pending")
+      assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+      assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+      assert_receive {:observed, ^reference}
+      original = collection_for(subscription)
+      assert {:ok, _} = select_card(ctx.actor, subscription, selected)
+      verify_callback(ctx, reference, amount, ctx.winner)
+      extended = Repo.get!(Subscription, subscription.id).current_period_end_at
+      assert DateTime.after?(extended, subscription.current_period_end_at)
+      assert excess_rows(original.renewal_attempt_id) == []
+
+      for id <- [ctx.extra, ctx.winner, ctx.extra],
+          do: verify_callback(ctx, reference, amount, id)
+
+      renewal = Repo.get!(RenewalAttempt, original.renewal_attempt_id)
+      application = Repo.get_by!(PaymentApplication, order_id: renewal.order_id)
+      assert application.payment_intent_id == original.payment_intent_id
+      assert [[extra_id, renewal_id, application_id, _, ^amount, "ZAR"]] = excess_rows(renewal.id)
+
+      assert {extra_id, renewal_id, application_id} ==
+               {to_string(ctx.extra), renewal.id, application.id}
+
+      assert collection_for(subscription).id == original.id
+      assert Repo.get!(Subscription, subscription.id).current_period_end_at == extended
+      refute_received {:posted, _}
+    end
+  end
+
+  defp verify_callback(ctx, reference, amount, id) do
+    configure_renewal(Map.put(ctx, :transaction_id, id), "success")
+    receipt = renewal_receipt(reference, amount, id)
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+  end
+
   @tag real_connections: true, race_order: :selection
   test "a claim waits for committed card selection on another connection", ctx do
     selection_first(ctx)
