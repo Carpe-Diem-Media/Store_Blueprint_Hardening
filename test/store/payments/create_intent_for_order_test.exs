@@ -31,6 +31,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Workers.EnsureFulfillmentForPaidOrderWorker
   alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
   alias Store.Workers.ExpirePendingProviderSetupOrdersWorker
+  alias Store.Workers.ProcessSubscriptionRenewalWorker
   alias Store.Workers.ProcessWebhookReceiptWorker
 
   setup context do
@@ -867,11 +868,18 @@ defmodule Store.Payments.CreateIntentForOrderTest do
              Checkout.finalize_totals(user, checkout.checkout_key, finalize)
   end
 
-  test "opt-in Paystack subscription checkout binds the paid card before activating once" do
+  test "Paystack checkout binds the paid card, activates once and renews access once" do
     flags = Application.get_env(:store, :subscription_features, [])
     key = Application.fetch_env(:store, :paystack_credential_key)
 
+    renewal_mode = Application.fetch_env(:store, :paystack_renewal_test_mode)
+
     on_exit(fn ->
+      case renewal_mode do
+        :error -> Application.delete_env(:store, :paystack_renewal_test_mode)
+        {:ok, value} -> Application.put_env(:store, :paystack_renewal_test_mode, value)
+      end
+
       Application.put_env(:store, :subscription_features, flags)
       Application.delete_env(:store, :paystack_subscription_test_mode)
 
@@ -892,7 +900,13 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         base_variant_currency_code: "ZAR"
       })
 
-    plan = Store.SubscriptionsFixtures.create_subscription_plan!(%{currency: "ZAR"})
+    plan =
+      Store.SubscriptionsFixtures.create_subscription_plan!(%{
+        currency: "ZAR",
+        entitlement_kind: :membership_access,
+        entitlement_scope_key: "membership:#{Ash.UUIDv7.generate()}"
+      })
+
     Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
     Store.SubscriptionsFixtures.create_plan_revision!(plan)
     {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
@@ -939,7 +953,61 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert subscription.provider_billing_ref ==
              PaystackCredential.method_ref("AUTH_purchase")
 
+    assert payment_application_count(checkout.order_id) == 1
+    initial = active_grant!(subscription)
+    assert initial.user_id == user.id
+    assert initial.scope_key == plan.entitlement_scope_key
+
+    configure_paystack!(plan.amount_minor, {:subscription, email})
+    Application.put_env(:store, :paystack_renewal_test_mode, true)
+
+    Store.Repo.query!(
+      "UPDATE subscriptions SET next_renewal_at=now()-interval '1 second' WHERE id=$1::text::uuid",
+      [subscription.id]
+    )
+
+    args = %{subscription_id: subscription.id}
+    assert :ok = perform_job(ProcessSubscriptionRenewalWorker, args)
+
+    assert_receive {:renewal_charge,
+                    %{
+                      "reference" => reference,
+                      "email" => ^email,
+                      "authorization_code" => "AUTH_purchase",
+                      "currency" => "ZAR",
+                      "amount" => amount
+                    }}
+
+    assert amount == plan.amount_minor
+    assert_receive {:renewal_verified, ^reference}
+    renewed = Store.Repo.get!(Store.Subscriptions.Subscription, subscription.id)
+    assert DateTime.after?(renewed.current_period_end_at, subscription.current_period_end_at)
+    grant = active_grant!(renewed)
+    assert grant.user_id == user.id
+    assert grant.scope_key == plan.entitlement_scope_key
+    assert grant.valid_to_at == renewed.current_period_end_at
+    assert DateTime.after?(grant.valid_to_at, initial.valid_to_at)
+    assert :ok = perform_job(ProcessSubscriptionRenewalWorker, args)
+    assert :ok = EnsureSubscriptionsForPaidOrderWorker.perform(job)
+    assert active_grant!(renewed) == grant
+
+    assert Store.Repo.get!(Store.Subscriptions.Subscription, subscription.id).current_period_end_at ==
+             renewed.current_period_end_at
+
+    attempt =
+      Store.Repo.get_by!(Store.Subscriptions.RenewalAttempt, subscription_id: subscription.id)
+
+    assert payment_application_count(attempt.order_id) == 1
+    refute_received {:renewal_charge, _}
     refute_received {:paystack_initialized, _}
+  end
+
+  defp active_grant!(subscription) do
+    Store.Repo.get_by!(Store.Entitlements.EntitlementGrant,
+      source_kind: :subscription,
+      source_id: subscription.id,
+      status: :active
+    )
   end
 
   defp finalized_paystack_checkout!,
@@ -1004,6 +1072,16 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         send(owner, {:paystack_initialized, request})
         initialize.(conn, request)
 
+      %{method: "POST", request_path: "/transaction/charge_authorization"} = conn ->
+        {:ok, data, conn} = Plug.Conn.read_body(conn)
+        send(owner, {:renewal_charge, Jason.decode!(data)})
+        Plug.Conn.send_resp(conn, 504, "")
+
+      %{method: "GET", request_path: "/transaction/verify/renewal-" <> suffix} = conn ->
+        reference = "renewal-" <> suffix
+        send(owner, {:renewal_verified, reference})
+        stub_paystack_verification(conn, reference, amount, payment_status)
+
       %{method: "GET", request_path: "/transaction/verify/" <> reference} = conn ->
         stub_paystack_verification(conn, reference, amount, payment_status)
     end
@@ -1053,7 +1131,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
   defp stub_paystack_verification(conn, reference, amount, {:subscription, email}) do
     paystack_reply(conn, %{
-      "id" => 831_763,
+      "id" => if(String.starts_with?(reference, "renewal-"), do: 831_764, else: 831_763),
       "reference" => reference,
       "domain" => "test",
       "amount" => amount,
