@@ -9,7 +9,7 @@ defmodule Store.Workers.JC365PaidHandoffTest do
   alias Oban.Queues.Executor
   alias Store.Catalog.{Product, Variant}
   alias Store.DirectRepo
-  alias Store.Orders.{Order, OrderLineItem}
+  alias Store.Orders.{Order, OrderAdjustment, OrderLineItem}
   alias Store.Payments.{PaidHandoffs, PaymentIntent, WebhookReceipt}
   alias Store.Repo
   alias Store.Workers.ProcessWebhookReceiptWorker
@@ -195,6 +195,17 @@ defmodule Store.Workers.JC365PaidHandoffTest do
         net_line_total_minor: 1_000
       })
       |> Ash.create!(domain: Store.Orders, authorize?: false)
+
+    # Physical checkout records shipping evidence even when shipping is free.
+    OrderAdjustment
+    |> Ash.Changeset.for_create(:create, %{
+      order_id: order.id,
+      sequence_no: 1,
+      currency: "USD",
+      kind: "shipping",
+      amount_minor: 0
+    })
+    |> Ash.create!(domain: Store.Orders, authorize?: false)
 
     order =
       order
@@ -453,6 +464,7 @@ defmodule Store.Workers.JC365PaidHandoffTest do
         fixture.payment_intent.id
       ])
 
+      Repo.query!("DELETE FROM order_adjustments WHERE order_id=$1::text::uuid", [order_id])
       Repo.query!("DELETE FROM order_line_items WHERE order_id=$1::text::uuid", [order_id])
       Repo.query!("DELETE FROM orders WHERE id=$1::text::uuid", [order_id])
 
