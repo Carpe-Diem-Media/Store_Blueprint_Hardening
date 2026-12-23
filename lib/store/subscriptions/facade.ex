@@ -4421,11 +4421,11 @@ defmodule Store.Subscriptions.Facade do
          attempt,
          now,
          live_revision,
-         true
+         worker?
        ) do
     # A prior worker may have committed payment but died before extending access.
     with {:ok, nil} <- exact_paid_renewal_success_handoff(attempt),
-         :ok <- recover_or_collect_paystack(subscription, attempt, now, live_revision),
+         :ok <- recover_or_collect_paystack(subscription, attempt, now, live_revision, worker?),
          {:ok, current} <- fetch_renewal_attempt_by_id(attempt.id),
          {:ok, nil} <- exact_paid_renewal_success_handoff(current) do
       :ok
@@ -4441,7 +4441,7 @@ defmodule Store.Subscriptions.Facade do
 
   # An in-flight charge belongs to the original order and reservation. A new
   # shipping quote must never decide the outcome of that charge.
-  defp recover_or_collect_paystack(subscription, attempt, now, live_revision) do
+  defp recover_or_collect_paystack(subscription, attempt, now, live_revision, worker?) do
     case reconcile_reached_for_attempt(subscription, attempt, now) do
       :not_reached ->
         collect_due_renewal(
@@ -4449,7 +4449,7 @@ defmodule Store.Subscriptions.Facade do
           attempt,
           now,
           live_revision,
-          Paystack.renewal_dispatch_enabled?()
+          worker? and Paystack.renewal_dispatch_enabled?()
         )
 
       result ->
@@ -6735,6 +6735,14 @@ defmodule Store.Subscriptions.Facade do
          reason,
          now
        ) do
+    :telemetry.execute(
+      [:store, :subscriptions, :renewal_failure_settlement_start],
+      %{count: 1},
+      %{
+        renewal_attempt_id: attempt.id
+      }
+    )
+
     transaction_result =
       Repo.transaction(fn ->
         with {:ok, locked_subscription} <-
@@ -6831,19 +6839,43 @@ defmodule Store.Subscriptions.Facade do
         {:ok, %{outcome: :success_won, handoff: handoff}}
 
       {:ok, nil} ->
-        persist_failure_and_dunning(
-          subscription,
-          attempt,
-          collection_attempt,
-          retry_policy,
-          reason,
-          now
-        )
+        with :ok <- ensure_no_pending_paystack_claim(subscription, attempt) do
+          persist_failure_and_dunning(
+            subscription,
+            attempt,
+            collection_attempt,
+            retry_policy,
+            reason,
+            now
+          )
+        end
 
       {:error, authority_error} ->
         {:error, authority_error}
     end
   end
+
+  # A different worker can commit a claim after checkout starts. Both paths
+  # lock the subscription and attempt, so this check holds through settlement.
+  defp ensure_no_pending_paystack_claim(%Subscription{provider: :paystack}, attempt) do
+    pending =
+      from c in RenewalCollectionAttempt,
+        where:
+          c.renewal_attempt_id == ^attempt.id and
+            c.dispatch_state == :may_have_been_reached and
+            c.financial_outcome in [:unresolved, :requires_action]
+
+    if Repo.exists?(pending) do
+      {:error,
+       Error.new("PAYMENT_OUTCOME_UNRESOLVED", "Paystack renewal awaits verification", %{
+         existing_collection_replay?: true
+       })}
+    else
+      :ok
+    end
+  end
+
+  defp ensure_no_pending_paystack_claim(_, _), do: :ok
 
   defp ensure_locked_dunning_attempt_identity(
          %Subscription{status: :active} = subscription,

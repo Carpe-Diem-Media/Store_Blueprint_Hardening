@@ -21,6 +21,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     Subscription
   }
 
+  alias Store.Subscriptions.Facade, as: SubscriptionsFacade
   alias Store.SubscriptionsFixtures, as: Fixtures
 
   alias Store.TestSupport.PhysicalRenewalFixtures
@@ -228,6 +229,20 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  test "the system facade cannot submit a fresh charge even with sandbox dispatch enabled", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+
+    assert {:error, %{code: "RENEWAL_DISPATCH_UNAVAILABLE"}} =
+             SubscriptionsFacade.process_due_subscription_renewal_for_system(subscription.id)
+
+    refute_received {:posted, _}
+    assert collection_for(subscription).dispatch_state == :not_started
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, _}
+    refute_received {:posted, _}
+  end
+
   @tag :physical
   test "a submitted physical renewal recovers at the original price after its rate is withdrawn",
        ctx do
@@ -256,6 +271,11 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
              ProcessSubscriptionRenewalWorker.perform(job)
 
     assert_receive {:observed, ^reference}
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             SubscriptionsFacade.process_due_subscription_renewal_for_system(subscription.id)
+
+    assert_receive {:observed, ^reference}
     pending = Repo.get!(Subscription, subscription.id)
     assert pending.status == :active
     assert pending.dunning_attempt_count == subscription.dunning_attempt_count
@@ -273,6 +293,36 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     assert settled.id == collection.id
     assert settled.financial_outcome == :verified_success
     assert settled.reservation_generation_id == collection.reservation_generation_id
+  end
+
+  @tag :physical
+  test "a claim committed after checkout fails prevents dunning under the settlement locks",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+    amount = ctx.intent.amount_received_minor + ctx.rule.shipping_cost_minor
+    configure_renewal(Map.put(ctx, :charge_amount, amount), "pending")
+    {winner, first} = pause_worker(job, :renewal_charge_dispatch_check)
+
+    ctx.rule
+    |> Ash.Changeset.for_update(:update, %{active: false}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Shipping, authorize?: false)
+
+    {loser, second} = pause_worker(job, :renewal_failure_settlement_start)
+    send(winner, :resume)
+    assert_receive {:DOWN, ^first, :process, ^winner, :normal}, 5000
+    assert_receive {:finished, {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}}}
+    assert_receive {:posted, %{"reference" => reference}}
+    assert_receive {:observed, ^reference}
+
+    send(loser, :resume)
+    assert_receive {:DOWN, ^second, :process, ^loser, :normal}, 5000
+    assert_receive {:finished, {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}}}
+    refute_received {:posted, _}
+    pending = Repo.get!(Subscription, subscription.id)
+    assert pending.status == :active
+    assert pending.dunning_attempt_count == subscription.dunning_attempt_count
+    assert Repo.get_by!(RenewalAttempt, subscription_id: subscription.id).status == :processing
+    assert collection_for(subscription).financial_outcome == :unresolved
   end
 
   test "ambiguous verification after the claim only retries GET and leaves dunning unchanged",
