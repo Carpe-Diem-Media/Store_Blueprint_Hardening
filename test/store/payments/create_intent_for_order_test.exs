@@ -3,6 +3,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   use Oban.Testing, repo: Store.DirectRepo
 
   import Ash.Expr
+  import Store.TestSupport.PaystackWebhookFixture
   require Ash.Query
 
   alias Store.Carts.Facade, as: CartsFacade
@@ -31,6 +32,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Workers.EnsureFulfillmentForPaidOrderWorker
   alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
   alias Store.Workers.ExpirePendingProviderSetupOrdersWorker
+  alias Store.Workers.ProcessRefundWebhookReceiptWorker
   alias Store.Workers.ProcessSubscriptionRenewalWorker
   alias Store.Workers.ProcessWebhookReceiptWorker
 
@@ -343,7 +345,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
           configure_paystack!(checkout.grand_total_minor, {:subscription, to_string(user.email)})
           {user, checkout}
         else
-          {user, checkout} = finalized_paystack_checkout!()
+          variant_id = published_variant_id!("ZAR")
+          if context[:download], do: create_digital_link_for_variant!(variant_id)
+          {user, checkout} = finalized_paystack_checkout!(variant_id, nil)
           configure_paystack!(checkout.grand_total_minor, "success")
           {user, checkout}
         end
@@ -398,6 +402,66 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       }
 
       %{refund: refund, data: data, attrs: attrs, opts: opts}
+    end
+
+    @tag dispatch: true, download: true
+    test "signed refund and subsequent polling converge on one adjustment and revoked download",
+         %{refund: refund, data: data} do
+      [grant_job] = grant_jobs(%{"order_id" => refund.order_id})
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(grant_job)
+      grant = Repo.get_by!(Store.Digital.DownloadGrant, order_id: refund.order_id)
+      assert grant.status == :active
+
+      stub_refund_lookup(data, "pending")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received {:refund_post, _}
+      assert_received :refund_lookup
+      assert Repo.get!(Store.Digital.DownloadGrant, grant.id).status == :active
+
+      stub_refund_lookup(data, "processed")
+      body = Jason.encode!(%{event: "refund.processed", data: data})
+
+      deliver = fn ->
+        conn = post_paystack(Phoenix.ConnTest.build_conn(), body)
+        Phoenix.ConnTest.json_response(conn, 200)["data"]["webhook_receipt_id"]
+      end
+
+      id = deliver.()
+      assert is_binary(id)
+      refute_received :refund_lookup
+
+      assert [job] =
+               Oban.Testing.all_enqueued(Repo,
+                 worker: ProcessRefundWebhookReceiptWorker,
+                 args: %{"webhook_receipt_id" => id}
+               )
+
+      assert :ok = ProcessRefundWebhookReceiptWorker.perform(job)
+      assert_received :refund_lookup
+      assert Repo.get!(Payments.WebhookReceipt, id).processing_status == "processed"
+      assert fetch_order!(refund.order_id).state == :refunded
+      adjustment = Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: refund.id)
+      assert adjustment.amount_minor == -refund.requested_amount_minor
+      revoked = Repo.get!(Store.Digital.DownloadGrant, grant.id)
+      assert revoked.status == :revoked
+      assert revoked.revoked_reason == "refund:" <> refund.id
+
+      assert deliver.() == id
+      assert :ok = ProcessRefundWebhookReceiptWorker.perform(job)
+      refute_received :refund_lookup
+      make_refund_due!(refund.id)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: refund.id).id == adjustment.id
+      assert Repo.get_by!(Store.Digital.DownloadGrant, order_id: refund.order_id) == revoked
+      assert payment_application_count(refund.order_id) == 1
+
+      assert %{rows: [[true]]} =
+               Repo.query!(
+                 "SELECT completed_at IS NOT NULL FROM paystack_refund_dispatches WHERE refund_id=$1::text::uuid",
+                 [refund.id]
+               )
     end
 
     @tag dispatch: true, subscription_purchase: true
@@ -609,7 +673,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
   defp refund_job(receipt),
     do:
-      perform_job(Store.Workers.ProcessRefundWebhookReceiptWorker, %{
+      perform_job(ProcessRefundWebhookReceiptWorker, %{
         "webhook_receipt_id" => receipt.id
       })
 
@@ -665,7 +729,11 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     Application.put_env(:store, :payments,
       enabled_providers: [:paystack],
-      paystack: [restricted_key: "rk_test_fixture", request_options: [plug: plug]]
+      paystack: [
+        restricted_key: "rk_test_fixture",
+        webhook_signing_secret: "whsec_controller_fixture",
+        request_options: [plug: plug]
+      ]
     )
   end
 
