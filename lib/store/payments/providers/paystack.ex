@@ -213,7 +213,9 @@ defmodule Store.Payments.Providers.Paystack do
        )
        when is_integer(amount) and amount > 0 and is_binary(email) and byte_size(email) > 0 and
               is_binary(return_url) and byte_size(return_url) > 0 do
-    with false <- Map.get(attrs, :has_subscription_lines?, false),
+    with false <-
+           Map.get(attrs, :has_subscription_lines?, false) and
+             not Application.get_env(:store, :paystack_subscription_test_mode, false),
          :ok <- validate_reference(reference) do
       {:ok,
        %{

@@ -1,0 +1,123 @@
+defmodule Store.Payments.PaystackPurchaseBinding do
+  @moduledoc """
+  Freezes the payer before initialization and replaces the encrypted email with
+  the verified authorization for the exact paid subscription purchase.
+  """
+  alias Store.Payments.{PaymentIntent, PaystackCredential, Providers}
+  alias Store.Payments.Providers.Paystack
+  alias Store.Repo
+  alias Store.Support.Errors.Error
+
+  def reserve_for_system(%PaymentIntent{provider: :paystack, id: id}, owner, email) do
+    with {:ok, encrypted} <- PaystackCredential.seal_email(email, owner, id),
+         %{rows: [[saved]]} <-
+           Repo.query!(
+             """
+             INSERT INTO paystack_purchase_bindings AS b (payment_intent_id,user_id,encrypted_email)
+             SELECT i.id,o.user_id,$3 FROM payment_intents i JOIN orders o ON o.id=i.order_id
+             WHERE i.id=$1::text::uuid AND o.user_id=$2::text::uuid AND i.provider='paystack'
+               AND i.provider_request_reference='checkout-' || replace(o.id::text,'-','')
+               AND i.currency='ZAR' AND i.amount_received_minor>0 AND i.state='created'
+               AND EXISTS (SELECT 1 FROM order_line_items l WHERE l.order_id=o.id AND l.subscription_plan_id_snapshot IS NOT NULL)
+             ON CONFLICT (payment_intent_id) DO UPDATE SET encrypted_email=b.encrypted_email
+               WHERE b.user_id=excluded.user_id AND b.encrypted_authorization IS NULL
+             RETURNING encrypted_email
+             """,
+             [id, owner, encrypted]
+           ),
+         {:ok, ^email} <- PaystackCredential.open_email(saved, owner, id) do
+      :ok
+    else
+      _ -> unverified()
+    end
+  end
+
+  def for_activation(%PaymentIntent{provider: :paystack} = intent, owner) do
+    with %{rows: [[email, encrypted, transaction_id]]} <- purchase(intent, owner),
+         {:ok, authorization} <- resolve(intent, owner, email, encrypted, transaction_id) do
+      {:ok,
+       %{
+         intent
+         | provider_customer_ref: authorization.provider_customer_ref,
+           provider_payment_method_ref:
+             PaystackCredential.method_ref(authorization.provider_payment_method_ref)
+       }}
+    else
+      _ -> unverified()
+    end
+  end
+
+  def for_activation(intent, _owner), do: {:ok, intent}
+
+  defp purchase(intent, owner) do
+    Repo.query!(
+      """
+      SELECT DISTINCT b.encrypted_email,b.encrypted_authorization,a.provider_transaction_id
+      FROM paystack_purchase_bindings b
+      JOIN payment_intents i ON i.id=b.payment_intent_id
+      JOIN orders o ON o.id=i.order_id AND o.user_id=b.user_id
+      JOIN payment_applications p ON p.order_id=o.id AND p.payment_intent_id=i.id
+      AND p.application_key='paid_apply:order:' || o.id::text
+      JOIN payment_attempts a ON a.payment_intent_id=i.id
+      WHERE i.id=$1::text::uuid AND b.user_id=$2::text::uuid AND o.state='paid'
+        AND i.state='succeeded' AND i.provider='paystack' AND i.currency='ZAR'
+        AND i.provider_request_reference=$3 AND i.amount_received_minor=$4 AND o.id=$5::text::uuid
+        AND a.provider='paystack' AND a.provider_environment='test' AND a.observation_source='verification'
+        AND a.outcome='authoritative_success' AND a.provider_reference=i.provider_request_reference
+        AND a.currency=i.currency AND a.amount_minor=i.amount_received_minor
+        AND (i.provider_payment_id IS NULL OR i.provider_payment_id=a.provider_transaction_id)
+        AND (b.transaction_id IS NULL OR b.transaction_id=a.provider_transaction_id)
+      LIMIT 2
+      """,
+      [
+        intent.id,
+        owner,
+        intent.provider_request_reference,
+        intent.amount_received_minor,
+        intent.order_id
+      ]
+    )
+  end
+
+  defp resolve(intent, owner, nil, encrypted, _transaction_id),
+    do: PaystackCredential.open(encrypted, owner, intent.id)
+
+  defp resolve(intent, owner, snapshot, nil, transaction_id) do
+    with :ok <- Providers.ensure_enabled_provider(:paystack),
+         {:ok, email} <- PaystackCredential.open_email(snapshot, owner, intent.id),
+         {:ok, authorization} <-
+           Paystack.verify_purchase_authorization(
+             %{
+               provider_request_reference: intent.provider_request_reference,
+               provider_transaction_id: transaction_id,
+               amount_minor: intent.amount_received_minor,
+               currency: intent.currency,
+               customer_email: email
+             },
+             []
+           ),
+         {:ok, sealed} <- PaystackCredential.seal(authorization, owner, intent.id),
+         %{rows: [[stored]]} <-
+           Repo.query!(
+             """
+             UPDATE paystack_purchase_bindings
+             SET encrypted_authorization=coalesce(encrypted_authorization,$3),
+                 encrypted_email=NULL,transaction_id=$4
+             WHERE payment_intent_id=$1::text::uuid AND user_id=$2::text::uuid
+               AND (transaction_id IS NULL OR transaction_id=$4)
+             RETURNING encrypted_authorization
+             """,
+             [intent.id, owner, sealed, transaction_id]
+           ),
+         {:ok, ^authorization} <- PaystackCredential.open(stored, owner, intent.id) do
+      {:ok, authorization}
+    else
+      _ -> :error
+    end
+  end
+
+  defp unverified,
+    do:
+      {:error,
+       Error.new("PAYMENT_EVENT_UNVERIFIED", "Paystack purchase authorization unavailable")}
+end

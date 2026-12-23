@@ -23,6 +23,18 @@ end
 config :store, StoreWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
 
 if config_env() in [:dev, :test] do
+  config :store,
+         :paystack_subscription_test_mode,
+         config_env() == :dev and System.get_env("STORE_PAYSTACK_SANDBOX_CHECKOUT") == "1" and
+           System.get_env("STORE_PAYSTACK_SANDBOX_SUBSCRIPTIONS") == "1"
+
+  if encoded = System.get_env("STORE_PAYSTACK_TEST_CREDENTIAL_KEY") do
+    case Base.decode64(encoded) do
+      {:ok, <<key::binary-size(32)>>} -> config :store, :paystack_credential_key, key
+      _ -> raise "STORE_PAYSTACK_TEST_CREDENTIAL_KEY must encode 32 bytes in Base64"
+    end
+  end
+
   config :store, :payments,
     paystack: [
       restricted_key: System.get_env("STORE_PAYSTACK_TEST_RESTRICTED_KEY"),

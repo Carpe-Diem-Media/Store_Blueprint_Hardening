@@ -1,6 +1,8 @@
 defmodule Store.Payments.Providers.Paystack.Authorization do
   @moduledoc false
 
+  alias Store.Payments.PaystackCredential
+
   @derive {Inspect, only: []}
   defstruct [:provider_customer_ref, :provider_payment_method_ref, :provider_customer_email]
 
@@ -46,9 +48,11 @@ defmodule Store.Payments.Providers.Paystack.Authorization do
           "authorization" => %{"channel" => "card", "authorization_code" => method},
           "customer" => %{"customer_code" => customer}
         },
-        %{provider_customer_ref: customer, provider_payment_method_ref: method}
-      ),
-      do: valid_codes?(customer, method)
+        %{provider_customer_ref: customer, provider_payment_method_ref: expected}
+      ) do
+    valid_codes?(customer, method) and
+      (expected == method or expected == PaystackCredential.method_ref(method))
+  end
 
   def matches_payment?(_, _), do: false
 
