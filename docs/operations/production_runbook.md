@@ -240,7 +240,11 @@ The same minute sweep checks up to 50 paid-order jobs that have been
 executing for more than 15 minutes. It makes the existing job available
 again with its original arguments and attempt count. This covers fulfillment,
 initial activation, digital grants, paid renewal reconciliation and order
-receipts. Other email templates are excluded. A stale final attempt becomes
+receipts with a dispatched handoff. For those receipts the sweep waits for
+both the job and any processing claim to be stale. An earlier Oban retry
+snoozes for 15 minutes if the claim is still active. The generic email
+reclaimer skips these receipts, even after Oban prunes the job. It continues
+to handle older outboxes and other templates. A stale final attempt becomes
 discarded. The sweep logs its job ID. Check the worker and order evidence
 before retrying a discarded job. A late acknowledgement can follow an
 already committed effect. For email, check the outbox and delivery provider

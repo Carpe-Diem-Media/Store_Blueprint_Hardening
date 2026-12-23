@@ -357,8 +357,10 @@ defmodule Store.Comms do
     now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
     stale_before = DateTime.add(now, -timeout_seconds, :second)
 
+    # A paid handoff owns its job even after exhaustion or Oban pruning.
+    # A fresh insert here would give that receipt a second attempt budget.
     query = """
-    UPDATE email_outboxes
+    UPDATE email_outboxes AS o
     SET state = 'pending',
         processing_started_at = NULL,
         last_error = COALESCE(last_error, 'processing_timeout_reclaimed'),
@@ -366,10 +368,17 @@ defmodule Store.Comms do
     WHERE state = 'processing'
       AND processing_started_at IS NOT NULL
       AND processing_started_at < $1
+      AND ($3::text IS NULL OR o.id = $3::text::uuid)
+      AND NOT EXISTS (
+        SELECT 1 FROM payment_applications a
+        JOIN paid_handoffs h ON h.payment_application_id = a.id
+        WHERE o.template_kind = 'order_receipt' AND a.order_id = o.order_id
+          AND h.kind = 'receipt' AND h.dispatched_at IS NOT NULL
+      )
     RETURNING id::text
     """
 
-    case SQL.query(Repo, query, [stale_before, now]) do
+    case SQL.query(Repo, query, [stale_before, now, Keyword.get(opts, :outbox_id)]) do
       {:ok, %{rows: rows}} ->
         outbox_ids = Enum.map(rows, fn [id] -> id end)
         Enum.each(outbox_ids, &maybe_enqueue_delivery_job/1)
@@ -589,7 +598,10 @@ defmodule Store.Comms do
 
   defp enqueue_order_receipt_job(outbox_id, opts) do
     if Keyword.get(opts, :transactional?, false) do
-      changeset = DeliverEmailOutboxWorker.new(%{"email_outbox_id" => outbox_id})
+      changeset =
+        DeliverEmailOutboxWorker.new(%{"email_outbox_id" => outbox_id},
+          meta: %{paid_receipt: true}
+        )
 
       case Repo.transaction(Oban.insert(Ecto.Multi.new(), :delivery_job, changeset)) do
         {:ok, %{delivery_job: %Oban.Job{id: id} = job}} when not is_nil(id) -> {:ok, job}
@@ -642,6 +654,8 @@ defmodule Store.Comms do
 
     case SQL.query(Repo, claim_query, [outbox_id, now, stale_before]) do
       {:ok, %{rows: [[_id]]}} ->
+        :telemetry.execute([:store, :comms, :outbox_claimed], %{count: 1}, %{outbox_id: outbox_id})
+
         {:ok, :claimed}
 
       {:ok, %{rows: []}} ->

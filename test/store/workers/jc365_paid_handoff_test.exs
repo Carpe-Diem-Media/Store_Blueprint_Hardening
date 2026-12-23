@@ -174,6 +174,93 @@ defmodule Store.Workers.JC365PaidHandoffTest do
     assert_paid!(fixture)
   end
 
+  for scenario <- [:retry, :exhausted] do
+    test "receipt claim crash keeps one job and its budget on #{scenario}", ctx do
+      fixture = fixture!()
+      id = fixture.order.id
+      {_, :ok} = in_process(fn -> process_receipt(fixture.success_receipt.id) end)
+      job_id = receipt_job!(id)
+      isolate_job!(job_id)
+      outbox_id = Repo.get!(Job, job_id).args["email_outbox_id"]
+      handler = {__MODULE__, outbox_id}
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:store, :comms, :outbox_claimed],
+          &__MODULE__.receipt_barrier/4,
+          {self(), outbox_id}
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      if unquote(scenario) == :exhausted do
+        Repo.query!("UPDATE oban_jobs SET attempt=max_attempts-1 WHERE id=$1", [job_id])
+      end
+
+      kill_executor!(job_id, :after_claim, ctx.observer)
+      :ok = :telemetry.detach(handler)
+      claimed = Repo.get!(Job, job_id)
+      age_job!(job_id)
+
+      Repo.query!("UPDATE oban_jobs SET inserted_at=now()-interval '20 minutes' WHERE id=$1", [
+        job_id
+      ])
+
+      assert {:ok, 0} = PaidHandoffs.rescue_stale_for_system(order_id: id)
+
+      assert %{num_rows: 1} =
+               Repo.query!(
+                 """
+                 UPDATE email_outboxes SET processing_started_at=now()-interval '16 minutes'
+                 WHERE id=$1::text::uuid AND state='processing' AND attempt_count=1
+                 """,
+                 [outbox_id]
+               )
+
+      assert_reclaimer_skips!(outbox_id, ctx.observer)
+
+      {backend, {:ok, 1}} =
+        in_process(fn -> PaidHandoffs.rescue_stale_for_system(order_id: id) end)
+
+      refute backend == ctx.observer
+      assert_reclaimer_skips!(outbox_id, ctx.observer)
+      assert receipt_job!(id) == job_id
+      recovered = Repo.get!(Job, job_id)
+      assert recovered.attempt == claimed.attempt
+      assert recovered.max_attempts == claimed.max_attempts
+      assert_receipt_outcome!(recovered, ctx.observer)
+      assert_paid!(fixture)
+    end
+  end
+
+  defp assert_reclaimer_skips!(outbox_id, observer) do
+    {backend, {:ok, %{reclaimed_count: 0}}} =
+      in_process(fn -> Store.Comms.reclaim_stale_processing_for_system(outbox_id: outbox_id) end)
+
+    refute backend == observer
+  end
+
+  defp assert_receipt_outcome!(%Job{attempt: n, max_attempts: n} = job, _) do
+    assert job.state == "discarded"
+    refute is_nil(job.discarded_at)
+  end
+
+  defp assert_receipt_outcome!(job, observer) do
+    assert job.state == "available"
+    execute_job!(job.id, observer)
+    assert Repo.get!(Job, job.id).attempt == 2
+
+    assert [["sent", 2]] =
+             Repo.query!(
+               "SELECT state::text, attempt_count FROM email_outboxes WHERE id=$1::text::uuid",
+               [job.args["email_outbox_id"]]
+             ).rows
+  end
+
+  def receipt_barrier(_, _, %{outbox_id: id}, {parent, id}), do: pause_claim!(parent)
+  def receipt_barrier(_, _, _, _), do: :ok
+
   def barrier(
         _,
         _,
@@ -431,13 +518,17 @@ defmodule Store.Workers.JC365PaidHandoffTest do
   defp pause_executor!(parent, job_id, phase) do
     job = fetch_job!(job_id)
 
-    if phase == :after_effect do
+    if phase in [:after_effect, :after_claim] do
       assert %{state: :success} =
                Oban.config()
                |> Executor.new(job, safe: false, ack: false)
                |> Executor.call()
     end
 
+    pause_claim!(parent)
+  end
+
+  defp pause_claim!(parent) do
     send(parent, {:claimed, self(), backend()})
 
     receive do

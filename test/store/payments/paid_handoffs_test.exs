@@ -31,7 +31,26 @@ defmodule Store.Payments.PaidHandoffsTest do
                order.id
              ]).rows
 
-    assert [_] = all_enqueued(worker: DeliverEmailOutboxWorker, args: %{email_outbox_id: id})
+    assert [receipt] =
+             all_enqueued(worker: DeliverEmailOutboxWorker, args: %{email_outbox_id: id})
+
+    Repo.query!(
+      "UPDATE email_outboxes SET state='processing', processing_started_at=now() WHERE id=$1::text::uuid",
+      [id]
+    )
+
+    assert {:snooze, 900} = DeliverEmailOutboxWorker.perform(receipt)
+
+    Repo.query!(
+      "UPDATE email_outboxes SET processing_started_at=now()-interval '16 minutes' WHERE id=$1::text::uuid",
+      [id]
+    )
+
+    assert {:ok, %{reclaimed_count: 0}} =
+             Store.Comms.reclaim_stale_processing_for_system(outbox_id: id)
+
+    assert :ok = DeliverEmailOutboxWorker.perform(receipt)
+    assert {:discard, _} = DeliverEmailOutboxWorker.perform(receipt)
   end
 
   test "bounded recovery dispatches separate obligations and leaves completed work alone" do

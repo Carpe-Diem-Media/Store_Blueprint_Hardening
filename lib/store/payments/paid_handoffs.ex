@@ -94,7 +94,12 @@ defmodule Store.Payments.PaidHandoffs do
                AND ($2::text IS NULL OR j.args->>'order_id' = $2))
               OR (j.worker = 'Store.Workers.DeliverEmailOutboxWorker' AND EXISTS (
                 SELECT 1 FROM email_outboxes o
-                WHERE o.id = (j.args->>'email_outbox_id')::uuid AND o.template_kind = 'order_receipt'
+                JOIN payment_applications a ON a.order_id = o.order_id
+                JOIN paid_handoffs h ON h.payment_application_id = a.id
+                WHERE h.kind = 'receipt' AND h.dispatched_at IS NOT NULL
+                  AND (o.state <> 'processing' OR
+                       o.processing_started_at < timezone('utc', now()) - interval '15 minutes')
+                  AND o.id = (j.args->>'email_outbox_id')::uuid AND o.template_kind = 'order_receipt'
                   AND ($2::text IS NULL OR o.order_id = $2::text::uuid)
               ))
             )
