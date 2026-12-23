@@ -397,6 +397,13 @@ jobs:
             done
           done
 
+      - name: Prove concurrent Paystack refund claims and crash recovery twice
+        run: |
+          for run in 1 2; do
+            export STORE_TEST_DB_SUFFIX="_jc284_refund_${run}"
+            mix test --only jc284_refund_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
+          done
+
       - name: Verify Migration Alignment
         run: mix ash_postgres.generate_migrations --check
 
