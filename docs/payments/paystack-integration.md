@@ -460,7 +460,7 @@ devcore-project run test -- mix test --seed 259775 \
 7. **Genuine excess collection.** NewYou `DEC-314` requires one make-whole obligation for the exact verified excess and at most one entitlement result. The [Test Mode review queue](../operations/production_runbook.md#paystack-test-mode-renewal-exceptions) identifies each additional verified transaction on the same renewal. Simulated tests cover both evidence orders, replay and amount mismatch. Direct qualification and execution of a correction remain open.
 8. **First subscription payment and scheduled renewal.** The direct Paystack sandbox used a reusable authorization. Enable the DEV renewal switch only for a controlled Test Mode exercise. Prove authorization binding, scheduled collection, and one paid-period extension for each launch cadence through NewYou.
 9. **Decline, replacement, and cancellation.** Generic Store tests cover renewal authority and races. Prove these with Paystack using the selected renewal mechanism under `OQ-004`, including exact-reference reconciliation before a new charge and access across the approved billing or grace boundary.
-10. **Refunds and disputes after access.** Generic Store tests cover download revocation. The earlier Paystack Test restricted key received HTTP `403` on both refund and transaction-dispute reads for the sandbox purchase. No refund was submitted. Provider refund writes, verification, event replay, and dispute evidence still need a sandbox credential with the applicable scopes and end-to-end integration. NewYou `DEC-300` and `DEC-314` govern which source of access may change and how to handle a monetary loss without proven component attribution. [Refund API](https://paystack.com/docs/api/refund/) · [Dispute API](https://paystack.com/docs/api/dispute/)
+10. **Refunds and disputes after access.** Generic Store tests cover download revocation. The earlier Paystack Test restricted key received HTTP `403` on both refund and transaction-dispute reads for the sandbox purchase. The [dedicated refund exercise](#dedicated-refund-exercise) used a refund-scoped Test Mode key. Signed refund events, access effects and dispute handling still need end-to-end verification. NewYou `DEC-300` and `DEC-314` govern which source of access may change and how to handle a monetary loss without proven component attribution. [Refund API](https://paystack.com/docs/api/refund/) · [Dispute API](https://paystack.com/docs/api/dispute/)
 
 ### Test Mode refund adapter
 
@@ -482,6 +482,40 @@ status is an observation only. The adapter does not settle refunds, adjust
 orders or change access. Provider qualification and signed event handling
 remain open.
 
+### Dedicated refund exercise
+
+On 2026-12-23 the owner completed two new R10.00 one-time purchases using
+Paystack Test Mode’s Success option. The exercise used Store commit
+`6c1deca` and a temporary DevCore TEST harness. It excluded live payments,
+existing purchases, subscription cancellations and excess-payment corrections.
+
+The first checkout returned to Store, but the initial verification did not
+complete successfully within the test session. The local fixture rolled back.
+The harness recovered the same transaction through Paystack's verification
+endpoint using the original reference. It checked the Test Mode domain,
+successful status, transaction ID, creation time, test payer pattern, ZAR
+currency and amount before issuing the refund. The browser redirect supplied
+the lookup reference only.
+
+| Request | Direct observation |
+| --- | --- |
+| Full R10.00 | The harness submitted 1,000 minor units through Store’s HTTP client. Paystack returned HTTP 200. The adapter matched one pending refund by reference. |
+| Identical R10.00 request | Paystack returned HTTP 409. A second lookup matched one pending refund with the same provider refund ID. |
+| Partial R5.00 | Store verified the second R10.00 transaction and applied it once in the SQL sandbox. The adapter submitted 500 minor units and matched one pending refund on that transaction. |
+
+The full refund response supplied the integration ID for both initial lookups. The adapter
+checked the transaction ID, amount, currency, environment, reference and result
+count. The two purchases used different transaction IDs. A later read-only
+check returned HTTP 200 and one matching `pending` result for each reference.
+On 2026-12-23 at 18:47 UTC, a further read-only lookup by each saved
+refund reference returned HTTP 200 and exactly one matching `processed`
+refund for each original transaction, R10.00 and R5.00 respectively. Both
+results belonged to the same Test Mode integration. No further POST was made.
+
+This confirms Paystack’s Test Mode status. The sandbox rolled back local changes. No signed refund event, durable refund dispatch, financial
+adjustment or access change was exercised. [Paystack’s refund lifecycle](https://paystack.com/docs/payments/refunds/)
+distinguishes a pending refund from a processed one.
+
 ## Certification gaps and proposed Store changes
 
 ### OQ-004 capability status
@@ -497,7 +531,7 @@ Store chose [authorization charging](https://paystack.com/docs/payments/recurrin
 | Signed delivery and recovery | Dashboard resend exercised checkout. Signed renewal fixtures and worker tests cover exact verification and one period extension. | Exercise real renewal delivery, absence and reordering against the same reference. |
 | Card replacement | Simulated tests cover owner selection before and after claim, replay and future use. | Exercise replacement with two hosted purchases under JC-272. |
 | Excess payments | The [review queue](../operations/production_runbook.md#paystack-test-mode-renewal-exceptions) preserves the applied transaction across crashes. Conflicting historical evidence requires manual settlement. | Confirm both transactions with Paystack and track the exact correction through completion. |
-| Refunds and disputes | Test credentials returned 403 on reads. Store does not apply these Paystack events. | Obtain scoped evidence and prove refund replay and dispute handling before launch. Operators must investigate outside Store until then. |
+| Refunds and disputes | The R10.00 and R5.00 Test Mode refunds progressed from `pending` to `processed`. Repeating the full request returned HTTP 409 and preserved its refund ID. | Verify signed refund replay, Store ledger adjustments, access effects and dispute handling before launch. Operators must investigate outside Store until then. |
 | Cadence, upgrades and proration | Store owns the billing schedule. | Qualify monthly and annual boundaries and the approved adjustment mechanism. |
 
 ### Detailed provider checks
@@ -514,8 +548,8 @@ Store chose [authorization charging](https://paystack.com/docs/payments/recurrin
 10. **Failure followed by success.** Store's checkout fixture accepted later authoritative success after an unresolved failure and preserved it on replay. Prove renewal semantics and resolve success after checkout expiry.
 11. **Monthly and annual billing.** Prove scheduling, boundary times, and one paid-period extension for each selected launch cadence.
 12. **Upgrade and proration.** Prove the approved adjustment and commercial application under NewYou's upgrade policy.
-13. **Refunds.** The transaction-only restricted key returned `403` on a refund read. Test scoped full and partial refund submissions, repeated requests, failure, retry, events, and access consequences.
-14. **Disputes.** The same key returned `403` on a dispute read. Test scoped evidence, event ordering, resolution, and source-scoped access effects.
+13. **Refunds.** Paystack processed both the full and partial Test Mode refunds and rejected the duplicate reference. Verify failure, retry, signed events and Store financial and access consequences.
+14. **Disputes.** The earlier transaction-only key returned `403` on a dispute read. Test scoped evidence, event ordering, resolution, and source-scoped access effects.
 15. **Managed subscription lifecycle.** Outside the selected Store-scheduled flow.
 16. **Settlement and operator reconciliation.** Validate scoped settlement reads and correlate them with verified transaction and Store application identifiers.
 17. **Test versus live.** The adapter accepts Test Mode credentials and observations. Live account enablement, signing, limits, and behavior require a separately approved verification run.
