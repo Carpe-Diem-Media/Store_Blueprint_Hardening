@@ -507,8 +507,12 @@ The full refund response supplied the integration ID for both initial lookups. T
 checked the transaction ID, amount, currency, environment, reference and result
 count. The two purchases used different transaction IDs. A later read-only
 check returned HTTP 200 and one matching `pending` result for each reference.
-Final settlement remains unconfirmed. The sandbox rolled
-back local changes. No signed refund event, durable refund dispatch, financial
+On 2026-12-23 at 18:47 UTC, a further read-only lookup by each saved
+refund reference returned HTTP 200 and exactly one matching `processed`
+refund for each original transaction, R10.00 and R5.00 respectively. Both
+results belonged to the same Test Mode integration. No further POST was made.
+
+This confirms Paystack’s Test Mode status. The sandbox rolled back local changes. No signed refund event, durable refund dispatch, financial
 adjustment or access change was exercised. [Paystack’s refund lifecycle](https://paystack.com/docs/payments/refunds/)
 distinguishes a pending refund from a processed one.
 
@@ -527,7 +531,7 @@ Store chose [authorization charging](https://paystack.com/docs/payments/recurrin
 | Signed delivery and recovery | Dashboard resend exercised checkout. Signed renewal fixtures and worker tests cover exact verification and one period extension. | Exercise real renewal delivery, absence and reordering against the same reference. |
 | Card replacement | Simulated tests cover owner selection before and after claim, replay and future use. | Exercise replacement with two hosted purchases under JC-272. |
 | Excess payments | The [review queue](../operations/production_runbook.md#paystack-test-mode-renewal-exceptions) preserves the applied transaction across crashes. Conflicting historical evidence requires manual settlement. | Confirm both transactions with Paystack and track the exact correction through completion. |
-| Refunds and disputes | Two Test Mode refunds initially returned pending. Repeating the full request returned HTTP 409 and preserved its refund ID. | Verify signed refund replay, settlement, access effects and dispute handling before launch. Operators must investigate outside Store until then. |
+| Refunds and disputes | The R10.00 and R5.00 Test Mode refunds progressed from `pending` to `processed`. Repeating the full request returned HTTP 409 and preserved its refund ID. | Verify signed refund replay, Store ledger adjustments, access effects and dispute handling before launch. Operators must investigate outside Store until then. |
 | Cadence, upgrades and proration | Store owns the billing schedule. | Qualify monthly and annual boundaries and the approved adjustment mechanism. |
 
 ### Detailed provider checks
@@ -544,7 +548,7 @@ Store chose [authorization charging](https://paystack.com/docs/payments/recurrin
 10. **Failure followed by success.** Store's checkout fixture accepted later authoritative success after an unresolved failure and preserved it on replay. Prove renewal semantics and resolve success after checkout expiry.
 11. **Monthly and annual billing.** Prove scheduling, boundary times, and one paid-period extension for each selected launch cadence.
 12. **Upgrade and proration.** Prove the approved adjustment and commercial application under NewYou's upgrade policy.
-13. **Refunds.** Full and partial Test Mode submissions and a duplicate reference were exercised. Verify final settlement, failure, retry, signed events and financial and access consequences.
+13. **Refunds.** Paystack processed both the full and partial Test Mode refunds and rejected the duplicate reference. Verify failure, retry, signed events and Store financial and access consequences.
 14. **Disputes.** The earlier transaction-only key returned `403` on a dispute read. Test scoped evidence, event ordering, resolution, and source-scoped access effects.
 15. **Managed subscription lifecycle.** Outside the selected Store-scheduled flow.
 16. **Settlement and operator reconciliation.** Validate scoped settlement reads and correlate them with verified transaction and Store application identifiers.
