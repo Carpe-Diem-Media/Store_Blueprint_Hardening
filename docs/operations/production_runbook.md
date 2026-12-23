@@ -200,6 +200,39 @@ verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
 
+### Historical refund success without an adjustment
+
+For a known affected refund, identify its original processed receipt using the
+refund UUID as `$1`. Run this read-only query against the affected environment.
+
+```sql
+SELECT r.id AS receipt_id, f.id AS refund_id, a.provider_event_id
+FROM refunds f
+JOIN payment_intents p ON p.id = f.payment_intent_id AND p.provider = f.provider
+JOIN refund_attempts a ON a.refund_id = f.id AND a.provider = f.provider
+JOIN webhook_receipts r ON r.provider = a.provider AND r.provider_event_id = a.provider_event_id
+WHERE f.id = $1 AND f.state = 'succeeded' AND a.outcome = 'succeeded'
+  AND r.verification_status = 'verified' AND r.processing_status = 'processed'
+  AND r.event_type IN ('refund.succeeded', 'charge.refunded')
+  AND NOT EXISTS (SELECT 1 FROM refund_adjustments x WHERE x.refund_id = f.id);
+```
+
+Confirm the original event against the case record. Escalate missing or
+conflicting evidence. Processed receipts are excluded from automatic recovery
+and provider redelivery. For an authorized repair, enqueue the original receipt
+once from the Store console using its UUID as `receipt_id`.
+
+```elixir
+%{"webhook_receipt_id" => receipt_id}
+|> Store.Workers.ProcessRefundWebhookReceiptWorker.new()
+|> Oban.insert!()
+```
+
+Verify one adjustment on the same order and refund, in the original currency,
+for the negative requested amount. This replay leaves receipt status, email
+and download access unchanged. Never submit a new provider refund to repair
+the ledger.
+
 ## Paystack Test Mode renewal exceptions
 
 During sandbox qualification, check the following read-only view after each renewal batch and when investigating an unexpected charge. It matches successful Test Mode verification evidence to a different certified payment for the same renewal. It groups repeated evidence by renewal and provider transaction ID, even when verification arrived before payment application.
