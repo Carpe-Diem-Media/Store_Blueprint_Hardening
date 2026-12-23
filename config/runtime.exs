@@ -28,6 +28,10 @@ if config_env() in [:dev, :test] do
          config_env() == :dev and System.get_env("STORE_PAYSTACK_SANDBOX_CHECKOUT") == "1" and
            System.get_env("STORE_PAYSTACK_SANDBOX_SUBSCRIPTIONS") == "1"
 
+  config :store,
+         :paystack_renewal_test_mode,
+         config_env() == :dev and System.get_env("STORE_PAYSTACK_SANDBOX_RENEWALS") == "1"
+
   if encoded = System.get_env("STORE_PAYSTACK_TEST_CREDENTIAL_KEY") do
     case Base.decode64(encoded) do
       {:ok, <<key::binary-size(32)>>} -> config :store, :paystack_credential_key, key

@@ -12,7 +12,10 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
   alias Store.Orders.{InventoryReservation, Order, OrderLineItem}
   alias Store.Payments.Inputs.ValidateRenewalCollectionOutcomeInput
   alias Store.Payments.PaymentIntent
+  alias Store.Payments.PaystackPurchaseBinding
   alias Store.Payments.Providers
+  alias Store.Payments.Providers.Paystack
+  alias Store.Payments.Types.RenewalCollectionChargeRequest
   alias Store.Repo
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
 
@@ -155,6 +158,94 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
 
   def claim_dispatch_for_system(_input) do
     {:error, Error.new("VALIDATION_ERROR", "typed collection dispatch input is required")}
+  end
+
+  # The transaction commit is the Paystack revocation cutoff. Only the first
+  # claimant gets a request. Every later caller can only verify the bound intent.
+  def submit_paystack_for_system(%AttachAndClaimInput{} = input) do
+    with false <- Repo.in_transaction?(),
+         true <- Paystack.renewal_dispatch_enabled?(),
+         {:ok, input} <- AttachAndClaimInput.new(Map.from_struct(input)),
+         {:ok, _collection, {intent, request}} <-
+           run_collection_transition_with_expected_identity(
+             input.collection_attempt_id,
+             Map.take(input, [:renewal_attempt_id, :subscription_id]),
+             :claim_paystack_renewal,
+             fn collection, attempt, subscription ->
+               claim_paystack_locked(collection, attempt, subscription, input)
+             end
+           ) do
+      if request do
+        :telemetry.execute([:store, :subscriptions, :paystack_claim_committed], %{count: 1}, %{
+          collection_attempt_id: input.collection_attempt_id
+        })
+
+        _ = Providers.charge_off_session(:paystack, request)
+        :ok
+      end
+
+      {:ok, intent}
+    else
+      {:error, reason} ->
+        {:error, reason}
+
+      _ ->
+        {:error,
+         Error.new(
+           "RENEWAL_DISPATCH_UNAVAILABLE",
+           "Paystack renewal requires an independent sandbox claim"
+         )}
+    end
+  end
+
+  defp claim_paystack_locked(collection, attempt, subscription, input) do
+    with :paystack <- subscription.provider,
+         :merchant_managed <- subscription.billing_mode,
+         "ZAR" <- attempt.currency,
+         {:ok, prepared, reserved} <-
+           assign_locked_generation(collection, attempt, subscription, input),
+         {:ok, claimed, notifications, result} <-
+           attach_and_claim_dispatch_locked(prepared, attempt, subscription, input),
+         {:ok, request} <- paystack_request(result, subscription, attempt, claimed) do
+      {:ok, claimed, reserved ++ notifications, {result.payment_intent, request}}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "Invalid Paystack renewal")}
+    end
+  end
+
+  defp paystack_request(%{dispatch_claimed?: false}, _, _, _), do: {:ok, nil}
+
+  defp paystack_request(
+         %{dispatch_claimed?: true, payment_intent: intent},
+         subscription,
+         attempt,
+         collection
+       ) do
+    with {:ok, reference} <- Paystack.renewal_collection_request_reference(collection.id),
+         true <-
+           reference == intent.provider_request_reference and intent.currency == "ZAR" and
+             intent.amount_received_minor > 0,
+         {:ok, authorization} <- PaystackPurchaseBinding.for_renewal(subscription, intent) do
+      {:ok,
+       %RenewalCollectionChargeRequest{
+         internal_collection_identity: payment_intent_key(collection.id),
+         provider_request_reference: reference,
+         collection_attempt_id: collection.id,
+         payment_intent_id: intent.id,
+         renewal_attempt_id: attempt.id,
+         order_id: intent.order_id,
+         subscription_id: subscription.id,
+         amount_minor: intent.amount_received_minor,
+         currency: intent.currency,
+         renewal_key: attempt.renewal_key,
+         provider_customer_ref: authorization.provider_customer_ref,
+         provider_customer_email: authorization.provider_customer_email,
+         provider_credential_ref: authorization.provider_payment_method_ref
+       }}
+    else
+      _ -> {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "Paystack renewal binding unavailable")}
+    end
   end
 
   @spec attach_and_claim_dispatch_for_system(AttachAndClaimInput.t()) ::

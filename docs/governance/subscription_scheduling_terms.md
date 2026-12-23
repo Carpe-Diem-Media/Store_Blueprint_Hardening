@@ -245,6 +245,10 @@ Webhook repeats must not create duplicate “paid extensions”:
 
 ---
 
+### Paystack Test Mode revocation cutoff
+
+The 2026-12-22 owner decision supersedes the JC-290 provider-acceptance cutoff for Store-scheduled Paystack ZAR renewals. A revocation committed before the Store dispatch claim prevents submission. After commit, the winning worker may submit once and the renewal may settle. Revocation prevents later claims on that card. Explain this at card removal and direct disputed or excess payments to remediation. Other providers retain their existing dispatch rules.
+
 ## 10) Required indexes (minimum set)
 
 ### Subscriptions

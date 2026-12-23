@@ -9,7 +9,7 @@ defmodule Store.Payments.Providers.Paystack do
   @behaviour Store.Payments.Providers.Behaviour
 
   alias Store.Payments.Providers.Paystack.{Authorization, Response, Webhook}
-  alias Store.Payments.Types.ProviderObservation
+  alias Store.Payments.Types.{ProviderObservation, RenewalCollectionChargeRequest}
   alias Store.Support.Errors.Error
   alias Store.Support.HTTP.ReqClient
 
@@ -62,6 +62,19 @@ defmodule Store.Payments.Providers.Paystack do
   @doc "Returns the provider environment accepted by the sandbox checkout adapter."
   @spec expected_environment() :: {:ok, String.t()}
   def expected_environment, do: {:ok, @environment}
+
+  @doc "Returns whether the explicitly enabled sandbox renewal adapter can dispatch."
+  @spec renewal_dispatch_enabled?() :: boolean()
+  def renewal_dispatch_enabled? do
+    Application.get_env(:store, :paystack_renewal_test_mode, false) == true and
+      Application.get_env(:store, :paystack_subscription_test_mode, false) == true and
+      match?(
+        {:ok, _},
+        restricted_key(
+          (Application.get_env(:store, :payments, [])[:paystack] || [])[:restricted_key]
+        )
+      )
+  end
 
   @impl true
   def observe_payment(
@@ -192,9 +205,60 @@ defmodule Store.Payments.Providers.Paystack do
   end
 
   @impl true
-  def charge_off_session(_attrs, _opts) do
+  def charge_off_session(%RenewalCollectionChargeRequest{} = attrs, opts) do
+    if renewal_dispatch_enabled?() do
+      with {:ok, payload} <- renewal_payload(attrs),
+           {:ok, _response, _raw} <-
+             request(
+               :charge_authorization,
+               :post,
+               "/transaction/charge_authorization",
+               [json: payload],
+               Keyword.delete(opts, :restricted_key)
+             ) do
+        # Even a successful response must be verified by reference by the caller.
+        {:ok, %{provider_request_reference: payload.reference}}
+      end
+    else
+      recurring_disabled()
+    end
+  end
+
+  def charge_off_session(_attrs, _opts), do: recurring_disabled()
+
+  defp recurring_disabled do
     {:error, Error.new("PAYMENT_PROVIDER_DISABLED", "paystack recurring charges are disabled")}
   end
+
+  defp renewal_payload(%RenewalCollectionChargeRequest{} = attrs) do
+    with {:ok, reference} <- renewal_collection_request_reference(attrs.collection_attempt_id),
+         true <- attrs.provider_request_reference == reference,
+         true <-
+           attrs.internal_collection_identity ==
+             "renewal-collection:" <> attrs.collection_attempt_id,
+         true <-
+           is_integer(attrs.amount_minor) and attrs.amount_minor > 0 and attrs.currency == "ZAR",
+         true <- valid_renewal_code?(attrs.provider_customer_ref, ~r/\ACUS_[a-zA-Z0-9_]+\z/),
+         true <- valid_renewal_code?(attrs.provider_credential_ref, ~r/\AAUTH_[a-zA-Z0-9_]+\z/),
+         true <-
+           is_binary(attrs.provider_customer_email) and
+             String.valid?(attrs.provider_customer_email) and
+             String.trim(attrs.provider_customer_email) != "" do
+      {:ok,
+       %{
+         amount: attrs.amount_minor,
+         currency: "ZAR",
+         reference: reference,
+         email: attrs.provider_customer_email,
+         authorization_code: attrs.provider_credential_ref
+       }}
+    else
+      _ -> {:error, Error.new("VALIDATION_ERROR", "Paystack renewal request is invalid")}
+    end
+  end
+
+  defp valid_renewal_code?(value, pattern) when is_binary(value), do: Regex.match?(pattern, value)
+  defp valid_renewal_code?(_, _), do: false
 
   @impl true
   defdelegate verify_webhook(headers, raw_body, opts), to: Webhook, as: :verify

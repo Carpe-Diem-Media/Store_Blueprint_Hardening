@@ -1,5 +1,5 @@
 defmodule Store.Payments.Providers.PaystackSubscriptionsTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Store.Payments.PaymentOutcomeResolver
   alias Store.Payments.Providers
@@ -212,5 +212,169 @@ defmodule Store.Payments.Providers.PaystackSubscriptionsTest do
     assert %{post_calls: 2, occurrences: 1} = Agent.get(provider_state, & &1)
 
     Agent.stop(provider_state)
+  end
+
+  defmodule TimeoutAdapter do
+    def run(request) do
+      send(self(), :submitted)
+      {request, %Mint.TransportError{reason: :timeout}}
+    end
+  end
+
+  describe "opt-in renewal charges" do
+    setup do
+      keys = [:payments, :paystack_renewal_test_mode, :paystack_subscription_test_mode]
+      previous = Enum.map(keys, &{&1, Application.fetch_env(:store, &1)})
+
+      on_exit(fn ->
+        Enum.each(previous, fn
+          {key, {:ok, value}} -> Application.put_env(:store, key, value)
+          {key, :error} -> Application.delete_env(:store, key)
+        end)
+      end)
+
+      Application.put_env(:store, :payments, paystack: [restricted_key: "rk_test_fixture"])
+      Application.put_env(:store, :paystack_renewal_test_mode, true)
+      Application.put_env(:store, :paystack_subscription_test_mode, true)
+      :ok
+    end
+
+    test "posts once and returns only the reference for every response and timeout" do
+      request = renewal_request()
+
+      for response <- [:success, :failure, :redirect, :timeout] do
+        plug = fn conn ->
+          send(self(), :charge_post)
+          assert conn.method == "POST"
+          assert conn.request_path == "/transaction/charge_authorization"
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+          assert Jason.decode!(body) == %{
+                   "amount" => 25_750,
+                   "currency" => "ZAR",
+                   "reference" => request.provider_request_reference,
+                   "email" => request.provider_customer_email,
+                   "authorization_code" => request.provider_credential_ref
+                 }
+
+          case response do
+            :success ->
+              conn
+              |> Plug.Conn.put_resp_content_type("application/json")
+              |> Plug.Conn.send_resp(
+                200,
+                Jason.encode!(%{status: true, data: %{status: "success"}})
+              )
+
+            :failure ->
+              Plug.Conn.send_resp(conn, 400, "failure")
+
+            :redirect ->
+              conn
+              |> Plug.Conn.put_resp_header("location", "https://example.test/")
+              |> Plug.Conn.send_resp(302, "")
+
+            :timeout ->
+              Plug.Conn.send_resp(conn, 504, "")
+          end
+        end
+
+        assert {:ok, %{provider_request_reference: reference} = result} =
+                 Paystack.charge_off_session(request, request_options(plug))
+
+        assert_received :charge_post
+        refute_received :charge_post
+
+        assert reference == request.provider_request_reference
+        assert map_size(result) == 1
+      end
+    end
+
+    test "transport interruption returns the original reference without retry" do
+      request = renewal_request()
+
+      assert {:ok, %{provider_request_reference: reference}} =
+               Paystack.charge_off_session(request, request_options: [adapter: TimeoutAdapter])
+
+      assert reference == request.provider_request_reference
+      assert_received :submitted
+      refute_received :submitted
+    end
+
+    test "rejects disabled gates and invalid requests without a provider call" do
+      assert Paystack.renewal_dispatch_enabled?()
+      request = renewal_request()
+      opts = request_options(fn _ -> flunk("unexpected POST") end)
+
+      for {key, value} <- [
+            paystack_renewal_test_mode: false,
+            paystack_subscription_test_mode: false
+          ] do
+        Application.put_env(:store, key, value)
+        refute Paystack.renewal_dispatch_enabled?()
+
+        assert {:error, %{code: "PAYMENT_PROVIDER_DISABLED"}} =
+                 Paystack.charge_off_session(request, opts)
+
+        Application.put_env(:store, key, true)
+      end
+
+      for key <- [nil, "rk_live_fixture", "rk_test_"] do
+        Application.put_env(:store, :payments, paystack: [restricted_key: key])
+        refute Paystack.renewal_dispatch_enabled?()
+
+        assert {:error, %{code: "PAYMENT_PROVIDER_DISABLED"}} =
+                 Paystack.charge_off_session(request, opts)
+      end
+
+      Application.put_env(:store, :payments, paystack: [restricted_key: "rk_test_fixture"])
+
+      for invalid <- [
+            %{collection_attempt_id: "bad"},
+            %{provider_request_reference: "renewal-other"},
+            %{internal_collection_identity: "renewal-collection:other"},
+            %{amount_minor: 0},
+            %{currency: "USD"},
+            %{provider_customer_email: nil},
+            %{provider_customer_email: " "},
+            %{provider_customer_ref: "bad"},
+            %{provider_credential_ref: "bad"}
+          ] do
+        assert {:error, %{code: "VALIDATION_ERROR"}} =
+                 Paystack.charge_off_session(struct(request, invalid), opts)
+      end
+
+      assert {:error, _} = Paystack.charge_off_session(Map.from_struct(request), opts)
+    end
+
+    test "inspection hides customer and authorization data" do
+      inspected = inspect(renewal_request())
+      refute inspected =~ "customer@example.test"
+      refute inspected =~ "AUTH_reusable_123"
+      refute inspected =~ "CUS_123"
+    end
+  end
+
+  defp request_options(plug),
+    do: [request_options: [plug: plug, retry: :transient, redirect: true]]
+
+  defp renewal_request do
+    id = "018f4a1c-7b2d-7a91-8f01-62e0a3c4b5d6"
+
+    %RenewalCollectionChargeRequest{
+      internal_collection_identity: "renewal-collection:" <> id,
+      provider_request_reference: "renewal-018f4a1c7b2d7a918f0162e0a3c4b5d6",
+      collection_attempt_id: id,
+      payment_intent_id: id,
+      renewal_attempt_id: id,
+      order_id: id,
+      subscription_id: id,
+      amount_minor: 25_750,
+      currency: "ZAR",
+      renewal_key: "renewal",
+      provider_customer_ref: "CUS_123",
+      provider_customer_email: "customer@example.test",
+      provider_credential_ref: "AUTH_reusable_123"
+    }
   end
 end

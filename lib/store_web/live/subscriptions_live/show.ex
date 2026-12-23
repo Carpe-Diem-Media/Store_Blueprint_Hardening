@@ -359,7 +359,12 @@ defmodule StoreWeb.SubscriptionsLive.Show do
           <section class="space-y-3 rounded-lg border border-base-300 bg-base-100 p-4">
             <h2 class="text-lg font-semibold">Payment Method</h2>
             <p class="text-sm text-base-content/70">
-              Update the saved card used for future renewals.
+              <%= if @detail.subscription.provider == :paystack do %>
+                Removing your card stops future renewals on that card. A renewal already in progress
+                may still be charged. Contact support if you see an unexpected or duplicate payment.
+              <% else %>
+                Update the saved card used for future renewals.
+              <% end %>
             </p>
             <.button
               phx-click="start_payment_method_update"

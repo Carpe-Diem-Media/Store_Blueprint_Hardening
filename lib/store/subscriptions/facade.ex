@@ -26,6 +26,7 @@ defmodule Store.Subscriptions.Facade do
   alias Store.Payments.Inputs.RenewalOrderPaymentApplicationInput
   alias Store.Payments.Inputs.RenewalPaymentApplicationInput
   alias Store.Payments.{PaymentIntent, PaystackPurchaseBinding, Providers}
+  alias Store.Payments.Providers.Paystack
   alias Store.Pricing.{Contract, TaxRate, TaxShippingContract, TaxShippingEvaluator}
   alias Store.Repo
   alias Store.Shipping.Facade, as: ShippingFacade
@@ -43,6 +44,7 @@ defmodule Store.Subscriptions.Facade do
   }
 
   alias Store.Subscriptions.RenewalCollectionAttempts.{
+    AttachAndClaimInput,
     CancellationReservationInput,
     FenceInput,
     StartInput
@@ -3774,7 +3776,12 @@ defmodule Store.Subscriptions.Facade do
 
     case fetch_subscription_for_renewal(subscription_id) do
       {:ok, %Subscription{} = subscription} ->
-        process_loaded_subscription_renewal(subscription, renewal_key, now)
+        process_loaded_subscription_renewal(
+          subscription,
+          renewal_key,
+          now,
+          Keyword.get(opts, :oban_renewal?, false)
+        )
 
       {:error, reason} ->
         {:error, Normalize.normalize(reason)}
@@ -3785,17 +3792,17 @@ defmodule Store.Subscriptions.Facade do
     {:error, Error.new("VALIDATION_ERROR", "subscription_id must be a UUID")}
   end
 
-  defp process_loaded_subscription_renewal(subscription, renewal_key, now) do
+  defp process_loaded_subscription_renewal(subscription, renewal_key, now, worker?) do
     case ensure_subscription_due(subscription, now) do
-      :ok -> process_due_subscription_at_due(subscription, renewal_key, now)
+      :ok -> process_due_subscription_at_due(subscription, renewal_key, now, worker?)
       :not_due -> recover_reached_renewal_collection(subscription.id, now)
     end
   end
 
-  defp process_due_subscription_at_due(subscription, renewal_key, now) do
+  defp process_due_subscription_at_due(subscription, renewal_key, now, worker?) do
     with {:ok, current_renewal_key, live_revision} <- due_renewal_identity(subscription, now),
          :ok <- ensure_matching_renewal_key(renewal_key, current_renewal_key) do
-      case run_single_due_renewal(subscription, now, live_revision, current_renewal_key) do
+      case run_single_due_renewal(subscription, now, live_revision, current_renewal_key, worker?) do
         :ok -> {:ok, :processed}
         {:error, reason} -> {:error, reason}
       end
@@ -4065,7 +4072,7 @@ defmodule Store.Subscriptions.Facade do
     Enum.reduce(due_subscriptions, %{success: 0, failed: 0}, fn subscription, acc ->
       result =
         with {:ok, renewal_key, live_revision} <- due_renewal_identity(subscription, now) do
-          run_single_due_renewal(subscription, now, live_revision, renewal_key)
+          run_single_due_renewal(subscription, now, live_revision, renewal_key, false)
         end
 
       case result do
@@ -4221,7 +4228,8 @@ defmodule Store.Subscriptions.Facade do
          %Subscription{} = subscription,
          now,
          %PlanRevision{} = live_revision,
-         renewal_key
+         renewal_key,
+         worker?
        ) do
     started_at = System.monotonic_time()
 
@@ -4237,10 +4245,22 @@ defmodule Store.Subscriptions.Facade do
         result =
           case claim_renewal_attempt(bound_attempt) do
             :ok ->
-              run_claimed_due_renewal(bound_subscription, bound_attempt, now, live_revision)
+              run_claimed_due_renewal(
+                bound_subscription,
+                bound_attempt,
+                now,
+                live_revision,
+                worker?
+              )
 
             {:resume_existing, claimed_attempt} ->
-              run_claimed_due_renewal(bound_subscription, claimed_attempt, now, live_revision)
+              run_claimed_due_renewal(
+                bound_subscription,
+                claimed_attempt,
+                now,
+                live_revision,
+                worker?
+              )
 
             {:skip, :already_claimed} ->
               :ok
@@ -4314,7 +4334,7 @@ defmodule Store.Subscriptions.Facade do
         {:error, reason}
 
       {:ok, %{outcome: :success_won, handoff: handoff}} ->
-        reconcile_failure_suppressed_success(handoff)
+        reconcile_success_handoff(handoff)
 
       {:ok, %{outcome: outcome}}
       when outcome in [:success_already_terminal, :terminal_noop] ->
@@ -4396,10 +4416,40 @@ defmodule Store.Subscriptions.Facade do
       not is_nil(subscription.change_effective_at)
   end
 
-  defp run_claimed_due_renewal(subscription, attempt, now, live_revision) do
+  defp run_claimed_due_renewal(
+         %Subscription{provider: :paystack} = subscription,
+         attempt,
+         now,
+         live_revision,
+         true
+       ) do
+    # A prior worker may have committed payment but died before extending access.
+    with {:ok, nil} <- exact_paid_renewal_success_handoff(attempt),
+         :ok <-
+           collect_due_renewal(
+             subscription,
+             attempt,
+             now,
+             live_revision,
+             Paystack.renewal_dispatch_enabled?()
+           ),
+         {:ok, current} <- fetch_renewal_attempt_by_id(attempt.id),
+         {:ok, nil} <- exact_paid_renewal_success_handoff(current) do
+      :ok
+    else
+      {:ok, %{} = handoff} -> reconcile_success_handoff(handoff)
+      other -> other
+    end
+  end
+
+  defp run_claimed_due_renewal(subscription, attempt, now, live_revision, _worker?) do
+    collect_due_renewal(subscription, attempt, now, live_revision, false)
+  end
+
+  defp collect_due_renewal(subscription, attempt, now, live_revision, paystack?) do
     renewal_period = renewal_period_from_attempt(attempt)
 
-    with :ok <- reject_unsupported_prepared_collection(attempt, now),
+    with :ok <- if(paystack?, do: :ok, else: reject_unsupported_prepared_collection(attempt, now)),
          {:ok, effective_contract} <- effective_renewal_contract(attempt, live_revision),
          :ok <- ensure_renewal_chargeability(subscription, effective_contract.plan),
          {:ok, checkout} <-
@@ -4416,6 +4466,7 @@ defmodule Store.Subscriptions.Facade do
         attempt,
         checkout,
         checkout.collection_attempt,
+        paystack?,
         now
       )
       |> classify_claimed_renewal_charge_result(checkout.collection_attempt)
@@ -7095,7 +7146,7 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp reconcile_failure_suppressed_success(handoff) do
+  defp reconcile_success_handoff(handoff) do
     case reconcile_paid_subscription_renewal_for_system(handoff.order_id,
            renewal_attempt_id: handoff.renewal_attempt_id,
            collection_attempt_id: handoff.collection_attempt_id,
@@ -7926,6 +7977,7 @@ defmodule Store.Subscriptions.Facade do
            renewal_attempt: %RenewalAttempt{} = bound_attempt
          },
          collection_attempt,
+         paystack?,
          now
        ) do
     :telemetry.execute(
@@ -7944,6 +7996,21 @@ defmodule Store.Subscriptions.Facade do
       case collection_attempt.dispatch_state do
         :may_have_been_reached ->
           reconcile_existing_renewal_collection(payment_intent, collection_attempt)
+
+        :not_started when paystack? ->
+          input = %AttachAndClaimInput{
+            collection_attempt_id: collection_attempt.id,
+            renewal_attempt_id: bound_attempt.id,
+            subscription_id: subscription.id,
+            payment_intent_id: payment_intent.id,
+            expected_epoch: collection_attempt.dispatch_epoch,
+            now: now
+          }
+
+          with {:ok, claimed_intent} <-
+                 RenewalCollectionAttempts.submit_paystack_for_system(input) do
+            reconcile_existing_renewal_collection(claimed_intent)
+          end
 
         :not_started when not is_nil(collection_attempt.reservation_generation_id) ->
           fence_legacy_unreached_collection(collection_attempt, now)
@@ -8208,7 +8275,7 @@ defmodule Store.Subscriptions.Facade do
         {:ok, :settled}
 
       {:ok, %{outcome: :success_won, handoff: handoff}, _notifications} ->
-        case reconcile_failure_suppressed_success(handoff) do
+        case reconcile_success_handoff(handoff) do
           :ok -> {:ok, :success_won}
           {:error, reason} -> {:error, reason}
         end

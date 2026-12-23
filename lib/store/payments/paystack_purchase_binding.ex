@@ -49,6 +49,33 @@ defmodule Store.Payments.PaystackPurchaseBinding do
 
   def for_activation(intent, _owner), do: {:ok, intent}
 
+  # Called under the subscription and method locks. Never fall back to a new
+  # account email or another purchase when the original binding is unavailable.
+  def for_renewal(subscription, %PaymentIntent{provider: :paystack} = intent) do
+    with %{rows: [[source_id, encrypted]]} <-
+           Repo.query!(
+             """
+             SELECT b.payment_intent_id::text, b.encrypted_authorization
+             FROM payment_applications a
+             JOIN paystack_purchase_bindings b ON b.payment_intent_id=a.payment_intent_id
+             WHERE a.order_id=$1::text::uuid AND b.user_id=$2::text::uuid
+               AND a.application_key='paid_apply:order:' || a.order_id::text
+               AND b.encrypted_authorization IS NOT NULL
+             """,
+             [subscription.source_order_id, subscription.user_id]
+           ),
+         {:ok, authorization} <-
+           PaystackCredential.open(encrypted, subscription.user_id, source_id),
+         true <- authorization.provider_customer_ref == intent.provider_customer_ref,
+         true <-
+           PaystackCredential.method_ref(authorization.provider_payment_method_ref) ==
+             intent.provider_payment_method_ref do
+      {:ok, authorization}
+    else
+      _ -> unverified()
+    end
+  end
+
   defp purchase(intent, owner) do
     Repo.query!(
       """
