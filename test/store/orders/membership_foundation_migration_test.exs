@@ -20,8 +20,29 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
     try do
       path = Application.app_dir(:store, "priv/repo/migrations")
 
-      assert length(Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_193_823, log: false)) ==
-               13
+      foundation = [
+        20_261_116_193_824,
+        20_261_116_195_248,
+        20_261_116_195_306,
+        20_261_116_195_330,
+        20_261_116_195_400,
+        20_261_116_195_500,
+        20_261_116_195_600,
+        20_261_116_204_642,
+        20_261_117_120_000
+      ]
+
+      # Keep the foundation pinned while exercising every later migration in both directions.
+      later =
+        path
+        |> File.ls!()
+        |> Enum.filter(&String.match?(&1, ~r/^\d+_.*\.exs$/))
+        |> Enum.map(fn file -> file |> Integer.parse() |> elem(0) end)
+        |> Enum.filter(&(&1 > 20_261_117_120_000))
+        |> Enum.sort()
+
+      assert Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_193_823, log: false) ==
+               Enum.reverse(foundation ++ later)
 
       assert %{rows: [[nil]]} =
                SQL.query!(
@@ -30,18 +51,20 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
                  []
                )
 
-      assert length(Ecto.Migrator.run(db.repo, path, :up, to: 20_261_117_120_000, log: false)) ==
-               9
+      assert Ecto.Migrator.run(db.repo, path, :up, to: 20_261_117_120_000, log: false) ==
+               foundation
 
       assert_raise RuntimeError, ~r/digital checkout migration pending/, fn ->
         AllocationRuntimeContract.guard_standard_migrations!(db.repo)
       end
 
-      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 4
+      assert Ecto.Migrator.run(db.repo, path, :up, all: true, log: false) == later
       assert :ok = AllocationRuntimeContract.check_checkout_grants!(db.repo)
 
-      assert length(Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_195_399, log: false)) ==
-               9
+      trigger_upgrade = Enum.drop(foundation, 4) ++ later
+
+      assert Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_195_399, log: false) ==
+               Enum.reverse(trigger_upgrade)
 
       assert %{rows: [[true]]} =
                SQL.query!(
@@ -54,7 +77,7 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
         AllocationRuntimeContract.guard_standard_migrations!(db.repo)
       end
 
-      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 9
+      assert Ecto.Migrator.run(db.repo, path, :up, all: true, log: false) == trigger_upgrade
       assert_protection_attestation(db.repo)
     after
       IsolatedMigrationDatabase.stop!(db)
