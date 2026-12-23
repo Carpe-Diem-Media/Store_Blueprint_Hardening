@@ -1559,6 +1559,11 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
     query = """
     UPDATE renewal_collection_attempts
     SET payment_intent_id = COALESCE($3::uuid, payment_intent_id),
+        paystack_purchase_intent_id = COALESCE($6::text::uuid, (
+          SELECT b.payment_intent_id FROM payment_applications a
+          JOIN paystack_purchase_bindings b ON b.payment_intent_id = a.payment_intent_id
+          WHERE a.order_id = $7::text::uuid AND a.application_key = 'paid_apply:order:' || a.order_id::text
+        )),
         dispatch_state = 'may_have_been_reached',
         updated_at = clock_timestamp()
     WHERE id = $1::uuid
@@ -1572,7 +1577,7 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
         ($4 = 'past_due' AND $5::timestamptz IS NOT NULL
           AND clock_timestamp() < $5::timestamptz)
       )
-    RETURNING id, updated_at AT TIME ZONE 'UTC'
+    RETURNING id, updated_at AT TIME ZONE 'UTC', paystack_purchase_intent_id::text
     """
 
     params = [
@@ -1580,15 +1585,18 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
       expected_epoch,
       if(is_binary(payment_intent_id), do: Ecto.UUID.dump!(payment_intent_id), else: nil),
       Atom.to_string(subscription.status),
-      subscription.failed_payment_boundary_at
+      subscription.failed_payment_boundary_at,
+      subscription.paystack_purchase_intent_id,
+      if(subscription.provider == :paystack, do: subscription.source_order_id)
     ]
 
     case Repo.query(query, params) do
-      {:ok, %{rows: [[_id, updated_at]]}} ->
+      {:ok, %{rows: [[_id, updated_at, purchase_id]]}} ->
         {:ok,
          %{
            collection
            | payment_intent_id: payment_intent_id || collection.payment_intent_id,
+             paystack_purchase_intent_id: purchase_id,
              dispatch_state: :may_have_been_reached,
              updated_at: updated_at
          }, []}

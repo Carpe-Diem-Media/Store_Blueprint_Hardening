@@ -15,7 +15,9 @@ defmodule Store.Subscriptions.Types.SubscriptionDetail do
     :renewal_attempts,
     :plan_targets,
     :variant_targets,
-    :action_capabilities
+    :action_capabilities,
+    paystack_card_options: [],
+    payment_method_setup_generation: 0
   ]
 
   @type target_option :: %{
@@ -38,6 +40,8 @@ defmodule Store.Subscriptions.Types.SubscriptionDetail do
 
   @type t :: %__MODULE__{
           subscription: map(),
+          paystack_card_options: [map()],
+          payment_method_setup_generation: non_neg_integer(),
           renewal_attempts: [map()],
           plan_targets: [target_option()],
           variant_targets: [target_option()],

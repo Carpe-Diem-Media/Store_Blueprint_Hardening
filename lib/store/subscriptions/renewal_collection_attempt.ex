@@ -13,6 +13,8 @@ defmodule Store.Subscriptions.RenewalCollectionAttempt do
   attributes do
     uuid_v7_primary_key(:id)
 
+    attribute(:paystack_purchase_intent_id, :uuid, public?: false)
+
     attribute :collection_ordinal, :integer do
       allow_nil?(false)
       constraints(min: 1)

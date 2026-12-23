@@ -140,6 +140,37 @@ defmodule StoreWeb.SubscriptionsLiveTest do
     assert html =~ "Update Card"
   end
 
+  test "Paystack card selection shows an empty state and rejects a forged purchase", %{conn: conn} do
+    customer = signed_in_user(TestFixtures.unique_email("account_paystack_card"))
+    conn = authenticated_conn(conn, customer)
+    %{variant: variant} = SubscriptionsFixtures.create_subscription_sellable!()
+    plan = SubscriptionsFixtures.create_subscription_plan!(%{key: "paystack-card-live"})
+    _attachment = SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+
+    %{subscription: subscription} =
+      SubscriptionsFixtures.create_subscription_fixture!(customer.id, variant, plan, %{
+        provider: :paystack,
+        provider_customer_ref: "private_customer_ref",
+        provider_billing_ref: "private_payment_ref"
+      })
+
+    {:ok, view, html} = live(conn, ~p"/account/subscriptions/#{subscription.id}")
+
+    assert html =~ "No other eligible cards"
+    assert html =~ "may still settle on the original card"
+    refute html =~ "start_payment_method_update"
+    refute html =~ "private_customer_ref"
+    refute html =~ "private_payment_ref"
+    refute html =~ to_string(customer.email)
+
+    html =
+      render_submit(view, "select_paystack_card", %{
+        "select_paystack_card" => %{"purchase_intent_id" => Ecto.UUID.generate()}
+      })
+
+    assert html =~ "Unable to select card"
+  end
+
   test "support can read admin subscription detail without payment setup controls", %{conn: conn} do
     support = signed_in_user(TestFixtures.unique_email("support_subscription_live"))
     _role = TestFixtures.assign_role!(support, :support)

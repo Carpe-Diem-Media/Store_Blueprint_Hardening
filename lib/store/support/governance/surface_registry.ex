@@ -160,6 +160,7 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:queue_subscription_plan_change_for_user, 3},
         {:queue_subscription_variant_change_for_user, 3},
         {:start_subscription_payment_method_update_for_user, 3},
+        {:select_paystack_card_for_user, 3},
         {:list_subscriptions_for_admin, 2},
         {:get_subscription_for_admin, 2},
         {:get_subscription_detail_for_admin, 2},

@@ -16,6 +16,8 @@ defmodule Store.Subscriptions.Subscription do
   attributes do
     uuid_v7_primary_key(:id)
 
+    attribute(:paystack_purchase_intent_id, :uuid, public?: false)
+
     attribute :user_id, :uuid do
       allow_nil?(false)
       public?(true)
@@ -925,6 +927,7 @@ defmodule Store.Subscriptions.Subscription do
       require_atomic?(false)
 
       accept([
+        :paystack_purchase_intent_id,
         :provider_customer_ref,
         :provider_billing_ref,
         :stored_payment_method_id,
