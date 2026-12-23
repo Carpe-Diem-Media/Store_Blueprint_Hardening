@@ -235,3 +235,27 @@ Escalate exhausted rows to operations with the handoff ID and the original
 payment application. For older payments without handoff rows, compare the
 exact payment application with the existing downstream records before any
 manual repair. Never collect again or replay a charge to deliver an order.
+
+The same minute sweep checks up to 50 paid-order jobs that have been
+executing for more than 15 minutes. It makes the existing job available
+again with its original arguments and attempt count. This covers fulfillment,
+initial activation, digital grants, paid renewal reconciliation and order
+receipts. Other email templates are excluded. A stale final attempt becomes
+discarded. The sweep logs its job ID. Check the worker and order evidence
+before retrying a discarded job. A late acknowledgement can follow an
+already committed effect. For email, check the outbox and delivery provider
+before resending, since provider acceptance can precede the local sent marker.
+
+For an individual order, inspect the handoffs above and check failed jobs
+before Oban pruning. Use the order UUID as the query parameter.
+
+```sql
+SELECT j.id, j.worker, j.state, j.attempt, j.max_attempts, j.attempted_at
+FROM oban_jobs j
+WHERE j.state IN ('executing', 'discarded', 'retryable')
+  AND (j.args->>'order_id' = $1::text OR j.args->>'email_outbox_id' IN (
+    SELECT id::text FROM email_outboxes
+    WHERE order_id = $1::text::uuid AND template_kind = 'order_receipt'
+  ))
+ORDER BY j.id DESC LIMIT 100;
+```

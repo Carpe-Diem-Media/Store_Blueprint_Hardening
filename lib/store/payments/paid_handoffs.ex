@@ -74,6 +74,48 @@ defmodule Store.Payments.PaidHandoffs do
     {:ok, Enum.count(rows, &dispatch/1)}
   end
 
+  # As in Oban Basic rescue, keep the original job, arguments and attempt budget.
+  # Only the periodic sweep runs this query. Checkout dispatch stays order-local.
+  def rescue_stale_for_system(opts \\ []) do
+    limit = Keyword.get(opts, :limit, 50) |> max(1) |> min(100)
+
+    result =
+      Repo.query!(
+        """
+        WITH stale AS (
+          SELECT j.id FROM oban_jobs j
+          WHERE j.state = 'executing'
+            AND j.attempted_at < timezone('utc', now()) - interval '15 minutes'
+            AND (
+              (j.worker IN ('Store.Workers.EnsureFulfillmentForPaidOrderWorker',
+                            'Store.Workers.EnsureSubscriptionsForPaidOrderWorker',
+                            'Store.Digital.Workers.IssueGrantsForPaidOrderWorker',
+                            'Store.Workers.ReconcilePaidSubscriptionRenewalWorker')
+               AND ($2::text IS NULL OR j.args->>'order_id' = $2))
+              OR (j.worker = 'Store.Workers.DeliverEmailOutboxWorker' AND EXISTS (
+                SELECT 1 FROM email_outboxes o
+                WHERE o.id = (j.args->>'email_outbox_id')::uuid AND o.template_kind = 'order_receipt'
+                  AND ($2::text IS NULL OR o.order_id = $2::text::uuid)
+              ))
+            )
+          ORDER BY j.attempted_at, j.id LIMIT $1 FOR UPDATE OF j SKIP LOCKED
+        )
+        UPDATE oban_jobs j SET
+          state = CASE WHEN attempt < max_attempts THEN 'available' ELSE 'discarded' END::oban_job_state,
+          discarded_at = CASE WHEN attempt >= max_attempts THEN timezone('utc',now()) END
+        FROM stale WHERE j.id = stale.id
+        RETURNING j.id, j.state::text
+        """,
+        [limit, Keyword.get(opts, :order_id)]
+      )
+
+    for [id, "discarded"] <- result.rows do
+      Logger.warning("Paid order worker exhausted job_id=#{id}")
+    end
+
+    {:ok, result.num_rows}
+  end
+
   defp due_handoffs(nil, limit) do
     Repo.query!(
       """

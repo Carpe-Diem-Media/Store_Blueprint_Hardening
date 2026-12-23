@@ -76,16 +76,7 @@ defmodule Store.Workers.JC365PaidHandoffTest do
     recover!(id, ctx.observer)
     finish_and_replay!(fixture, ctx.observer)
 
-    assert [[1, 1]] =
-             Repo.query!(
-               """
-               SELECT count(DISTINCT o.id), count(j.id) FROM email_outboxes o
-               LEFT JOIN oban_jobs j ON j.args->>'email_outbox_id'=o.id::text
-                 AND j.worker='Store.Workers.DeliverEmailOutboxWorker'
-               WHERE o.order_id=$1::text::uuid
-               """,
-               [id]
-             ).rows
+    deliver_receipt!(id, ctx.observer)
   end
 
   test "process death after the paid commit leaves durable handoffs recoverable", ctx do
@@ -122,6 +113,65 @@ defmodule Store.Workers.JC365PaidHandoffTest do
     recover!(fixture.order.id, ctx.observer)
     assert [[_id]] = jobs(fixture.order.id)
     finish_and_replay!(fixture, ctx.observer)
+  end
+
+  test "a lost executor before and after fulfillment resumes the same job", ctx do
+    fixture = fixture!()
+    id = fixture.order.id
+    {_, :ok} = in_process(fn -> process_receipt(fixture.success_receipt.id) end)
+    assert [[job_id]] = jobs(id)
+    isolate_job!(job_id)
+
+    for {phase, expected} <- [before_effect: 0, after_effect: 1] do
+      kill_executor!(job_id, phase, ctx.observer)
+      assert_paid!(fixture)
+
+      assert [[^expected]] =
+               Repo.query!(
+                 "SELECT count(*) FROM fulfillment_orders WHERE order_id=$1::text::uuid",
+                 [id]
+               ).rows
+
+      assert {:ok, 0} = PaidHandoffs.rescue_stale_for_system(order_id: id)
+      age_job!(job_id)
+
+      {backend, {:ok, 1}} =
+        in_process(fn -> PaidHandoffs.rescue_stale_for_system(order_id: id) end)
+
+      refute backend == ctx.observer
+      assert Repo.get!(Job, job_id).state == "available"
+    end
+
+    finish_and_replay!(fixture, ctx.observer)
+    assert Repo.get!(Job, job_id).attempt == 3
+
+    assert [[1]] =
+             Repo.query!(
+               "SELECT count(*) FROM shipments s JOIN fulfillment_orders f ON f.id=s.fulfillment_order_id WHERE f.order_id=$1::text::uuid",
+               [id]
+             ).rows
+  end
+
+  test "bounded stale recovery preserves exhausted attempts and other work", ctx do
+    fixture = fixture!()
+    id = fixture.order.id
+    {_, :ok} = in_process(fn -> process_receipt(fixture.success_receipt.id) end)
+    assert [[job_id]] = jobs(id)
+    receipt_id = receipt_job!(id)
+    isolate_job!(job_id)
+    isolate_job!(receipt_id)
+    Repo.query!("UPDATE oban_jobs SET attempt=max_attempts-1 WHERE id=$1", [job_id])
+    kill_executor!(job_id, :before_effect, ctx.observer)
+    kill_executor!(receipt_id, :before_effect, ctx.observer)
+    age_job!(job_id)
+    age_job!(receipt_id)
+    assert {:ok, 1} = PaidHandoffs.rescue_stale_for_system(order_id: id, limit: 1)
+    assert {:ok, 1} = PaidHandoffs.rescue_stale_for_system(order_id: id, limit: 1)
+    assert {:ok, 0} = PaidHandoffs.rescue_stale_for_system(order_id: id)
+    assert %Job{state: "discarded", discarded_at: at} = Repo.get!(Job, job_id)
+    refute is_nil(at)
+    deliver_receipt!(id, ctx.observer)
+    assert_paid!(fixture)
   end
 
   def barrier(
@@ -348,24 +398,110 @@ defmodule Store.Workers.JC365PaidHandoffTest do
     assert intent_id == fixture.payment_intent.id
   end
 
-  defp finish_and_replay!(fixture, observer) do
-    assert [[job_id]] = jobs(fixture.order.id)
-    queue = "jc365_#{job_id}"
-
+  defp isolate_job!(job_id) do
     assert %{num_rows: 1} =
-             Repo.query!("UPDATE oban_jobs SET queue=$1 WHERE id=$2", [queue, job_id])
+             Repo.query!("UPDATE oban_jobs SET queue=$1 WHERE id=$2", ["jc365_#{job_id}", job_id])
+  end
+
+  defp fetch_job!(job_id) do
+    conf = Oban.config()
+    assert {:ok, meta} = Engine.init(conf, queue: "jc365_#{job_id}", limit: 1)
+    assert {:ok, {_, [%Job{id: ^job_id} = job]}} = Engine.fetch_jobs(conf, meta, %{})
+    job
+  end
+
+  defp kill_executor!(job_id, phase, observer) do
+    parent = self()
+
+    pause = fn -> pause_executor!(parent, job_id, phase) end
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Sandbox.unboxed_run(Repo, fn -> run_with_direct_repo(pause) end)
+      end)
+
+    on_exit(fn -> if Process.alive?(pid), do: Process.exit(pid, :kill) end)
+    assert_receive {:claimed, ^pid, backend}, 10_000
+    refute backend == observer
+    assert Repo.get!(Job, job_id).state == "executing"
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+  end
+
+  defp pause_executor!(parent, job_id, phase) do
+    job = fetch_job!(job_id)
+
+    if phase == :after_effect do
+      assert %{state: :success} =
+               Oban.config()
+               |> Executor.new(job, safe: false, ack: false)
+               |> Executor.call()
+    end
+
+    send(parent, {:claimed, self(), backend()})
+
+    receive do
+      :release -> :ok
+    after
+      15_000 -> raise "executor barrier timed out"
+    end
+  end
+
+  defp age_job!(job_id) do
+    assert %{num_rows: 1} =
+             Repo.query!(
+               "UPDATE oban_jobs SET attempted_at=now()-interval '16 minutes' WHERE id=$1 AND state='executing'",
+               [job_id]
+             )
+  end
+
+  defp receipt_job!(id) do
+    assert [[job_id]] =
+             Repo.query!(
+               """
+               SELECT j.id FROM email_outboxes o
+               LEFT JOIN oban_jobs j ON j.args->>'email_outbox_id'=o.id::text
+                 AND j.worker='Store.Workers.DeliverEmailOutboxWorker'
+               WHERE o.order_id=$1::text::uuid
+               """,
+               [id]
+             ).rows
+
+    assert is_integer(job_id)
+    job_id
+  end
+
+  defp deliver_receipt!(id, observer) do
+    execute_job!(receipt_job!(id), observer)
+
+    assert [["sent", 1]] =
+             Repo.query!(
+               "SELECT state::text, attempt_count FROM email_outboxes WHERE order_id=$1::text::uuid",
+               [id]
+             ).rows
+  end
+
+  defp execute_job!(job_id, observer) do
+    isolate_job!(job_id)
 
     {backend, state} =
       in_process(fn ->
-        conf = Oban.config()
-        assert {:ok, meta} = Engine.init(conf, queue: queue, limit: 1)
-        assert {:ok, {_, [%Job{id: ^job_id} = job]}} = Engine.fetch_jobs(conf, meta, %{})
-        conf |> Executor.new(job, safe: false, ack: true) |> Executor.call() |> Map.fetch!(:state)
+        job = fetch_job!(job_id)
+
+        Oban.config()
+        |> Executor.new(job, safe: false, ack: true)
+        |> Executor.call()
+        |> Map.fetch!(:state)
       end)
 
     refute backend == observer
     assert state == :success
     assert Repo.get!(Job, job_id).state == "completed"
+  end
+
+  defp finish_and_replay!(fixture, observer) do
+    assert [[job_id]] = jobs(fixture.order.id)
+    execute_job!(job_id, observer)
     {_backend, :ok} = in_process(fn -> process_receipt(fixture.replay_receipt.id) end)
     assert_paid!(fixture)
     assert [[^job_id]] = jobs(fixture.order.id)
