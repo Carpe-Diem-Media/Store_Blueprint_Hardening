@@ -69,6 +69,16 @@ defmodule Store.Payments.ObservationReconciliation do
     {reference, kind} = observation_reference(payment_intent)
 
     case reference do
+      "renewal-" <> _
+      when payment_intent.provider == :paystack and kind == :transaction_reference ->
+        {:ok,
+         %{
+           provider_reference: reference,
+           provider_reference_kind: kind,
+           provider_customer_ref: payment_intent.provider_customer_ref,
+           provider_payment_method_ref: payment_intent.provider_payment_method_ref
+         }}
+
       reference when is_binary(reference) ->
         {:ok, %{provider_reference: reference, provider_reference_kind: kind}}
 
@@ -80,6 +90,13 @@ defmodule Store.Payments.ObservationReconciliation do
          )}
     end
   end
+
+  defp observation_reference(%PaymentIntent{
+         provider: :paystack,
+         provider_request_reference: reference
+       })
+       when is_binary(reference) and reference != "",
+       do: {reference, :transaction_reference}
 
   defp observation_reference(%PaymentIntent{
          purpose: :subscription_payment_method_update,

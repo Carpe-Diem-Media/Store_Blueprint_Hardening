@@ -113,6 +113,113 @@ defmodule Store.Payments.Providers.PaystackCheckoutTest do
     end
   end
 
+  test "only the matching paid ZAR checkout yields a reusable authorization" do
+    target = Map.put(checkout_attrs(), :provider_transaction_id, "9007199254740993")
+    body = card_transaction()
+
+    opts =
+      stub(fn conn ->
+        assert conn.method == "GET"
+        assert conn.request_path == "/transaction/verify/#{@reference}"
+        reply(conn, 200, body)
+      end)
+
+    assert {:ok, authorization} = Paystack.verify_purchase_authorization(target, opts)
+    assert authorization.provider_customer_ref == "CUS_fixture"
+    assert authorization.provider_customer_email == target.customer_email
+    assert authorization.provider_payment_method_ref == "AUTH_fixture"
+    assert {:ok, observation} = Paystack.observe_payment(identity(), opts)
+    refute inspect(observation) =~ "AUTH_fixture"
+    refute inspect(observation) =~ target.customer_email
+
+    for fields <- [
+          %{"reference" => "another-checkout"},
+          %{"domain" => "live"},
+          %{"id" => 42},
+          %{"amount" => 999},
+          %{"currency" => "USD"},
+          %{"status" => "pending"},
+          %{"customer" => %{"email" => "other@example.test", "customer_code" => "CUS_fixture"}},
+          %{"authorization" => Map.put(body["data"]["authorization"], "reusable", false)}
+        ] do
+      response = update_in(body, ["data"], &Map.merge(&1, fields))
+
+      assert {:error, %Error{} = error} =
+               Paystack.verify_purchase_authorization(target, stub(&reply(&1, 200, response)))
+
+      refute inspect(error) =~ "AUTH_fixture"
+      refute inspect(error) =~ target.customer_email
+    end
+  end
+
+  test "authorization acquisition refuses renewal references or missing financial identity before HTTP" do
+    opts = stub(fn _ -> flunk("unexpected request") end)
+    target = Map.put(checkout_attrs(), :provider_transaction_id, "42")
+
+    for fields <- [
+          %{provider_transaction_id: nil},
+          %{amount_minor: 0},
+          %{currency: "USD"},
+          %{provider_request_reference: String.replace(@reference, "checkout-", "renewal-")}
+        ] do
+      assert {:error, %Error{}} =
+               Paystack.verify_purchase_authorization(Map.merge(target, fields), opts)
+    end
+  end
+
+  test "a verified renewal must match the original card and customer even after revocation" do
+    reference = String.replace(@reference, "checkout-", "renewal-")
+
+    body =
+      card_transaction()
+      |> put_in(["data", "reference"], reference)
+      |> put_in(["data", "authorization", "reusable"], false)
+
+    opts =
+      stub(fn conn ->
+        assert conn.method == "GET"
+        assert conn.request_path == "/transaction/verify/#{reference}"
+        reply(conn, 200, body)
+      end)
+
+    bound = %{
+      provider_reference: reference,
+      provider_reference_kind: :transaction_reference,
+      provider_customer_ref: "CUS_fixture",
+      provider_payment_method_ref: "AUTH_fixture"
+    }
+
+    assert {:ok, %{normalized_outcome: :authoritative_success} = observation} =
+             Paystack.observe_payment(bound, opts)
+
+    refute inspect(observation) =~ "AUTH_fixture"
+
+    for mismatch <- [
+          %{bound | provider_customer_ref: "CUS_other"},
+          %{bound | provider_payment_method_ref: "AUTH_other"},
+          Map.delete(bound, :provider_payment_method_ref)
+        ] do
+      assert {:error, %Error{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+               Paystack.observe_payment(mismatch, opts)
+    end
+  end
+
+  defp card_transaction do
+    update_in(
+      transaction("success", "00", "approved"),
+      ["data"],
+      &Map.merge(&1, %{
+        "channel" => "card",
+        "customer" => %{"customer_code" => "CUS_fixture", "email" => "payer@example.test"},
+        "authorization" => %{
+          "channel" => "card",
+          "reusable" => true,
+          "authorization_code" => "AUTH_fixture"
+        }
+      })
+    )
+  end
+
   defp checkout_attrs do
     %{
       checkout_mode: :payment,
