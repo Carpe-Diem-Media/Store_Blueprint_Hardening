@@ -217,7 +217,20 @@ For another page, filter on the last returned pair with
 `WHERE (renewal_attempt_id, provider_transaction_id) > ($1::uuid, $2::text)`
 before ordering. Restart each sweep from the beginning to catch late evidence.
 
-The application stores its winning certified evidence ID when it commits. A crash before collection settlement cannot change that identity. Applications created before this migration lack that field and are excluded from the report. For historical Paystack renewals, review the provider records manually. Never infer the winning payment from webhook arrival order.
+The application stores its winning certified evidence ID when it commits. A crash before collection settlement cannot change that identity. Before upgrading, drain old payment and renewal workers and keep them stopped until the new code is deployed. The migration fills in a historical winner only when the successful certifications for the applied intent identify a single matching Test Mode transaction. Resume the existing renewal job to recover an interrupted period settlement. Never infer the winning payment from webhook arrival order.
+
+Check for unassigned payments separately. These rows are excluded from the excess report.
+
+```sql
+SELECT a.id AS application_id, a.payment_intent_id, r.renewal_attempt_id,
+       r.financial_outcome, i.provider_request_reference
+FROM payment_applications a
+JOIN payment_intents i ON i.id = a.payment_intent_id AND i.order_id = a.order_id
+JOIN renewal_collection_attempts r ON r.payment_intent_id = i.id
+WHERE i.provider = 'paystack' AND a.renewal_payment_attempt_id IS NULL;
+```
+
+For each result, open a settlement case and compare the original reference, amount, currency and transaction IDs with the provider ledger and the intent’s successful certifications. Keep the case open if the winner cannot be established. Do not submit another charge. If the winner is confirmed, obtain approval for a targeted repair. In one transaction lock the exact application, verify the field is still null and set it only to the matching verified-success certification’s payment attempt ID for that intent. Record the evidence and repair in the case. Retry the original renewal through Oban and confirm one payment application, a settled collection and one period extension. Review any remaining excess transactions below.
 
 1. Look up the support case by Test Mode, renewal attempt ID and excess transaction ID. Reuse that case on replay. The view includes historical cases after resolution.
 2. Compare both transaction IDs, original reference, settlement status, amount and currency with Paystack. If the provider cannot confirm both payments, keep the case open. A second signed notification alone cannot establish a second payment. Check unresolved webhook receipts separately when reference verification returns a different transaction.

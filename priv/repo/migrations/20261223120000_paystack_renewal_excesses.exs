@@ -2,14 +2,18 @@ defmodule Store.Repo.Migrations.PaystackRenewalExcesses do
   use Ecto.Migration
 
   def change do
-    # Historical applications have no trustworthy winner in the crash window.
-    # Never infer it from the first verification delivered after payment.
     execute(
       """
       ALTER TABLE payment_applications ADD COLUMN renewal_payment_attempt_id uuid
         REFERENCES payment_outcome_certifications(payment_attempt_id) ON DELETE RESTRICT
       """,
       "ALTER TABLE payment_applications DROP COLUMN renewal_payment_attempt_id"
+    )
+
+    # Dropping the column on rollback also removes the backfill.
+    execute(
+      File.read!(Path.join(__DIR__, "../contracts/20261223120000_paystack_renewal_winners.sql")),
+      "SELECT 1"
     )
 
     # Either verification can commit first. Derive the review queue from durable

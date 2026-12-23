@@ -308,6 +308,63 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  test "upgrade recovers a paid application interrupted before collection settlement", ctx do
+    {subscription, job, collection, _, _} = legacy_paid_application(ctx)
+    assert %{num_rows: 1} = backfill_winners(collection)
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    settled = collection_for(subscription)
+    assert settled.id == collection.id
+    assert settled.financial_outcome == :verified_success
+    extended = Repo.get!(Subscription, subscription.id).current_period_end_at
+    assert DateTime.after?(extended, subscription.current_period_end_at)
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at == extended
+    refute_received {:posted, _}
+  end
+
+  test "upgrade leaves conflicting historical certifications for settlement review", ctx do
+    {subscription, _, collection, reference, amount} = legacy_paid_application(ctx)
+    configure_renewal(Map.put(ctx, :transaction_id, 876_125), "success")
+    receipt = renewal_receipt(reference, amount, 876_125)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert %{num_rows: 0} = backfill_winners(collection)
+    assert excess_rows(collection.renewal_attempt_id) == []
+    assert collection_for(subscription).financial_outcome == :unresolved
+
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at ==
+             subscription.current_period_end_at
+
+    refute_received {:posted, _}
+  end
+
+  defp legacy_paid_application(ctx) do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :paid_handoffs_committed, :payments)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5000
+    collection = collection_for(subscription)
+    assert collection.financial_outcome == :unresolved
+
+    assert %{num_rows: 1} =
+             Repo.query!(
+               "UPDATE payment_applications SET renewal_payment_attempt_id = NULL WHERE payment_intent_id = $1::text::uuid",
+               [collection.payment_intent_id]
+             )
+
+    {subscription, job, collection, reference, amount}
+  end
+
+  defp backfill_winners(collection) do
+    sql = File.read!("priv/repo/contracts/20261223120000_paystack_renewal_winners.sql")
+
+    Repo.query!(sql <> " AND a.payment_intent_id = $1::text::uuid", [collection.payment_intent_id])
+  end
+
   test "a second transaction cannot take the winner's identity after payment commit", ctx do
     {subscription, job} = due_paystack(ctx)
     configure_renewal(ctx, "success")
