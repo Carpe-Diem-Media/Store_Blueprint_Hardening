@@ -1132,25 +1132,24 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     pause_worker(job, event, :subscriptions, ctx[:real_connections])
   end
 
+  defp run_worker(parent, job, true) do
+    Repo.checkout(fn ->
+      send(parent, {:worker_backend, backend_pid()})
+      run_worker(parent, job, false)
+    end)
+  end
+
+  defp run_worker(parent, job, _) do
+    send(parent, {:finished, ProcessSubscriptionRenewalWorker.perform(job)})
+  end
+
   defp pause_worker(job, event, domain \\ :subscriptions, committed? \\ false) do
     parent = self()
 
     {pid, monitor} =
       spawn_monitor(fn ->
         receive do
-          :run ->
-            perform = fn ->
-              send(parent, {:finished, ProcessSubscriptionRenewalWorker.perform(job)})
-            end
-
-            if committed? do
-              Repo.checkout(fn ->
-                send(parent, {:worker_backend, backend_pid()})
-                perform.()
-              end)
-            else
-              perform.()
-            end
+          :run -> run_worker(parent, job, committed?)
         end
       end)
 
