@@ -2,11 +2,21 @@ defmodule Store.Repo.Migrations.PaystackRenewalExcesses do
   use Ecto.Migration
 
   def change do
+    # Historical applications have no trustworthy winner in the crash window.
+    # Never infer it from the first verification delivered after payment.
+    execute(
+      """
+      ALTER TABLE payment_applications ADD COLUMN renewal_payment_attempt_id uuid
+        REFERENCES payment_outcome_certifications(payment_attempt_id) ON DELETE RESTRICT
+      """,
+      "ALTER TABLE payment_applications DROP COLUMN renewal_payment_attempt_id"
+    )
+
     # Either verification can commit first. Derive the review queue from durable
     # evidence so there is no second write or post-commit dispatch to lose.
     execute(
       """
-      CREATE VIEW paystack_renewal_excesses AS
+      CREATE OR REPLACE VIEW paystack_renewal_excesses AS
       SELECT DISTINCT ON (winner.renewal_attempt_id, extra.provider_transaction_id)
              winner.renewal_attempt_id,
              applied.id AS payment_application_id,
@@ -25,7 +35,7 @@ defmodule Store.Repo.Migrations.PaystackRenewalExcesses do
         AND applied.payment_intent_id = winner.payment_intent_id
         AND applied.application_key = 'paid_apply:order:' || renewal.order_id::text
       JOIN payment_outcome_certifications cert ON cert.payment_intent_id = winner.payment_intent_id
-        AND cert.payment_attempt_id = winner.payment_attempt_id
+        AND cert.payment_attempt_id = applied.renewal_payment_attempt_id
         AND cert.financial_outcome = 'verified_success'
       JOIN payment_attempts paid ON paid.id = cert.payment_attempt_id
         AND paid.payment_intent_id = applied.payment_intent_id
@@ -38,7 +48,7 @@ defmodule Store.Repo.Migrations.PaystackRenewalExcesses do
         AND extra.provider_reference = intent.provider_request_reference
         AND extra.provider_reference_kind = 'transaction_reference'
         AND extra.amount_minor = intent.amount_received_minor AND extra.currency = intent.currency
-      WHERE winner.financial_outcome = 'verified_success'
+      WHERE winner.dispatch_state = 'may_have_been_reached'
         AND paid.provider = 'paystack' AND paid.provider_environment = 'test'
         AND paid.provider_transaction_id ~ '^[1-9][0-9]*$'
         AND extra.provider = 'paystack' AND extra.provider_environment = 'test'

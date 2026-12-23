@@ -217,6 +217,8 @@ For another page, filter on the last returned pair with
 `WHERE (renewal_attempt_id, provider_transaction_id) > ($1::uuid, $2::text)`
 before ordering. Restart each sweep from the beginning to catch late evidence.
 
+The application stores its winning certified evidence ID when it commits. A crash before collection settlement cannot change that identity. Applications created before this migration lack that field and are excluded from the report. For historical Paystack renewals, review the provider records manually. Never infer the winning payment from webhook arrival order.
+
 1. Look up the support case by Test Mode, renewal attempt ID and excess transaction ID. Reuse that case on replay. The view includes historical cases after resolution.
 2. Compare both transaction IDs, original reference, settlement status, amount and currency with Paystack. If the provider cannot confirm both payments, keep the case open. A second signed notification alone cannot establish a second payment. Check unresolved webhook receipts separately when reference verification returns a different transaction.
 3. Preserve the applied payment, inventory and paid period. Escalate the specific excess transaction for make-whole review. Record the decision and any separately authorized correction reference in the same case. Never refund by order ID alone, submit another charge, extend access again or put authorization codes or payer emails into the case.

@@ -308,6 +308,50 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  test "a second transaction cannot take the winner's identity after payment commit", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :paid_handoffs_committed, :payments)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert_receive {:observed, ^reference}
+    collection = collection_for(subscription)
+    assert collection.financial_outcome == :unresolved
+    renewal = Repo.get!(RenewalAttempt, collection.renewal_attempt_id)
+    application = Repo.get_by!(PaymentApplication, order_id: renewal.order_id)
+    assert application.payment_intent_id == collection.payment_intent_id
+
+    assert [[winner_id, "876124"]] =
+             Repo.query!(
+               """
+               SELECT a.renewal_payment_attempt_id::text, e.provider_transaction_id
+               FROM payment_applications a JOIN payment_attempts e ON e.id = a.renewal_payment_attempt_id
+               WHERE a.id = $1::text::uuid
+               """,
+               [application.id]
+             ).rows
+
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5000
+    configure_renewal(Map.put(ctx, :transaction_id, 876_125), "success")
+    receipt = renewal_receipt(reference, amount, 876_125)
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    assert [["876125", _, _, _, ^amount, "ZAR"]] = excess_rows(renewal.id)
+    assert collection_for(subscription).payment_attempt_id == winner_id
+
+    assert [["876124"]] =
+             Repo.query!(
+               "SELECT applied_transaction_id FROM paystack_renewal_excesses WHERE renewal_attempt_id=$1::text::uuid",
+               [renewal.id]
+             ).rows
+
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    refute_received {:posted, _}
+  end
+
   test "a second verified renewal transaction records one excess without another paid period",
        ctx do
     {subscription, job} = due_paystack(ctx)
@@ -634,7 +678,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
              )
   end
 
-  defp pause_worker(job, event) do
+  defp pause_worker(job, event, domain \\ :subscriptions) do
     parent = self()
 
     {pid, monitor} =
@@ -647,7 +691,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     id = make_ref()
 
     :ok =
-      :telemetry.attach(id, [:store, :subscriptions, event], &__MODULE__.pause/4, {parent, pid})
+      :telemetry.attach(id, [:store, domain, event], &__MODULE__.pause/4, {parent, pid})
 
     on_exit(fn ->
       :telemetry.detach(id)
