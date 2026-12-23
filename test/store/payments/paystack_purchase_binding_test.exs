@@ -23,13 +23,15 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
 
   alias Store.SubscriptionsFixtures, as: Fixtures
 
+  alias Store.TestSupport.PhysicalRenewalFixtures
+
   alias Store.Workers.{
     EnsureSubscriptionsForPaidOrderWorker,
     ProcessSubscriptionRenewalWorker,
     ReconcilePaidSubscriptionRenewalWorker
   }
 
-  setup do
+  setup context do
     payments = Application.get_env(:store, :payments)
     key = Application.get_env(:store, :paystack_credential_key)
     Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
@@ -44,6 +46,16 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
 
     customer = Fixtures.create_customer!("binding")
     %{variant: variant} = Fixtures.create_subscription_sellable!()
+
+    variant =
+      if context[:physical] do
+        variant
+        |> Ash.Changeset.for_update(:update, %{weight_grams: 250}, context: %{system?: true})
+        |> Ash.update!(domain: Store.Catalog, authorize?: false)
+      else
+        variant
+      end
+
     plan = Fixtures.create_subscription_plan!(%{currency: "ZAR"})
     Fixtures.attach_variant_plan!(variant.id, plan.id)
 
@@ -69,7 +81,11 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
       )
       |> Ash.create!(domain: Store.Payments, authorize?: false)
 
-    %{intent: intent, owner: customer.id, email: to_string(customer.email)}
+    rule =
+      if context[:physical],
+        do: PhysicalRenewalFixtures.configure_shipping!(order, variant, "ZAR")
+
+    %{intent: intent, owner: customer.id, email: to_string(customer.email), rule: rule}
   end
 
   test "the first payer is immutable and a paid order alone cannot bind a card", %{
@@ -210,6 +226,53 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
              renewed.current_period_end_at
 
     refute_received {:posted, _}
+  end
+
+  @tag :physical
+  test "a submitted physical renewal recovers at the original price after its rate is withdrawn",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    ctx =
+      Map.put(
+        ctx,
+        :charge_amount,
+        ctx.intent.amount_received_minor + ctx.rule.shipping_cost_minor
+      )
+
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert amount == ctx.charge_amount
+    assert_receive {:observed, ^reference}
+    collection = collection_for(subscription)
+    assert collection.reservation_generation_id
+
+    ctx.rule
+    |> Ash.Changeset.for_update(:update, %{active: false}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Shipping, authorize?: false)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert_receive {:observed, ^reference}
+    pending = Repo.get!(Subscription, subscription.id)
+    assert pending.status == :active
+    assert pending.dunning_attempt_count == subscription.dunning_attempt_count
+    assert pending.current_period_end_at == subscription.current_period_end_at
+
+    configure_renewal(ctx, "success")
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+    refute_received {:posted, _}
+    renewed = Repo.get!(Subscription, subscription.id)
+    assert renewed.status == :active
+    assert renewed.dunning_attempt_count == subscription.dunning_attempt_count
+    assert DateTime.after?(renewed.current_period_end_at, subscription.current_period_end_at)
+    settled = collection_for(subscription)
+    assert settled.id == collection.id
+    assert settled.financial_outcome == :verified_success
+    assert settled.reservation_generation_id == collection.reservation_generation_id
   end
 
   test "ambiguous verification after the claim only retries GET and leaves dunning unchanged",
@@ -441,7 +504,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
           reference: reference,
           domain: "test",
           currency: "ZAR",
-          amount: ctx.intent.amount_received_minor,
+          amount: Map.get(ctx, :charge_amount, ctx.intent.amount_received_minor),
           status: status,
           channel: "card",
           customer: %{customer_code: "CUS_fixture", email: ctx.email},

@@ -4425,14 +4425,7 @@ defmodule Store.Subscriptions.Facade do
        ) do
     # A prior worker may have committed payment but died before extending access.
     with {:ok, nil} <- exact_paid_renewal_success_handoff(attempt),
-         :ok <-
-           collect_due_renewal(
-             subscription,
-             attempt,
-             now,
-             live_revision,
-             Paystack.renewal_dispatch_enabled?()
-           ),
+         :ok <- recover_or_collect_paystack(subscription, attempt, now, live_revision),
          {:ok, current} <- fetch_renewal_attempt_by_id(attempt.id),
          {:ok, nil} <- exact_paid_renewal_success_handoff(current) do
       :ok
@@ -4444,6 +4437,24 @@ defmodule Store.Subscriptions.Facade do
 
   defp run_claimed_due_renewal(subscription, attempt, now, live_revision, _worker?) do
     collect_due_renewal(subscription, attempt, now, live_revision, false)
+  end
+
+  # An in-flight charge belongs to the original order and reservation. A new
+  # shipping quote must never decide the outcome of that charge.
+  defp recover_or_collect_paystack(subscription, attempt, now, live_revision) do
+    case reconcile_reached_for_attempt(subscription, attempt, now) do
+      :not_reached ->
+        collect_due_renewal(
+          subscription,
+          attempt,
+          now,
+          live_revision,
+          Paystack.renewal_dispatch_enabled?()
+        )
+
+      result ->
+        result
+    end
   end
 
   defp collect_due_renewal(subscription, attempt, now, live_revision, paystack?) do
@@ -4475,7 +4486,10 @@ defmodule Store.Subscriptions.Facade do
         {:error, reason}
 
       {:error, %Error{code: "PAYMENT_METHOD_REQUIRED"} = reason} ->
-        reconcile_reached_after_method_withdrawal(subscription, attempt, now, reason)
+        case reconcile_reached_for_attempt(subscription, attempt, now) do
+          :not_reached -> {:renewal_failure, reason, nil}
+          result -> result
+        end
 
       {:error, %Error{code: "PAYMENT_AUTHENTICATION_REQUIRED"}} ->
         :ok
@@ -7276,7 +7290,7 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp reconcile_reached_after_method_withdrawal(subscription, attempt, now, original_reason) do
+  defp reconcile_reached_for_attempt(subscription, attempt, now) do
     case RenewalCollectionAttempts.recover_reached_for_subscription_for_system(
            subscription.id,
            now
@@ -7292,7 +7306,7 @@ defmodule Store.Subscriptions.Facade do
         |> classify_claimed_renewal_charge_result(collection)
 
       {:ok, nil} ->
-        {:renewal_failure, original_reason, nil}
+        :not_reached
 
       {:ok, _other_occurrence} ->
         {:error,
