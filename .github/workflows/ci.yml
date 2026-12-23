@@ -387,6 +387,16 @@ jobs:
       - name: Run real connection contention proof — repetition 2
         run: mix test --only real_connections test/store/subscriptions/source_fence_contention_test.exs test/store/subscriptions/access_effect_target_order_contention_test.exs test/store/subscriptions/composition_snapshot_concurrency_test.exs test/store/subscriptions/jc290_payment_method_dispatch_cleanup_test.exs test/store/subscriptions/jc290_payment_method_dispatch_race_test.exs test/store/subscriptions/access_effect_effective_execution_test.exs test/store/orders/membership_allocation_commit_test.exs test/store/orders/membership_foundation_migration_test.exs test/store_web/controllers/jc371_receipt_handoff_test.exs test/store/workers/jc365_paid_handoff_test.exs test/store/workers/jc365_activation_handoff_test.exs
 
+      - name: Prove both Paystack selection orders on isolated connections twice
+        run: |
+          for run in 1 2; do
+            for order in selection claim; do
+              export JC272_RUN="$run"
+              export STORE_TEST_DB_SUFFIX="_jc272_${order}_${run}"
+              mix test --only "race_order:$order" --max-failures 1 test/store/payments/paystack_purchase_binding_test.exs
+            done
+          done
+
       - name: Verify Migration Alignment
         run: mix ash_postgres.generate_migrations --check
 

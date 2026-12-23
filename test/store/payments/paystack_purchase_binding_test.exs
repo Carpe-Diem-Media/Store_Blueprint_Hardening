@@ -1,5 +1,9 @@
 defmodule Store.Payments.PaystackPurchaseBindingTest do
-  use Store.DataCase, async: false
+  use ExUnit.Case, async: false
+
+  import Ecto.Query
+  alias Ecto.Adapters.SQL.Sandbox
+  alias Store.Repo
 
   alias AshAuthentication.Plug.Helpers
   alias Store.Orders.PaymentApplication
@@ -35,7 +39,27 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     ReconcilePaidSubscriptionRenewalWorker
   }
 
+  defp setup_committed!(order) do
+    # Renewal history is immutable. Only commit fixtures in a disposable CI partition.
+    assert System.get_env("GITHUB_ACTIONS") == "true"
+    database = "store_blueprint_test_jc272_#{order}_#{System.fetch_env!("JC272_RUN")}"
+    assert System.fetch_env!("JC272_RUN") in ["1", "2"]
+
+    for repo <- [Repo, Store.DirectRepo] do
+      assert repo.config()[:database] == database
+      :ok = Sandbox.mode(repo, :auto)
+      on_exit({:sandbox, repo}, fn -> Sandbox.mode(repo, :manual) end)
+      assert [[^database]] = repo.query!("SELECT current_database()").rows
+    end
+
+    :ok
+  end
+
   setup context do
+    if context[:real_connections],
+      do: setup_committed!(context.race_order),
+      else: Store.DataCase.setup_sandbox(context)
+
     payments = Application.get_env(:store, :payments)
     key = Application.get_env(:store, :paystack_credential_key)
     Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
@@ -778,7 +802,16 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  @tag real_connections: true, race_order: :selection
+  test "a claim waits for committed card selection on another connection", ctx do
+    selection_first(ctx)
+  end
+
   test "selection before claim charges the explicitly selected paid purchase", ctx do
+    selection_first(ctx)
+  end
+
+  defp selection_first(ctx) do
     {subscription, job} = due_paystack(ctx)
 
     selected =
@@ -789,12 +822,31 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
       "success"
     )
 
-    {pid, monitor} = pause_worker(job, :renewal_charge_dispatch_check)
-    assert {:ok, changed} = select_card(ctx.actor, subscription, selected)
-    assert changed.paystack_purchase_intent_id == selected.id
-    refute_received {:posted, _}
-    refute_received {:observed, _}
-    send(pid, :resume)
+    {pid, monitor} = pause_selection_race(job, :renewal_charge_dispatch_check, ctx)
+
+    if ctx[:real_connections] do
+      assert_receive {:worker_backend, worker}
+
+      assert {:ok, :ok} =
+               Repo.transaction(fn ->
+                 holder = backend_pid()
+                 refute holder == worker
+                 assert {:ok, changed} = select_card(ctx.actor, subscription, selected)
+                 assert changed.paystack_purchase_intent_id == selected.id
+                 send(pid, :resume)
+                 await_blocker(holder, worker, 200)
+                 refute_received {:posted, _}
+                 refute_received {:observed, _}
+                 :ok
+               end)
+    else
+      assert {:ok, changed} = select_card(ctx.actor, subscription, selected)
+      assert changed.paystack_purchase_intent_id == selected.id
+      refute_received {:posted, _}
+      refute_received {:observed, _}
+      send(pid, :resume)
+    end
+
     assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
     assert_receive {:finished, :ok}
 
@@ -805,15 +857,30 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  @tag real_connections: true, race_order: :claim
+  test "a committed claim survives selection on another connection", ctx do
+    claim_first(ctx)
+  end
+
   test "selection after claim preserves its card, payer and reference and applies to a later renewal",
        ctx do
+    claim_first(ctx)
+  end
+
+  defp claim_first(ctx) do
     {subscription, job} = due_paystack(ctx)
 
     selected =
       another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
 
     configure_renewal(ctx, "success")
-    {pid, monitor} = pause_worker(job, :paystack_claim_committed)
+    {pid, monitor} = pause_selection_race(job, :paystack_claim_committed, ctx)
+
+    if ctx[:real_connections] do
+      assert_receive {:worker_backend, worker}
+      refute backend_pid() == worker
+    end
+
     collection = collection_for(subscription)
     reference = Repo.get!(PaymentIntent, collection.payment_intent_id).provider_request_reference
     assert collection.paystack_purchase_intent_id == ctx.intent.id
@@ -1046,13 +1113,43 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
              )
   end
 
-  defp pause_worker(job, event, domain \\ :subscriptions) do
+  defp backend_pid do
+    [[pid]] = Repo.query!("SELECT pg_backend_pid()").rows
+    pid
+  end
+
+  defp await_blocker(_holder, _worker, 0), do: flunk("claim did not block on selection")
+
+  defp await_blocker(holder, worker, remaining) do
+    unless Repo.query!("SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", [holder, worker]).rows ==
+             [[true]] do
+      Process.sleep(10)
+      await_blocker(holder, worker, remaining - 1)
+    end
+  end
+
+  defp pause_selection_race(job, event, ctx) do
+    pause_worker(job, event, :subscriptions, ctx[:real_connections])
+  end
+
+  defp run_worker(parent, job, true) do
+    Repo.checkout(fn ->
+      send(parent, {:worker_backend, backend_pid()})
+      run_worker(parent, job, false)
+    end)
+  end
+
+  defp run_worker(parent, job, _) do
+    send(parent, {:finished, ProcessSubscriptionRenewalWorker.perform(job)})
+  end
+
+  defp pause_worker(job, event, domain \\ :subscriptions, committed? \\ false) do
     parent = self()
 
     {pid, monitor} =
       spawn_monitor(fn ->
         receive do
-          :run -> send(parent, {:finished, ProcessSubscriptionRenewalWorker.perform(job)})
+          :run -> run_worker(parent, job, committed?)
         end
       end)
 
