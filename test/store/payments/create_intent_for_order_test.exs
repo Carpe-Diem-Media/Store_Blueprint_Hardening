@@ -313,6 +313,178 @@ defmodule Store.Payments.CreateIntentForOrderTest do
              |> Ash.count!(domain: Store.Payments, authorize?: false)
   end
 
+  describe "Paystack Test Mode refund reconciliation" do
+    setup do
+      previous = Application.fetch_env(:store, :paystack_refund_test_mode)
+      Application.put_env(:store, :paystack_refund_test_mode, true)
+
+      on_exit(fn ->
+        case previous do
+          :error -> Application.delete_env(:store, :paystack_refund_test_mode)
+          {:ok, value} -> Application.put_env(:store, :paystack_refund_test_mode, value)
+        end
+      end)
+
+      {user, checkout} = finalized_paystack_checkout!()
+      amount = checkout.grand_total_minor
+      configure_paystack!(amount, "success")
+      {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+      {:ok, first} = Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+      {:ok, success} =
+        PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+          payment_intent_id: first.payment_intent_id
+        })
+
+      {:ok, %{outcome: :authoritative_success}} =
+        PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+      {:ok, refund} =
+        Payments.request_refund(
+          %{
+            order_id: checkout.order_id,
+            payment_intent_id: first.payment_intent_id,
+            requested_amount_minor: amount,
+            currency: "ZAR",
+            provider: :paystack,
+            reason: "fixture",
+            line_item_ids: []
+          },
+          context: %{system?: true},
+          authorize?: false
+        )
+
+      data = %{
+        transaction_reference: "checkout-" <> String.replace(checkout.order_id, "-", ""),
+        refund_reference: "refund-" <> String.replace(refund.id, "-", ""),
+        integration: 42,
+        amount: Integer.to_string(amount),
+        currency: "ZAR",
+        domain: "test",
+        status: "processed"
+      }
+
+      %{refund: refund, data: data}
+    end
+
+    test "only a submitted refund with both references can trigger lookup", %{
+      refund: refund,
+      data: data
+    } do
+      stub_refund_lookup(data, "processed")
+      assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} = refund_job(refund_receipt!(data))
+      submit_fixture!(refund)
+
+      for invalid <- [
+            %{data | refund_reference: nil},
+            %{data | transaction_reference: "checkout-" <> String.duplicate("0", 32)}
+          ] do
+        assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+                 refund_job(refund_receipt!(invalid))
+      end
+
+      refute_received :refund_lookup
+      assert Store.Repo.get!(Payments.Refund, refund.id).state == :submitted
+    end
+
+    test "pending lookup retries and verified success settles once despite reordered receipts", %{
+      refund: refund,
+      data: data
+    } do
+      submit_fixture!(refund)
+      receipt = refund_receipt!(data)
+      stub_refund_lookup(data, "pending")
+      assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} = refund_job(receipt)
+      assert_receive :refund_lookup
+      assert fetch_order!(refund.order_id).state == :paid
+      refute Store.Repo.get_by(Store.Orders.RefundAdjustment, refund_id: refund.id)
+      stub_refund_lookup(data, "processed")
+      assert :ok = refund_job(receipt)
+      assert_receive :refund_lookup
+      assert :ok = refund_job(receipt)
+      refute_received :refund_lookup
+      assert :ok = refund_job(refund_receipt!(%{data | status: "pending"}))
+      assert_receive :refund_lookup
+      assert fetch_order!(refund.order_id).state == :refunded
+
+      assert Store.Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: refund.id).amount_minor ==
+               -refund.requested_amount_minor
+
+      assert Store.Repo.get_by!(PaymentApplication, order_id: refund.order_id).payment_intent_id ==
+               refund.payment_intent_id
+    end
+
+    test "verified failure wins over a success notification", %{refund: refund, data: data} do
+      submit_fixture!(refund)
+      stub_refund_lookup(data, "failed")
+      assert :ok = refund_job(refund_receipt!(data))
+      assert Store.Repo.get!(Payments.Refund, refund.id).state == :failed
+      assert fetch_order!(refund.order_id).state == :paid
+      refute Store.Repo.get_by(Store.Orders.RefundAdjustment, refund_id: refund.id)
+    end
+  end
+
+  defp submit_fixture!(refund) do
+    refund
+    |> Ash.Changeset.for_update(
+      :mark_submitted,
+      %{provider_refund_id: "123", submitted_at: DateTime.utc_now()},
+      context: %{system?: true}
+    )
+    |> Ash.update!(domain: Payments, authorize?: false, context: %{system?: true})
+  end
+
+  defp refund_job(receipt),
+    do:
+      perform_job(Store.Workers.ProcessRefundWebhookReceiptWorker, %{
+        "webhook_receipt_id" => receipt.id
+      })
+
+  defp refund_receipt!(data) do
+    event = "refund." <> data.status
+    raw = Jason.encode!(%{event: event, data: data})
+    hash = Base.encode16(:crypto.hash(:sha256, raw), case: :lower)
+
+    Payments.WebhookReceipt
+    |> Ash.Changeset.for_create(:ingest, %{
+      provider: :paystack,
+      provider_event_id: event <> ":" <> hash,
+      event_type: event,
+      raw_body: raw,
+      headers: %{}
+    })
+    |> Ash.create!(domain: Payments, authorize?: false)
+  end
+
+  defp stub_refund_lookup(data, status) do
+    owner = self()
+
+    plug = fn %{method: "GET", request_path: "/refund"} = conn ->
+      send(owner, :refund_lookup)
+      assert URI.decode_query(conn.query_string) == %{"reference" => data.refund_reference}
+
+      row = %{
+        transaction: 123_456_789,
+        integration: 42,
+        id: 123,
+        reference: data.refund_reference,
+        currency: "ZAR",
+        amount: String.to_integer(data.amount),
+        domain: "test",
+        status: status
+      }
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(200, Jason.encode!(%{status: true, meta: %{total: 1}, data: [row]}))
+    end
+
+    Application.put_env(:store, :payments,
+      enabled_providers: [:paystack],
+      paystack: [restricted_key: "rk_test_fixture", request_options: [plug: plug]]
+    )
+  end
+
   test "Paystack checkout binds the exact reference and applies verified payment once" do
     {user, checkout} = finalized_paystack_checkout!()
     reference = "checkout-" <> String.replace(checkout.order_id, "-", "")

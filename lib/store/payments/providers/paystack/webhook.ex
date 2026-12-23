@@ -5,6 +5,7 @@ defmodule Store.Payments.Providers.Paystack.Webhook do
   alias Store.Payments.Types.CanonicalReceipt
   alias Store.Support.Errors.Error
 
+  @refund_events ~w(refund.pending refund.processing refund.needs-attention refund.processed refund.failed)
   @clock_tolerance 300
   @event_fields ~w(id reference amount currency status domain)
 
@@ -19,8 +20,17 @@ defmodule Store.Payments.Providers.Paystack.Webhook do
          {:ok, timestamp, signatures} <- parse_header(header),
          :ok <- validate_signature(timestamp, signatures, raw_body, secrets, now) do
       case Jason.decode(raw_body) do
-        {:ok, payload} when is_map(payload) -> {:ok, payload}
-        _ -> invalid_payload()
+        {:ok, %{"event" => type} = payload} when type in @refund_events ->
+          # The refund envelope has no delivery ID. Bind the receipt to the
+          # exact signed bytes, including fields omitted from stored evidence.
+          hash = :crypto.hash(:sha256, raw_body) |> Base.encode16(case: :lower)
+          {:ok, Map.put(payload, :signed_body_sha256, hash)}
+
+        {:ok, payload} when is_map(payload) ->
+          {:ok, payload}
+
+        _ ->
+          invalid_payload()
       end
     end
   end
@@ -35,10 +45,75 @@ defmodule Store.Payments.Providers.Paystack.Webhook do
     end
   end
 
+  def normalize(%{
+        "event" => event,
+        "data" => %{"transaction_reference" => reference} = data,
+        signed_body_sha256: hash
+      })
+      when event in @refund_events and is_binary(reference) do
+    if Application.get_env(:store, :paystack_refund_test_mode, false) == true and
+         reference =~ ~r/\Acheckout-[0-9a-f]{32}\z/ do
+      normalize_refund(event, data, hash)
+    else
+      :ignore
+    end
+  end
+
   def normalize(%{"event" => event}) when is_binary(event) and event != "charge.success",
     do: :ignore
 
   def normalize(_payload), do: invalid_payload()
+
+  defp normalize_refund(event, data, hash) do
+    "refund." <> status = event
+    refund_ref = data["refund_reference"]
+
+    with %{
+           "domain" => "test",
+           "currency" => "ZAR",
+           "status" => ^status,
+           "integration" => integration
+         }
+         when is_integer(integration) and integration > 0 <- data,
+         true <-
+           is_nil(refund_ref) or
+             (is_binary(refund_ref) and refund_ref =~ ~r/\Arefund-[0-9a-f]{32}\z/),
+         {:ok, amount} <- refund_amount(data["amount"]) do
+      fields =
+        Map.take(
+          data,
+          ~w(transaction_reference refund_reference integration amount currency status domain)
+        )
+
+      {:ok,
+       %CanonicalReceipt{
+         provider: "paystack",
+         provider_event_id: event <> ":" <> hash,
+         provider_request_reference: data["transaction_reference"],
+         provider_environment: "test",
+         event_type: event,
+         amount_minor: amount,
+         currency: "ZAR",
+         status: :unknown,
+         raw_provider_status: status,
+         occurred_at: nil,
+         raw_payload: %{"event" => event, "data" => fields}
+       }}
+    else
+      _ -> invalid_payload()
+    end
+  end
+
+  defp refund_amount(value) when is_integer(value) and value > 0, do: {:ok, value}
+
+  defp refund_amount(value) when is_binary(value) and byte_size(value) <= 19 do
+    case Integer.parse(value) do
+      {amount, ""} when amount > 0 -> {:ok, amount}
+      _ -> :error
+    end
+  end
+
+  defp refund_amount(_), do: :error
 
   defp normalize_charge(data) do
     case Response.decode(:verify, {:ok, 200, %{"status" => true, "data" => data}}) do

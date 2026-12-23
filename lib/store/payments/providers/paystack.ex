@@ -236,7 +236,7 @@ defmodule Store.Payments.Providers.Paystack do
     with {:ok, key} <- restricted_key(config[:restricted_key]) do
       options =
         opts
-        |> Keyword.get(:request_options, [])
+        |> Keyword.get(:request_options, Keyword.get(config, :request_options, []))
         |> Keyword.take([:plug, :adapter, :receive_timeout])
 
       {:ok, send_request(method, "/refund", payload, key, options)}

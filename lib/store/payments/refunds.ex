@@ -14,6 +14,7 @@ defmodule Store.Payments.Refunds do
 
   alias Store.Payments.{
     PaymentIntent,
+    PaystackRefundObservation,
     ProviderEvent,
     Providers,
     Refund,
@@ -157,7 +158,28 @@ defmodule Store.Payments.Refunds do
 
   @spec process_refund_webhook_receipt(WebhookReceipt.t(), keyword()) ::
           :ok | {:discard, String.t()} | {:error, term()}
-  def process_refund_webhook_receipt(%WebhookReceipt{} = receipt, _opts \\ []) do
+  def process_refund_webhook_receipt(receipt, opts \\ [])
+
+  def process_refund_webhook_receipt(%WebhookReceipt{provider: :paystack} = receipt, _opts) do
+    with :ok <- Providers.ensure_enabled_provider(:paystack),
+         {:ok, refund, outcome, provider_id} <- PaystackRefundObservation.observe(receipt),
+         payload = %{"refund" => %{"id" => provider_id}, "event_type" => outcome},
+         {:ok, key} <-
+           ingest_provider_event(receipt, payload, receipt.event_type, receipt.provider_event_id),
+         {:ok, _attempt} <-
+           record_refund_attempt(
+             refund,
+             receipt,
+             payload,
+             receipt.provider_event_id,
+             key,
+             outcome
+           ) do
+      apply_refund_event(refund, payload, outcome)
+    end
+  end
+
+  def process_refund_webhook_receipt(%WebhookReceipt{} = receipt, _opts) do
     with :ok <- Providers.ensure_enabled_provider(receipt.provider),
          {:ok, payload} <- decode_webhook_payload(receipt.raw_body),
          {:ok, event_type} <- extract_event_type(payload),
