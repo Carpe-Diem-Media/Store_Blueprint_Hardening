@@ -6,7 +6,7 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
   require Ash.Query
 
   alias Store.Comms.EmailOutbox
-  alias Store.Orders.{Order, OrderLineItem}
+  alias Store.Orders.{Order, OrderLineItem, RefundAdjustment}
   alias Store.Payments.{PaymentIntent, Refund, RefundAttempt, WebhookReceipt}
   alias Store.Support.Errors.Error
   alias Store.Support.Time
@@ -117,6 +117,132 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
 
   defp request(attrs),
     do: Store.Payments.request_refund(attrs, context: %{system?: true}, authorize?: false)
+
+  describe "refund adjustment recovery" do
+    setup do
+      %{order: order, payment_intent: intent} = create_refundable_order_fixture!()
+      assert {:ok, refund} = request(refund_request_attrs(order.id, intent.id, 10_000, "full"))
+      %{refund: refund, order: order}
+    end
+
+    test "an adjustment failure rolls back success and the same receipt can retry", %{
+      refund: refund,
+      order: order
+    } do
+      receipt = success_receipt(refund, "evt_adjustment_retry")
+
+      Repo.query!("""
+      CREATE FUNCTION pg_temp.reject_adjustment() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.refund_id::text = '#{refund.id}' AND current_setting('store.reject_adjustment') = 'on' THEN
+          RAISE EXCEPTION 'injected adjustment failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$
+      """)
+
+      Repo.query!(
+        "CREATE TRIGGER reject_adjustment BEFORE INSERT ON refund_adjustments FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_adjustment()"
+      )
+
+      Repo.query!("SET LOCAL store.reject_adjustment = 'on'")
+
+      assert {:error, _} =
+               perform_job(ProcessRefundWebhookReceiptWorker, %{
+                 "webhook_receipt_id" => receipt.id
+               })
+
+      assert fetch_refund!(refund.id).state == :requested
+      assert fetch_order!(order.id).state == :paid
+      refute Repo.get_by(RefundAdjustment, refund_id: refund.id)
+      Repo.query!("SET LOCAL store.reject_adjustment = 'off'")
+
+      assert :ok =
+               perform_job(ProcessRefundWebhookReceiptWorker, %{
+                 "webhook_receipt_id" => receipt.id
+               })
+
+      assert fetch_refund!(refund.id).state == :succeeded
+      assert fetch_order!(order.id).state == :refunded
+      assert Repo.get_by!(RefundAdjustment, refund_id: refund.id).amount_minor == -10_000
+    end
+
+    test "replayed failure and conflicting success cannot create an adjustment", %{
+      refund: refund,
+      order: order
+    } do
+      for event <- ["evt_failed", "evt_failed_again"] do
+        receipt =
+          create_refund_webhook_receipt!(:stripe, %{
+            "event_type" => "refund.failed",
+            "provider_event_id" => event,
+            "refund" => %{"id" => "re_adjustment", "idempotency_key" => refund.idempotency_key}
+          })
+
+        assert :ok =
+                 perform_job(ProcessRefundWebhookReceiptWorker, %{
+                   "webhook_receipt_id" => receipt.id
+                 })
+      end
+
+      conflict = success_receipt(refund, "evt_conflicting_success")
+
+      assert {:error, %Error{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+               perform_job(ProcessRefundWebhookReceiptWorker, %{
+                 "webhook_receipt_id" => conflict.id
+               })
+
+      assert fetch_receipt!(conflict.id).processing_status == "failed"
+      assert fetch_refund!(refund.id).state == :failed
+      assert fetch_order!(order.id).state == :paid
+      refute Repo.get_by(RefundAdjustment, refund_id: refund.id)
+    end
+
+    test "a historical success missing its adjustment is repaired exactly once", %{
+      refund: refund,
+      order: order
+    } do
+      finalized =
+        refund
+        |> Ash.Changeset.for_update(
+          :mark_succeeded,
+          %{provider_refund_id: "re_adjustment", finalized_at: DateTime.utc_now()},
+          context: %{system?: true}
+        )
+        |> Ash.update!(domain: Store.Payments, authorize?: false, context: %{system?: true})
+
+      refute Repo.get_by(RefundAdjustment, refund_id: refund.id)
+
+      ids =
+        for event <- ["evt_repair", "evt_replayed"] do
+          receipt = success_receipt(refund, event)
+
+          assert :ok =
+                   perform_job(ProcessRefundWebhookReceiptWorker, %{
+                     "webhook_receipt_id" => receipt.id
+                   })
+
+          adjustment = Repo.get_by!(RefundAdjustment, refund_id: refund.id)
+          assert adjustment.order_id == order.id
+          assert adjustment.currency == refund.currency
+          assert adjustment.amount_minor == -refund.requested_amount_minor
+          assert fetch_refund!(refund.id).finalized_at == finalized.finalized_at
+          adjustment.id
+        end
+
+      assert [id, id] = ids
+      assert fetch_order!(order.id).state == :refunded
+    end
+  end
+
+  defp success_receipt(refund, event) do
+    create_refund_webhook_receipt!(:stripe, %{
+      "event_type" => "refund.succeeded",
+      "provider_event_id" => event,
+      "refund" => %{"id" => "re_adjustment", "idempotency_key" => refund.idempotency_key}
+    })
+  end
 
   test "missing refund stays retryable with its evidence" do
     receipt =

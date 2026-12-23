@@ -479,83 +479,110 @@ defmodule Store.Payments.Refunds do
   defp refund_attempt_outcome("refund.failed"), do: "failed"
   defp refund_attempt_outcome(_), do: "ignored"
 
-  defp apply_refund_event(refund, payload, "refund.failed") do
-    finalize_refund_failure(refund, payload)
-  end
-
   defp apply_refund_event(refund, payload, event_type)
-       when event_type in ["refund.succeeded", "charge.refunded"] do
-    finalize_refund_success(refund, payload)
+       when event_type in ["refund.succeeded", "charge.refunded", "refund.failed"] do
+    target = if event_type == "refund.failed", do: :failed, else: :succeeded
+
+    with {:ok, updated, notifications} <-
+           Repo.transaction(fn -> finalize_refund_locked(refund.id, target, payload) end)
+           |> normalize_transaction_result(),
+         :ok <-
+           AshNotifications.notify_post_commit(notifications,
+             context: %{flow: :finalize_refund, refund_id: updated.id}
+           ) do
+      after_refund_commit(updated)
+    end
   end
 
   defp apply_refund_event(_refund, _payload, _event_type), do: :ok
 
-  defp finalize_refund_success(%Refund{state: :succeeded} = refund, _payload) do
+  defp finalize_refund_locked(id, target, payload) do
+    query = Refund |> Ash.Query.filter(expr(id == ^id)) |> Ash.Query.lock("FOR UPDATE")
+
+    with {:ok, %Refund{} = current} <-
+           Ash.read_one(query, domain: Store.Payments, authorize?: false),
+         {:ok, updated, notifications} <- transition_refund(current, target, payload),
+         {:ok, adjustment_notifications} <- ensure_refund_adjustment(updated) do
+      {:ok, updated, notifications ++ adjustment_notifications}
+    else
+      {:ok, nil} -> Repo.rollback(Error.new("NOT_FOUND", "refund not found"))
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp transition_refund(%Refund{state: target} = refund, target, _payload), do: {:ok, refund, []}
+
+  defp transition_refund(%Refund{state: state} = refund, target, payload)
+       when state in [:requested, :submitted] do
+    {action, attrs} =
+      case target do
+        :succeeded ->
+          {:mark_succeeded,
+           %{
+             provider_refund_id: get_in(payload, ["refund", "id"]) || refund.provider_refund_id,
+             finalized_at: DateTime.utc_now()
+           }}
+
+        :failed ->
+          {:mark_failed, %{finalized_at: DateTime.utc_now()}}
+      end
+
+    refund
+    |> Ash.Changeset.for_update(action, attrs, context: %{system?: true})
+    |> Ash.update(
+      domain: Store.Payments,
+      authorize?: false,
+      context: %{system?: true},
+      return_notifications?: true
+    )
+  end
+
+  defp transition_refund(_, _, _),
+    do: {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "conflicting refund outcome")}
+
+  defp after_refund_commit(%Refund{state: :failed}), do: :ok
+
+  defp after_refund_commit(%Refund{state: :succeeded} = refund) do
     with :ok <- maybe_mark_order_refunded(refund.order_id, refund.payment_intent_id),
          :ok <- maybe_apply_digital_revocation(refund) do
       maybe_enqueue_refund_processed(refund)
     end
   end
 
-  defp finalize_refund_success(%Refund{} = refund, payload) do
-    attrs = %{
-      provider_refund_id: get_in(payload, ["refund", "id"]),
-      finalized_at: DateTime.utc_now()
-    }
+  defp ensure_refund_adjustment(%Refund{state: :failed}), do: {:ok, []}
 
-    with {:ok, updated_refund} <- update_refund(refund, :mark_succeeded, attrs),
-         :ok <- ensure_refund_adjustment(updated_refund),
-         :ok <-
-           maybe_mark_order_refunded(updated_refund.order_id, updated_refund.payment_intent_id),
-         :ok <- maybe_apply_digital_revocation(updated_refund) do
-      maybe_enqueue_refund_processed(updated_refund)
-    end
-  end
+  # Replay also repairs successes committed before adjustments became atomic.
+  defp ensure_refund_adjustment(%Refund{state: :succeeded} = refund) do
+    query = RefundAdjustment |> Ash.Query.filter(expr(refund_id == ^refund.id))
 
-  defp finalize_refund_failure(%Refund{state: :failed}, _payload), do: :ok
-
-  defp finalize_refund_failure(%Refund{} = refund, _payload) do
-    refund
-    |> update_refund(:mark_failed, %{finalized_at: DateTime.utc_now()})
-    |> case do
-      {:ok, _updated} -> :ok
+    case Ash.read_one(query, domain: Store.Orders, authorize?: false, context: %{system?: true}) do
+      {:ok, %RefundAdjustment{}} -> {:ok, []}
+      {:ok, nil} -> create_refund_adjustment(refund)
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp update_refund(refund, action, attrs) do
-    refund
-    |> Ash.Changeset.for_update(action, attrs, context: %{system?: true})
-    |> Ash.update(domain: Store.Payments, authorize?: false, context: %{system?: true})
-  end
+  defp create_refund_adjustment(refund) do
+    attrs = %{
+      order_id: refund.order_id,
+      refund_id: refund.id,
+      currency: refund.currency,
+      kind: "refund",
+      amount_minor: -refund.requested_amount_minor,
+      reason: refund.reason
+    }
 
-  defp ensure_refund_adjustment(%Refund{} = refund) do
-    query = RefundAdjustment |> Ash.Query.filter(expr(refund_id == ^refund.id))
-
-    case Ash.read(query, domain: Store.Orders, authorize?: false, context: %{system?: true}) do
-      {:ok, [_existing | _]} ->
-        :ok
-
-      {:ok, []} ->
-        attrs = %{
-          order_id: refund.order_id,
-          refund_id: refund.id,
-          currency: refund.currency,
-          kind: "refund",
-          amount_minor: -refund.requested_amount_minor,
-          reason: refund.reason
-        }
-
-        RefundAdjustment
-        |> Ash.Changeset.for_create(:create, attrs, context: %{system?: true})
-        |> Ash.create(domain: Store.Orders, authorize?: false, context: %{system?: true})
-        |> case do
-          {:ok, _adjustment} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+    RefundAdjustment
+    |> Ash.Changeset.for_create(:create, attrs, context: %{system?: true})
+    |> Ash.create(
+      domain: Store.Orders,
+      authorize?: false,
+      context: %{system?: true},
+      return_notifications?: true
+    )
+    |> case do
+      {:ok, _adjustment, notifications} -> {:ok, notifications}
+      {:error, reason} -> {:error, reason}
     end
   end
 
