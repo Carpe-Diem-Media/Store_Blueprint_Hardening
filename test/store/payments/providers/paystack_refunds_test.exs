@@ -4,6 +4,7 @@ defmodule Store.Payments.Providers.PaystackRefundsTest do
   alias Store.Payments.Providers.Paystack
   alias Store.Payments.Providers.Paystack.RefundRequest
   alias Store.Support.Errors.Error
+  alias Store.Support.ID.UUIDv7
 
   @refund_id "018f4a1c-7b2d-7a91-8f01-62e0a3c4b5d6"
   @reference "refund-018f4a1c7b2d7a918f0162e0a3c4b5d6"
@@ -145,6 +146,9 @@ defmodule Store.Payments.Providers.PaystackRefundsTest do
     for invalid <- [
           %{refund_id: "bad"},
           %{refund_id: String.upcase(@refund_id)},
+          %{refund_id: UUIDv7.decode!(@refund_id)},
+          %{refund_id: String.replace(@refund_id, "-7a91-", "-4a91-")},
+          %{refund_id: String.replace(@refund_id, "-8f01-", "-cf01-")},
           %{transaction_id: 0},
           %{integration_id: 0},
           %{amount_minor: 0},

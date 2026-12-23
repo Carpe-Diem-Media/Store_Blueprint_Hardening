@@ -5,6 +5,7 @@ defmodule Store.Payments.Providers.Paystack.RefundRequest do
   """
 
   alias Store.Support.Errors.Error
+  alias Store.Support.ID.UUIDv7
 
   @enforce_keys [:refund_id, :transaction_id, :integration_id, :amount_minor, :currency]
   defstruct @enforce_keys ++ [provider_refund_id: nil]
@@ -17,8 +18,8 @@ defmodule Store.Payments.Providers.Paystack.RefundRequest do
     with true <- positive?(request.transaction_id) and positive?(request.integration_id),
          true <- positive?(request.amount_minor),
          true <- is_nil(request.provider_refund_id) or positive?(request.provider_refund_id),
-         {:ok, ^refund_id} <- Ecto.UUID.cast(refund_id),
-         {:ok, <<_::48, 7::4, _::12, 2::2, _::62>> = uuid} <- Ecto.UUID.dump(request.refund_id) do
+         {:ok, <<_::48, 7::4, _::12, 2::2, _::62>> = uuid} <- UUIDv7.decode(refund_id),
+         ^refund_id <- UUIDv7.encode!(uuid) do
       {:ok,
        %{
          transaction: request.transaction_id,
