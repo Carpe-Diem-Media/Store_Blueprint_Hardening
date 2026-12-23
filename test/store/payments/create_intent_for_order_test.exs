@@ -335,9 +335,20 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         end
       end)
 
-      {user, checkout} = finalized_paystack_checkout!()
+      {user, checkout} =
+        if context[:subscription_purchase] do
+          {user, checkout, _plan} = subscription_checkout!()
+          Application.put_env(:store, :paystack_subscription_test_mode, true)
+          Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
+          configure_paystack!(checkout.grand_total_minor, {:subscription, to_string(user.email)})
+          {user, checkout}
+        else
+          {user, checkout} = finalized_paystack_checkout!()
+          configure_paystack!(checkout.grand_total_minor, "success")
+          {user, checkout}
+        end
+
       amount = checkout.grand_total_minor
-      configure_paystack!(amount, "success")
       {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
       {:ok, first} = Payments.create_intent_for_order(user, checkout.checkout_key, input)
 
@@ -387,6 +398,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       }
 
       %{refund: refund, data: data, attrs: attrs, opts: opts}
+    end
+
+    @tag dispatch: true, subscription_purchase: true
+    test "subscription purchase refunds remain recorded without one-time dispatch", %{
+      refund: refund
+    } do
+      assert Store.Repo.get!(Payments.Refund, refund.id).state == :requested
+
+      assert %{rows: []} =
+               Store.Repo.query!(
+                 "SELECT 1 FROM paystack_refund_dispatches WHERE refund_id=$1::text::uuid",
+                 [refund.id]
+               )
     end
 
     @tag dispatch: true, partial: true
@@ -1201,47 +1225,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   test "Paystack checkout binds the paid card, activates once and renews access once" do
-    flags = Application.get_env(:store, :subscription_features, [])
-    key = Application.fetch_env(:store, :paystack_credential_key)
-
-    renewal_mode = Application.fetch_env(:store, :paystack_renewal_test_mode)
-
-    on_exit(fn ->
-      case renewal_mode do
-        :error -> Application.delete_env(:store, :paystack_renewal_test_mode)
-        {:ok, value} -> Application.put_env(:store, :paystack_renewal_test_mode, value)
-      end
-
-      Application.put_env(:store, :subscription_features, flags)
-      Application.delete_env(:store, :paystack_subscription_test_mode)
-
-      case key do
-        :error -> Application.delete_env(:store, :paystack_credential_key)
-        {:ok, value} -> Application.put_env(:store, :paystack_credential_key, value)
-      end
-    end)
-
-    Application.put_env(
-      :store,
-      :subscription_features,
-      Keyword.put(flags, :expose_purchase?, true)
-    )
-
-    %{variant: variant} =
-      Store.SubscriptionsFixtures.create_subscription_sellable!(%{
-        base_variant_currency_code: "ZAR"
-      })
-
-    plan =
-      Store.SubscriptionsFixtures.create_subscription_plan!(%{
-        currency: "ZAR",
-        entitlement_kind: :membership_access,
-        entitlement_scope_key: "membership:#{Ash.UUIDv7.generate()}"
-      })
-
-    Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
-    Store.SubscriptionsFixtures.create_plan_revision!(plan)
-    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
+    {user, checkout, plan} = subscription_checkout!()
     configure_paystack!(checkout.grand_total_minor, {:subscription, to_string(user.email)})
     {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
 
@@ -1332,6 +1316,51 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert payment_application_count(attempt.order_id) == 1
     refute_received {:renewal_charge, _}
     refute_received {:paystack_initialized, _}
+  end
+
+  defp subscription_checkout! do
+    flags = Application.get_env(:store, :subscription_features, [])
+    key = Application.fetch_env(:store, :paystack_credential_key)
+
+    renewal_mode = Application.fetch_env(:store, :paystack_renewal_test_mode)
+
+    on_exit(fn ->
+      case renewal_mode do
+        :error -> Application.delete_env(:store, :paystack_renewal_test_mode)
+        {:ok, value} -> Application.put_env(:store, :paystack_renewal_test_mode, value)
+      end
+
+      Application.put_env(:store, :subscription_features, flags)
+      Application.delete_env(:store, :paystack_subscription_test_mode)
+
+      case key do
+        :error -> Application.delete_env(:store, :paystack_credential_key)
+        {:ok, value} -> Application.put_env(:store, :paystack_credential_key, value)
+      end
+    end)
+
+    Application.put_env(
+      :store,
+      :subscription_features,
+      Keyword.put(flags, :expose_purchase?, true)
+    )
+
+    %{variant: variant} =
+      Store.SubscriptionsFixtures.create_subscription_sellable!(%{
+        base_variant_currency_code: "ZAR"
+      })
+
+    plan =
+      Store.SubscriptionsFixtures.create_subscription_plan!(%{
+        currency: "ZAR",
+        entitlement_kind: :membership_access,
+        entitlement_scope_key: "membership:#{Ash.UUIDv7.generate()}"
+      })
+
+    Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+    Store.SubscriptionsFixtures.create_plan_revision!(plan)
+    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
+    {user, checkout, plan}
   end
 
   defp active_grant!(subscription) do

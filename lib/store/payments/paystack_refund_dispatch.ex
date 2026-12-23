@@ -8,6 +8,7 @@ defmodule Store.Payments.PaystackRefundDispatch do
   alias Store.Payments.Providers.Paystack
   alias Store.Payments.Providers.Paystack.RefundRequest
   alias Store.Repo
+  alias Store.Subscriptions.Facade, as: Subscriptions
   alias Store.Support.AshNotifications
 
   @due "completed_at IS NULL AND attempts < 10 AND next_attempt_at <= timezone('utc', now())"
@@ -25,7 +26,10 @@ defmodule Store.Payments.PaystackRefundDispatch do
         :ok
 
       integration ->
-        with {:ok, transaction} <- PaystackRefundObservation.purchase_transaction(refund, ref) do
+        # First subscription purchases also use checkout references.
+        with {:ok, false} <-
+               Subscriptions.order_has_subscription_lines_for_system(refund.order_id),
+             {:ok, transaction} <- PaystackRefundObservation.purchase_transaction(refund, ref) do
           %{num_rows: 1} =
             Repo.query!(
               """
@@ -36,6 +40,9 @@ defmodule Store.Payments.PaystackRefundDispatch do
             )
 
           :ok
+        else
+          {:ok, true} -> :ok
+          {:error, _} = error -> error
         end
     end
   end
