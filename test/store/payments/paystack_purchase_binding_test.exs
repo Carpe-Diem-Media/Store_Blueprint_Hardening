@@ -1,6 +1,8 @@
 defmodule Store.Payments.PaystackPurchaseBindingTest do
   use Store.DataCase, async: false
 
+  alias Store.Orders.PaymentApplication
+
   alias Store.Payments.{
     ObservationReconciliation,
     PaymentIntent,
@@ -8,13 +10,29 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     PaystackPurchaseBinding
   }
 
+  alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.ObservePaymentIntentInput
   alias Store.Payments.Providers.Paystack
-  alias Store.Subscriptions.{StoredPaymentMethod, Subscription}
-  alias Store.SubscriptionsFixtures, as: Fixtures
-  alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
 
-  setup do
+  alias Store.Subscriptions.{
+    RenewalAttempt,
+    RenewalCollectionAttempt,
+    StoredPaymentMethod,
+    Subscription
+  }
+
+  alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+  alias Store.SubscriptionsFixtures, as: Fixtures
+
+  alias Store.TestSupport.PhysicalRenewalFixtures
+
+  alias Store.Workers.{
+    EnsureSubscriptionsForPaidOrderWorker,
+    ProcessSubscriptionRenewalWorker,
+    ReconcilePaidSubscriptionRenewalWorker
+  }
+
+  setup context do
     payments = Application.get_env(:store, :payments)
     key = Application.get_env(:store, :paystack_credential_key)
     Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
@@ -29,6 +47,16 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
 
     customer = Fixtures.create_customer!("binding")
     %{variant: variant} = Fixtures.create_subscription_sellable!()
+
+    variant =
+      if context[:physical] do
+        variant
+        |> Ash.Changeset.for_update(:update, %{weight_grams: 250}, context: %{system?: true})
+        |> Ash.update!(domain: Store.Catalog, authorize?: false)
+      else
+        variant
+      end
+
     plan = Fixtures.create_subscription_plan!(%{currency: "ZAR"})
     Fixtures.attach_variant_plan!(variant.id, plan.id)
 
@@ -54,7 +82,11 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
       )
       |> Ash.create!(domain: Store.Payments, authorize?: false)
 
-    %{intent: intent, owner: customer.id, email: to_string(customer.email)}
+    rule =
+      if context[:physical],
+        do: PhysicalRenewalFixtures.configure_shipping!(order, variant, "ZAR")
+
+    %{intent: intent, owner: customer.id, email: to_string(customer.email), rule: rule}
   end
 
   test "the first payer is immutable and a paid order alone cannot bind a card", %{
@@ -149,6 +181,395 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
                },
                []
              )
+  end
+
+  test "the worker commits one claim, verifies a lost response and extends the period once",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert_receive {:posted,
+                    %{
+                      "reference" => reference,
+                      "amount" => amount,
+                      "email" => email,
+                      "authorization_code" => "AUTH_fixture",
+                      "currency" => "ZAR"
+                    }}
+
+    assert amount == ctx.intent.amount_received_minor
+    assert email == ctx.email
+    assert_receive {:observed, ^reference}
+    attempt = Repo.get_by!(RenewalAttempt, subscription_id: subscription.id)
+    collection = Repo.get_by!(RenewalCollectionAttempt, renewal_attempt_id: attempt.id)
+    assert reference == "renewal-" <> String.replace(collection.id, "-", "")
+    assert collection.financial_outcome == :verified_success
+
+    assert Repo.get_by!(PaymentApplication, order_id: attempt.order_id).payment_intent_id ==
+             collection.payment_intent_id
+
+    reconcile = %Oban.Job{
+      args: %{
+        "order_id" => attempt.order_id,
+        "renewal_attempt_id" => attempt.id,
+        "collection_attempt_id" => collection.id,
+        "payment_intent_id" => collection.payment_intent_id
+      }
+    }
+
+    renewed = Repo.get!(Subscription, subscription.id)
+    assert DateTime.after?(renewed.current_period_end_at, subscription.current_period_end_at)
+    assert :ok = ReconcilePaidSubscriptionRenewalWorker.perform(reconcile)
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at ==
+             renewed.current_period_end_at
+
+    refute_received {:posted, _}
+  end
+
+  test "the system facade cannot submit a fresh charge even with sandbox dispatch enabled", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+
+    assert {:error, %{code: "RENEWAL_DISPATCH_UNAVAILABLE"}} =
+             SubscriptionsFacade.process_due_subscription_renewal_for_system(subscription.id)
+
+    refute_received {:posted, _}
+    assert collection_for(subscription).dispatch_state == :not_started
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, _}
+    refute_received {:posted, _}
+  end
+
+  @tag :physical
+  test "a submitted physical renewal recovers at the original price after its rate is withdrawn",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    ctx =
+      Map.put(
+        ctx,
+        :charge_amount,
+        ctx.intent.amount_received_minor + ctx.rule.shipping_cost_minor
+      )
+
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert amount == ctx.charge_amount
+    assert_receive {:observed, ^reference}
+    collection = collection_for(subscription)
+    assert collection.reservation_generation_id
+
+    ctx.rule
+    |> Ash.Changeset.for_update(:update, %{active: false}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Shipping, authorize?: false)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert_receive {:observed, ^reference}
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             SubscriptionsFacade.process_due_subscription_renewal_for_system(subscription.id)
+
+    assert_receive {:observed, ^reference}
+    pending = Repo.get!(Subscription, subscription.id)
+    assert pending.status == :active
+    assert pending.dunning_attempt_count == subscription.dunning_attempt_count
+    assert pending.current_period_end_at == subscription.current_period_end_at
+
+    configure_renewal(ctx, "success")
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+    refute_received {:posted, _}
+    renewed = Repo.get!(Subscription, subscription.id)
+    assert renewed.status == :active
+    assert renewed.dunning_attempt_count == subscription.dunning_attempt_count
+    assert DateTime.after?(renewed.current_period_end_at, subscription.current_period_end_at)
+    settled = collection_for(subscription)
+    assert settled.id == collection.id
+    assert settled.financial_outcome == :verified_success
+    assert settled.reservation_generation_id == collection.reservation_generation_id
+  end
+
+  @tag :physical
+  test "a claim committed after checkout fails prevents dunning under the settlement locks",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+    amount = ctx.intent.amount_received_minor + ctx.rule.shipping_cost_minor
+    configure_renewal(Map.put(ctx, :charge_amount, amount), "pending")
+    {winner, first} = pause_worker(job, :renewal_charge_dispatch_check)
+
+    ctx.rule
+    |> Ash.Changeset.for_update(:update, %{active: false}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Shipping, authorize?: false)
+
+    {loser, second} = pause_worker(job, :renewal_failure_settlement_start)
+    send(winner, :resume)
+    assert_receive {:DOWN, ^first, :process, ^winner, :normal}, 5000
+    assert_receive {:finished, {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}}}
+    assert_receive {:posted, %{"reference" => reference}}
+    assert_receive {:observed, ^reference}
+
+    send(loser, :resume)
+    assert_receive {:DOWN, ^second, :process, ^loser, :normal}, 5000
+    assert_receive {:finished, {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}}}
+    refute_received {:posted, _}
+    pending = Repo.get!(Subscription, subscription.id)
+    assert pending.status == :active
+    assert pending.dunning_attempt_count == subscription.dunning_attempt_count
+    assert Repo.get_by!(RenewalAttempt, subscription_id: subscription.id).status == :processing
+    assert collection_for(subscription).financial_outcome == :unresolved
+  end
+
+  test "ambiguous verification after the claim only retries GET and leaves dunning unchanged",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference}}
+    assert_receive {:observed, ^reference}
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+    refute_received {:posted, _}
+    current = Repo.get!(Subscription, subscription.id)
+    assert current.current_period_end_at == subscription.current_period_end_at
+    assert current.dunning_attempt_count == subscription.dunning_attempt_count
+    assert current.status == :active
+  end
+
+  test "worker resumes after payment application without submitting or verifying again", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference}}
+    assert_receive {:observed, ^reference}
+    collection = collection_for(subscription)
+    configure_renewal(ctx, "success")
+
+    assert {:ok, result} =
+             PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+               payment_intent_id: collection.payment_intent_id
+             })
+
+    assert_receive {:observed, ^reference}
+
+    assert {:ok, %{outcome: :authoritative_success}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(result)
+
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at ==
+             subscription.current_period_end_at
+
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert DateTime.after?(
+             Repo.get!(Subscription, subscription.id).current_period_end_at,
+             subscription.current_period_end_at
+           )
+
+    refute_received {:posted, _}
+    refute_received {:observed, _}
+  end
+
+  test "revocation after preflight but before the claim prevents submission", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :renewal_charge_dispatch_check)
+    revoke!(subscription)
+    send(pid, :resume)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+    assert_receive {:finished, {:error, _}}
+    refute_received {:posted, _}
+    assert collection_for(subscription).dispatch_state == :not_started
+  end
+
+  test "an already claimed renewal can settle after revocation", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :paystack_claim_committed)
+    assert collection_for(subscription).dispatch_state == :may_have_been_reached
+    revoke!(subscription)
+    send(pid, :resume)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+    assert_receive {:finished, :ok}
+    assert_receive {:posted, _}
+    assert collection_for(subscription).financial_outcome == :verified_success
+
+    assert Repo.get!(StoredPaymentMethod, subscription.stored_payment_method_id).status ==
+             :revoked
+
+    assert DateTime.after?(
+             Repo.get!(Subscription, subscription.id).current_period_end_at,
+             subscription.current_period_end_at
+           )
+
+    refute_received {:posted, _}
+  end
+
+  test "a second worker can only verify while the claimant is paused before POST", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "pending")
+    {pid, monitor} = pause_worker(job, :paystack_claim_committed)
+    collection = collection_for(subscription)
+    reference = Repo.get!(PaymentIntent, collection.payment_intent_id).provider_request_reference
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+    refute_received {:posted, _}
+    send(pid, :resume)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+    assert_receive {:posted, %{"reference" => ^reference}}
+    assert_receive {:observed, ^reference}
+    refute_received {:posted, _}
+  end
+
+  test "death between commit and POST leaves a verification-only collection", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "pending")
+    {pid, monitor} = pause_worker(job, :paystack_claim_committed)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5000
+    collection = collection_for(subscription)
+    assert collection.dispatch_state == :may_have_been_reached
+    reference = Repo.get!(PaymentIntent, collection.payment_intent_id).provider_request_reference
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+    refute_received {:posted, _}
+    assert collection_for(subscription).financial_outcome == :unresolved
+  end
+
+  test "an unreadable binding rolls back the claim and allows later repair", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    key = Application.fetch_env!(:store, :paystack_credential_key)
+    Application.delete_env(:store, :paystack_credential_key)
+
+    assert {:error, %{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+             ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert collection_for(subscription).dispatch_state == :not_started
+    refute_received {:posted, _}
+    Application.put_env(:store, :paystack_credential_key, key)
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, _}
+    refute_received {:posted, _}
+  end
+
+  defp collection_for(subscription) do
+    attempt = Repo.get_by!(RenewalAttempt, subscription_id: subscription.id)
+    Repo.get_by!(RenewalCollectionAttempt, renewal_attempt_id: attempt.id)
+  end
+
+  defp revoke!(subscription) do
+    method = Repo.get!(StoredPaymentMethod, subscription.stored_payment_method_id)
+
+    assert {:ok, _} =
+             method
+             |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+             |> Ash.update(
+               domain: Store.Subscriptions,
+               authorize?: false,
+               context: %{system?: true}
+             )
+  end
+
+  defp pause_worker(job, event) do
+    parent = self()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        receive do
+          :run -> send(parent, {:finished, ProcessSubscriptionRenewalWorker.perform(job)})
+        end
+      end)
+
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(id, [:store, :subscriptions, event], &__MODULE__.pause/4, {parent, pid})
+
+    on_exit(fn ->
+      :telemetry.detach(id)
+      Process.exit(pid, :kill)
+    end)
+
+    send(pid, :run)
+    assert_receive {:paused, ^pid}, 5000
+    {pid, monitor}
+  end
+
+  def pause(_event, _measurements, _metadata, {parent, pid}) when pid == self() do
+    send(parent, {:paused, pid})
+
+    receive do
+      :resume -> :ok
+    after
+      10_000 -> exit(:timeout)
+    end
+  end
+
+  def pause(_, _, _, _), do: :ok
+
+  defp due_paystack(%{intent: intent, owner: owner, email: email}) do
+    paid = apply_purchase(intent, owner, email)
+
+    assert :ok =
+             EnsureSubscriptionsForPaidOrderWorker.perform(%Oban.Job{
+               args: %{"order_id" => paid.order_id}
+             })
+
+    subscription = Repo.get_by!(Subscription, source_order_id: paid.order_id)
+
+    Repo.query!(
+      "UPDATE subscriptions SET next_renewal_at=now()-interval '1 second' WHERE id=$1::text::uuid",
+      [subscription.id]
+    )
+
+    for flag <- [:paystack_subscription_test_mode, :paystack_renewal_test_mode] do
+      previous = Application.get_env(:store, flag, false)
+      Application.put_env(:store, flag, true)
+      on_exit(fn -> Application.put_env(:store, flag, previous) end)
+    end
+
+    {subscription, %Oban.Job{args: %{"subscription_id" => subscription.id}}}
+  end
+
+  defp configure_renewal(ctx, status) do
+    parent = self()
+
+    plug = fn
+      %{method: "POST", request_path: "/transaction/charge_authorization"} = conn ->
+        refute Repo.in_transaction?()
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(parent, {:posted, Jason.decode!(body)})
+        Plug.Conn.send_resp(conn, 504, "")
+
+      %{method: "GET", request_path: "/transaction/verify/" <> reference} = conn ->
+        send(parent, {:observed, reference})
+
+        data = %{
+          id: 876_124,
+          reference: reference,
+          domain: "test",
+          currency: "ZAR",
+          amount: Map.get(ctx, :charge_amount, ctx.intent.amount_received_minor),
+          status: status,
+          channel: "card",
+          customer: %{customer_code: "CUS_fixture", email: ctx.email},
+          authorization: %{channel: "card", reusable: true, authorization_code: "AUTH_fixture"}
+        }
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(200, Jason.encode!(%{status: true, data: data}))
+    end
+
+    Application.put_env(:store, :payments,
+      enabled_providers: [:paystack],
+      paystack: [restricted_key: "rk_test_fixture", request_options: [plug: plug]]
+    )
   end
 
   defp apply_purchase(intent, owner, email) do

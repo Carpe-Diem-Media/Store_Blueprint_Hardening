@@ -8,6 +8,8 @@ defmodule Store.Payments.Types.RenewalCollectionChargeRequest do
   these fields to its own request format.
   """
 
+  @derive {Inspect,
+           except: [:provider_customer_ref, :provider_customer_email, :provider_credential_ref]}
   @enforce_keys [
     :internal_collection_identity,
     :provider_request_reference,

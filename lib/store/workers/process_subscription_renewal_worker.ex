@@ -48,7 +48,10 @@ defmodule Store.Workers.ProcessSubscriptionRenewalWorker do
         _ -> []
       end
 
-    case SubscriptionsFacade.process_due_subscription_renewal_for_system(subscription_id, opts) do
+    case SubscriptionsFacade.process_due_subscription_renewal_for_system(
+           subscription_id,
+           Keyword.put(opts, :oban_renewal?, true)
+         ) do
       {:ok, :processed} ->
         :ok
 
