@@ -20,6 +20,7 @@ defmodule Store.Payments do
     Interlocks,
     ObservationEvidence,
     PaymentIntent,
+    PaystackPurchaseBinding,
     Providers,
     ProviderTask,
     Refunds
@@ -112,6 +113,12 @@ defmodule Store.Payments do
              {:ok, provider_context} <-
                checkout_provider_context(input.provider, actor, checkout, has_subscription_lines?),
              {:ok, intent_result} <- create_or_reuse_intent_for_checkout(checkout, input),
+             :ok <-
+               reserve_subscription_payer(
+                 intent_result.payment_intent,
+                 checkout,
+                 provider_context
+               ),
              {:ok, payment_intent, checkout} <-
                ensure_provider_setup(
                  intent_result.payment_intent,
@@ -249,9 +256,25 @@ defmodule Store.Payments do
 
   defp checkout_request_reference(_provider, _order_id), do: nil
 
-  defp checkout_provider_context(:paystack, _actor, _checkout, true) do
-    {:error,
-     Error.new("PAYMENT_PROVIDER_UNSUPPORTED", "Paystack subscription checkout is disabled")}
+  defp reserve_subscription_payer(
+         %PaymentIntent{provider: :paystack, state: :created} = intent,
+         checkout,
+         %{has_subscription_lines?: true, customer_email: email}
+       ) do
+    PaystackPurchaseBinding.reserve_for_system(intent, checkout.user_id, email)
+  end
+
+  defp reserve_subscription_payer(_, _, _), do: :ok
+
+  defp checkout_provider_context(:paystack, actor, checkout, true) do
+    if Application.get_env(:store, :paystack_subscription_test_mode, false) do
+      with {:ok, context} <- checkout_provider_context(:paystack, actor, checkout, false) do
+        {:ok, %{context | has_subscription_lines?: true}}
+      end
+    else
+      {:error,
+       Error.new("PAYMENT_PROVIDER_UNSUPPORTED", "Paystack subscription checkout is disabled")}
+    end
   end
 
   defp checkout_provider_context(

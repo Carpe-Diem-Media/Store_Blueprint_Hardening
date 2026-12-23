@@ -25,7 +25,7 @@ defmodule Store.Subscriptions.Facade do
   alias Store.Payments.Inputs.RenewalCancellationRemediationInput
   alias Store.Payments.Inputs.RenewalOrderPaymentApplicationInput
   alias Store.Payments.Inputs.RenewalPaymentApplicationInput
-  alias Store.Payments.{PaymentIntent, Providers}
+  alias Store.Payments.{PaymentIntent, PaystackPurchaseBinding, Providers}
   alias Store.Pricing.{Contract, TaxRate, TaxShippingContract, TaxShippingEvaluator}
   alias Store.Repo
   alias Store.Shipping.Facade, as: ShippingFacade
@@ -3128,6 +3128,8 @@ defmodule Store.Subscriptions.Facade do
          :ok <- ensure_order_user(order),
          {:ok, line_items} <- fetch_subscription_order_line_items(order.id),
          {:ok, payment_intent} <- fetch_succeeded_payment_intent(order.id),
+         {:ok, payment_intent} <-
+           PaystackPurchaseBinding.for_activation(payment_intent, order.user_id),
          {:ok, result} <- build_subscription_creation_result(order, line_items, payment_intent) do
       {:ok,
        %{
@@ -3201,7 +3203,8 @@ defmodule Store.Subscriptions.Facade do
              |> Ash.Query.lock("FOR UPDATE")
              |> Ash.read_one(domain: Orders, authorize?: false, context: %{system?: true}),
            {:ok, stored_payment_method, stored_payment_method_notifications} <-
-             maybe_upsert_stored_payment_method(order.user_id, payment_intent) do
+             maybe_upsert_stored_payment_method(order.user_id, payment_intent),
+           :ok <- validate_activation_method(payment_intent, stored_payment_method) do
         reduce_subscription_line_items(
           order,
           line_items,
@@ -3219,6 +3222,11 @@ defmodule Store.Subscriptions.Facade do
     end)
     |> normalize_transaction_notifications()
   end
+
+  defp validate_activation_method(%PaymentIntent{provider: :paystack}, method),
+    do: ensure_stored_payment_method_active_for_payment_method_update(method)
+
+  defp validate_activation_method(_, _), do: :ok
 
   defp reduce_subscription_line_items(
          order,
@@ -4635,7 +4643,7 @@ defmodule Store.Subscriptions.Facade do
            fetch_plan_revision(Map.get(line_item, :subscription_plan_revision_id_snapshot)),
          :ok <- ensure_revision_belongs_to_plan(revision, plan.id),
          :ok <- ensure_revision_has_purchase_history(revision),
-         {:ok, provider_selection} <- resolve_provider_and_billing_mode(order, plan),
+         {:ok, provider_selection} <- resolve_provider_and_billing_mode(payment_intent),
          {:ok, period} <-
            Scheduler.initial_period(
              DateTime.utc_now() |> DateTime.truncate(:microsecond),
@@ -5080,9 +5088,19 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp resolve_provider_and_billing_mode(%Order{} = order, _plan) do
-    with {:ok, %PaymentIntent{} = payment_intent} <- fetch_succeeded_payment_intent(order.id),
-         {:ok, provider} <- normalize_selected_provider(payment_intent.provider),
+  # A verified first payment establishes the paid period. Fresh collections
+  # still require their own dispatch capability and authorization checks.
+  defp resolve_provider_and_billing_mode(%PaymentIntent{
+         provider: :paystack,
+         provider_payment_method_ref: "paystack-card-" <> _
+       }) do
+    with :ok <- Providers.ensure_enabled_provider(:paystack) do
+      {:ok, %{provider: :paystack, billing_mode: :merchant_managed}}
+    end
+  end
+
+  defp resolve_provider_and_billing_mode(%PaymentIntent{} = payment_intent) do
+    with {:ok, provider} <- normalize_selected_provider(payment_intent.provider),
          :ok <- Providers.ensure_enabled_provider(provider),
          {:ok, capabilities} <- fetch_provider_capabilities(provider),
          {:ok, billing_mode} <- choose_billing_mode(capabilities) do

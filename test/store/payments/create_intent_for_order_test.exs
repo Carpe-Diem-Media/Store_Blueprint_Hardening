@@ -21,6 +21,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Interlocks
   alias Store.Payments.PaymentIntent
+  alias Store.Payments.PaystackCredential
   alias Store.Pricing.TaxRate
   alias Store.Shipping.Facade, as: ShippingFacade
   alias Store.Shipping.Inputs.QuoteRequest
@@ -28,6 +29,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.TestFixtures
   alias Store.TestSupport.StripeAPIStub
   alias Store.Workers.EnsureFulfillmentForPaidOrderWorker
+  alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
   alias Store.Workers.ExpirePendingProviderSetupOrdersWorker
   alias Store.Workers.ProcessWebhookReceiptWorker
 
@@ -865,10 +867,87 @@ defmodule Store.Payments.CreateIntentForOrderTest do
              Checkout.finalize_totals(user, checkout.checkout_key, finalize)
   end
 
-  defp finalized_paystack_checkout! do
-    variant_id = published_variant_id!("ZAR")
+  test "opt-in Paystack subscription checkout binds the paid card before activating once" do
+    flags = Application.get_env(:store, :subscription_features, [])
+    key = Application.fetch_env(:store, :paystack_credential_key)
+
+    on_exit(fn ->
+      Application.put_env(:store, :subscription_features, flags)
+      Application.delete_env(:store, :paystack_subscription_test_mode)
+
+      case key do
+        :error -> Application.delete_env(:store, :paystack_credential_key)
+        {:ok, value} -> Application.put_env(:store, :paystack_credential_key, value)
+      end
+    end)
+
+    Application.put_env(
+      :store,
+      :subscription_features,
+      Keyword.put(flags, :expose_purchase?, true)
+    )
+
+    %{variant: variant} =
+      Store.SubscriptionsFixtures.create_subscription_sellable!(%{
+        base_variant_currency_code: "ZAR"
+      })
+
+    plan = Store.SubscriptionsFixtures.create_subscription_plan!(%{currency: "ZAR"})
+    Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+    Store.SubscriptionsFixtures.create_plan_revision!(plan)
+    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
+    configure_paystack!(checkout.grand_total_minor, {:subscription, to_string(user.email)})
+    {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+
+    assert {:error, %{code: "PAYMENT_PROVIDER_UNSUPPORTED"}} =
+             Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+    Application.put_env(:store, :paystack_subscription_test_mode, true)
+    Application.delete_env(:store, :paystack_credential_key)
+
+    assert {:error, %{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+             Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+    refute_received {:paystack_initialized, _}
+    Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
+    assert {:ok, result} = Payments.create_intent_for_order(user, checkout.checkout_key, input)
+    assert_receive {:paystack_initialized, %{"email" => email}}
+    assert email == to_string(user.email)
+
+    assert {:ok, verified} =
+             PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+               payment_intent_id: result.payment_intent_id
+             })
+
+    assert {:ok, _} = PaymentsFacade.apply_observed_payment_outcome_for_system(verified)
+
+    assert [job] =
+             all_enqueued(
+               repo: Store.Repo,
+               worker: EnsureSubscriptionsForPaidOrderWorker,
+               args: %{order_id: checkout.order_id}
+             )
+
+    assert :ok = EnsureSubscriptionsForPaidOrderWorker.perform(job)
+    assert :ok = EnsureSubscriptionsForPaidOrderWorker.perform(job)
+
+    subscription =
+      Store.Repo.get_by!(Store.Subscriptions.Subscription, source_order_id: checkout.order_id)
+
+    assert subscription.user_id == user.id
+
+    assert subscription.provider_billing_ref ==
+             PaystackCredential.method_ref("AUTH_purchase")
+
+    refute_received {:paystack_initialized, _}
+  end
+
+  defp finalized_paystack_checkout!,
+    do: finalized_paystack_checkout!(published_variant_id!("ZAR"), nil)
+
+  defp finalized_paystack_checkout!(variant_id, plan_id) do
     create_pricing_rules!("ZA", "WC", "ZAR")
-    {user, checkout} = start_paystack_checkout!(variant_id)
+    {user, checkout} = start_paystack_checkout!(variant_id, plan_id)
 
     selection =
       quote_selection!(%{
@@ -898,11 +977,17 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     {user, checkout}
   end
 
-  defp start_paystack_checkout!(variant_id) do
+  defp start_paystack_checkout!(variant_id, plan_id \\ nil) do
     token = Ash.UUIDv7.generate()
     user = TestFixtures.register_user!(email: TestFixtures.unique_email("paystack_payer"))
 
-    {:ok, add_input} = CartItemInput.new(%{"variant_id" => variant_id, "qty" => 1})
+    attrs = %{"variant_id" => variant_id, "qty" => 1}
+
+    {:ok, add_input} =
+      CartItemInput.new(
+        if(plan_id, do: Map.put(attrs, "subscription_plan_id", plan_id), else: attrs)
+      )
+
     {:ok, _cart} = CartsFacade.add_item_for_user(user, token, add_input)
     {:ok, start_input} = CheckoutStartInput.new(%{})
     {:ok, checkout} = Checkout.start_from_cart(user, token, start_input)
@@ -965,6 +1050,24 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
   defp stub_paystack_verification(conn, _reference, _amount, :not_found),
     do: paystack_error(conn, 404, "transaction_not_found")
+
+  defp stub_paystack_verification(conn, reference, amount, {:subscription, email}) do
+    paystack_reply(conn, %{
+      "id" => 831_763,
+      "reference" => reference,
+      "domain" => "test",
+      "amount" => amount,
+      "currency" => "ZAR",
+      "status" => "success",
+      "channel" => "card",
+      "customer" => %{"customer_code" => "CUS_purchase", "email" => email},
+      "authorization" => %{
+        "channel" => "card",
+        "reusable" => true,
+        "authorization_code" => "AUTH_purchase"
+      }
+    })
+  end
 
   defp stub_paystack_verification(conn, reference, amount, {:card, id, method}) do
     paystack_reply(conn, %{
