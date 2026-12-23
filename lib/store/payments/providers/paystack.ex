@@ -8,7 +8,7 @@ defmodule Store.Payments.Providers.Paystack do
 
   @behaviour Store.Payments.Providers.Behaviour
 
-  alias Store.Payments.Providers.Paystack.{Authorization, Response, Webhook}
+  alias Store.Payments.Providers.Paystack.{Authorization, RefundRequest, Response, Webhook}
   alias Store.Payments.Types.{ProviderObservation, RenewalCollectionChargeRequest}
   alias Store.Support.Errors.Error
   alias Store.Support.HTTP.ReqClient
@@ -204,6 +204,45 @@ defmodule Store.Payments.Providers.Paystack do
      Error.new("PAYMENT_PROVIDER_UNSUPPORTED", "Paystack supports one-time checkout only")}
   end
 
+  @doc "Submits once. Even a timeout or duplicate reference requires lookup before settlement."
+  def submit_refund(request, opts) do
+    with :ok <- refund_enabled(),
+         {:ok, payload} <- RefundRequest.payload(request),
+         {:ok, _response} <- refund_request(:post, [json: payload], opts) do
+      {:ok, :verify_by_reference}
+    end
+  end
+
+  @doc "Reads the exact refund and returns only its verified identity and provider status."
+  def lookup_refund(request, opts) do
+    with :ok <- refund_enabled(),
+         {:ok, %{reference: reference}} <- RefundRequest.payload(request),
+         {:ok, response} <- refund_request(:get, [params: [reference: reference]], opts) do
+      RefundRequest.observation(request, reference, response)
+    end
+  end
+
+  defp refund_enabled do
+    if Application.get_env(:store, :paystack_refund_test_mode, false) == true do
+      :ok
+    else
+      {:error, Error.new("PAYMENT_PROVIDER_DISABLED", "Paystack sandbox refunds are disabled")}
+    end
+  end
+
+  defp refund_request(method, payload, opts) do
+    config = Application.get_env(:store, :payments, [])[:paystack] || []
+
+    with {:ok, key} <- restricted_key(config[:restricted_key]) do
+      options =
+        opts
+        |> Keyword.get(:request_options, [])
+        |> Keyword.take([:plug, :adapter, :receive_timeout])
+
+      {:ok, send_request(method, "/refund", payload, key, options)}
+    end
+  end
+
   @impl true
   def charge_off_session(%RenewalCollectionChargeRequest{} = attrs, opts) do
     if renewal_dispatch_enabled?() do
@@ -375,19 +414,8 @@ defmodule Store.Payments.Providers.Paystack do
     config = Keyword.merge(Application.get_env(:store, :payments, [])[:paystack] || [], opts)
 
     with {:ok, key} <- restricted_key(config[:restricted_key]) do
-      options =
-        Keyword.merge(
-          Keyword.get(config, :request_options, []),
-          [
-            url: @api_url <> path,
-            headers: [{"authorization", "Bearer " <> key}],
-            retry: false,
-            redirect: false
-          ] ++ payload
-        )
-
       started_at = System.monotonic_time()
-      raw = transport_response(ReqClient.request(method, options))
+      raw = send_request(method, path, payload, key, Keyword.get(config, :request_options, []))
       result = decode_response(operation, raw)
 
       :telemetry.execute(
@@ -402,6 +430,21 @@ defmodule Store.Payments.Providers.Paystack do
 
       {:ok, result, raw}
     end
+  end
+
+  defp send_request(method, path, payload, key, request_options) do
+    options =
+      Keyword.merge(
+        request_options,
+        [
+          url: @api_url <> path,
+          headers: [{"authorization", "Bearer " <> key}],
+          retry: false,
+          redirect: false
+        ] ++ payload
+      )
+
+    transport_response(ReqClient.request(method, options))
   end
 
   defp restricted_key("rk_test_" <> suffix = key) when byte_size(suffix) > 0 do

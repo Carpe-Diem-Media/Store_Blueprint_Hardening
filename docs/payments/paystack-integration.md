@@ -460,7 +460,27 @@ devcore-project run test -- mix test --seed 259775 \
 7. **Genuine excess collection.** NewYou `DEC-314` requires one make-whole obligation for the exact verified excess and at most one entitlement result. The [Test Mode review queue](../operations/production_runbook.md#paystack-test-mode-renewal-exceptions) identifies each additional verified transaction on the same renewal. Simulated tests cover both evidence orders, replay and amount mismatch. Direct qualification and execution of a correction remain open.
 8. **First subscription payment and scheduled renewal.** The direct Paystack sandbox used a reusable authorization. Enable the DEV renewal switch only for a controlled Test Mode exercise. Prove authorization binding, scheduled collection, and one paid-period extension for each launch cadence through NewYou.
 9. **Decline, replacement, and cancellation.** Generic Store tests cover renewal authority and races. Prove these with Paystack using the selected renewal mechanism under `OQ-004`, including exact-reference reconciliation before a new charge and access across the approved billing or grace boundary.
-10. **Refunds and disputes after access.** Generic Store tests cover download revocation. The current Paystack Test restricted key received HTTP `403` on both refund and transaction-dispute reads for the sandbox purchase. No refund was submitted. Provider refund writes, verification, event replay, and dispute evidence still need a sandbox credential with the applicable scopes and adapter support. NewYou `DEC-300` and `DEC-314` govern which source of access may change and how to handle a monetary loss without proven component attribution. [Refund API](https://paystack.com/docs/api/refund/) · [Dispute API](https://paystack.com/docs/api/dispute/)
+10. **Refunds and disputes after access.** Generic Store tests cover download revocation. The earlier Paystack Test restricted key received HTTP `403` on both refund and transaction-dispute reads for the sandbox purchase. No refund was submitted. Provider refund writes, verification, event replay, and dispute evidence still need a sandbox credential with the applicable scopes and end-to-end integration. NewYou `DEC-300` and `DEC-314` govern which source of access may change and how to handle a monetary loss without proven component attribution. [Refund API](https://paystack.com/docs/api/refund/) · [Dispute API](https://paystack.com/docs/api/dispute/)
+
+### Test Mode refund adapter
+
+The adapter has no runtime switch or automatic caller. Only a controlled test
+sets `:paystack_refund_test_mode` and supplies a restricted Test Mode key.
+Authorization and the link to a verified one-time purchase belong to the
+caller. The adapter cannot determine who approved a refund.
+
+Each submission sends one explicit ZAR amount in minor units, the numeric
+transaction ID and a stable reference derived from the Store refund UUID.
+[Paystack refund references](https://paystack.com/docs/payments/refunds/#use-your-own-refund-reference)
+are single-use. After any submission result, including a timeout or HTTP 409,
+look up that reference. Never generate a new reference to resolve uncertainty.
+
+The lookup requires one Test Mode result matching the integration, transaction,
+reference, amount, currency and any previously recorded provider refund ID.
+An empty or conflicting response leaves the outcome unresolved. A matching
+status is an observation only. The adapter does not settle refunds, adjust
+orders or change access. Provider qualification and signed event handling
+remain open.
 
 ## Certification gaps and proposed Store changes
 
