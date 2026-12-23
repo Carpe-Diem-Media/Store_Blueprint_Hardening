@@ -14,6 +14,7 @@ defmodule Store.Payments.Refunds do
 
   alias Store.Payments.{
     PaymentIntent,
+    PaystackRefundDispatch,
     PaystackRefundObservation,
     ProviderEvent,
     Providers,
@@ -169,7 +170,6 @@ defmodule Store.Payments.Refunds do
          {:ok, _attempt} <-
            record_refund_attempt(
              refund,
-             receipt,
              payload,
              receipt.provider_event_id,
              key,
@@ -191,7 +191,6 @@ defmodule Store.Payments.Refunds do
          {:ok, _attempt_or_duplicate} <-
            record_refund_attempt(
              refund,
-             receipt,
              payload,
              provider_event_id,
              provider_event_key,
@@ -348,7 +347,7 @@ defmodule Store.Payments.Refunds do
     end
   end
 
-  defp create_or_reuse_refund(nil, request, payment_intent, actor, context, _authorize?) do
+  defp create_or_reuse_refund(nil, request, payment_intent, actor, context, authorize?) do
     with {:ok, remaining_minor} <-
            refundable_request_remaining_minor(
              request.order_id,
@@ -384,15 +383,15 @@ defmodule Store.Payments.Refunds do
         authorize?: false,
         return_notifications?: true
       )
-      |> case do
-        {:ok, refund, notifications} ->
-          {:ok, refund, notifications}
-
-        {:error, error} ->
-          {:error, error}
-      end
+      |> record_dispatch(payment_intent, authorize?)
     end
   end
+
+  defp record_dispatch({:ok, refund, _notifications} = result, intent, authorize?) do
+    with :ok <- PaystackRefundDispatch.record(refund, intent, authorize?), do: result
+  end
+
+  defp record_dispatch({:error, _} = error, _, _), do: error
 
   defp decode_webhook_payload(raw_body) when is_binary(raw_body) do
     case Jason.decode(raw_body) do
@@ -494,7 +493,6 @@ defmodule Store.Payments.Refunds do
 
   defp record_refund_attempt(
          refund,
-         receipt,
          payload,
          provider_event_id,
          provider_event_key,
@@ -508,7 +506,7 @@ defmodule Store.Payments.Refunds do
         with {:ok, sequence_no} <- next_refund_attempt_sequence_no(refund.id) do
           attrs = %{
             refund_id: refund.id,
-            provider: receipt.provider,
+            provider: refund.provider,
             provider_event_id: provider_event_id,
             provider_event_key: provider_event_key,
             provider_refund_id: get_in(payload, ["refund", "id"]),
@@ -557,6 +555,44 @@ defmodule Store.Payments.Refunds do
 
   defp refund_attempt_outcome("refund.failed"), do: "failed"
   defp refund_attempt_outcome(_), do: "ignored"
+
+  # A lookup is provider evidence, but it is not a webhook delivery.
+  def reconcile_paystack_for_system(
+        %Refund{provider: :paystack, id: id} = refund,
+        %{refund_id: id} = request
+      ) do
+    with {:ok, observation} <- Providers.Paystack.lookup_refund(request, []),
+         {:ok, bound} <-
+           bind_paystack_id(refund, Integer.to_string(observation.provider_refund_id)),
+         true <- observation.status in ["processed", "failed"] do
+      settle_lookup_for_system(bound, observation.status)
+    else
+      false -> {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "refund still pending")}
+      error -> error
+    end
+  end
+
+  defp bind_paystack_id(%Refund{provider_refund_id: id} = refund, id), do: {:ok, refund}
+
+  defp bind_paystack_id(%Refund{provider_refund_id: nil} = refund, id) do
+    refund
+    |> Ash.Changeset.for_update(:bind_paystack_refund, %{provider_refund_id: id},
+      context: %{system?: true}
+    )
+    |> Ash.update(domain: Store.Payments, authorize?: false)
+  end
+
+  defp settle_lookup_for_system(%Refund{provider: :paystack} = refund, status)
+       when status in ["processed", "failed"] do
+    outcome = if status == "processed", do: "refund.succeeded", else: "refund.failed"
+    event_id = "lookup:" <> refund.id <> ":" <> status
+    key = Idempotency.provider_event_key(:paystack, event_id)
+    payload = %{"refund" => %{"id" => refund.provider_refund_id}, "event_type" => outcome}
+
+    with {:ok, _} <- record_refund_attempt(refund, payload, event_id, key, outcome) do
+      apply_refund_event(refund, payload, outcome)
+    end
+  end
 
   defp apply_refund_event(refund, payload, event_type)
        when event_type in ["refund.succeeded", "charge.refunded", "refund.failed"] do
@@ -933,19 +969,21 @@ defmodule Store.Payments.Refunds do
 
   defp lock_payment_intent_for_update(payment_intent_id) do
     query = """
-    SELECT id::text, state, amount_received_minor, currency, order_id::text, provider
+    SELECT id::text, state, amount_received_minor, currency, order_id::text, provider, provider_request_reference
     FROM payment_intents
     WHERE id::text = $1
     FOR UPDATE
     """
 
     case SQL.query(Repo, query, [payment_intent_id]) do
-      {:ok, %{rows: [[id, state, amount_received_minor, currency, order_id, provider]]}} ->
+      {:ok,
+       %{rows: [[id, state, amount_received_minor, currency, order_id, provider, reference]]}} ->
         {:ok,
          %{
            id: id,
            state: state,
            provider: Providers.normalize_provider(provider),
+           provider_request_reference: reference,
            amount_received_minor: amount_received_minor || 0,
            currency: currency,
            order_id: order_id

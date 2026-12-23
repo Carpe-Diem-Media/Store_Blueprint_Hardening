@@ -166,6 +166,12 @@ defmodule Store.Payments.Refund do
       change({Store.Support.Governance.TransitionState, target: :submitted})
     end
 
+    update :bind_paystack_refund do
+      require_atomic?(false)
+      accept([:provider_refund_id])
+      filter(expr(provider == :paystack and state == :submitted and is_nil(provider_refund_id)))
+    end
+
     update :mark_succeeded do
       require_atomic?(false)
       accept([:provider_refund_id, :finalized_at])
@@ -179,6 +185,7 @@ defmodule Store.Payments.Refund do
     end
 
     update :cancel do
+      filter(expr(provider != :paystack or state == :requested))
       require_atomic?(false)
       accept([:finalized_at])
       change({Store.Support.Governance.TransitionState, target: :cancelled})
