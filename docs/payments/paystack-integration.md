@@ -516,6 +516,22 @@ This confirms Paystack’s Test Mode status. The sandbox rolled back local chang
 adjustment or access change was exercised. [Paystack’s refund lifecycle](https://paystack.com/docs/payments/refunds/)
 distinguishes a pending refund from a processed one.
 
+### Simulated refund notifications
+
+The disabled-by-default `paystack_refund_test_mode` flag lets tests exercise
+signed ZAR refund notifications for one-time purchases. Store identifies a
+delivery by event type and the digest of the signed bytes. It keeps only the
+fields needed for reconciliation. A missing refund reference leaves the
+receipt unresolved even when the transaction reference is known.
+
+The worker requires a submitted refund with a bound Paystack refund ID and
+one certified purchase transaction. It reads the refund by reference and
+matches the original transaction, integration, Test Mode domain, refund ID,
+currency and amount. Only a verified `processed` or `failed` result can
+settle the refund. Simulated replay produced one adjustment for success and
+none for failure. This path performs no submission. Provider delivery and
+recovery without a notification still need qualification.
+
 ## Certification gaps and proposed Store changes
 
 ### OQ-004 capability status

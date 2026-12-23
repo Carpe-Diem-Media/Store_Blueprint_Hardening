@@ -93,6 +93,135 @@ defmodule StoreWeb.WebhookControllerTest do
     refute_enqueued(worker: ProcessWebhookReceiptWorker)
   end
 
+  test "signed Paystack refund replay stores minimized evidence and queues one refund worker", %{
+    conn: conn,
+    initial_receipt_count: initial_receipt_count
+  } do
+    configure_paystack_signing!()
+    configure_paystack_refunds!(true)
+    raw = paystack_refund_event()
+
+    assert %{"data" => %{"webhook_receipt_id" => id}} =
+             json_response(post_paystack(conn, raw), 200)
+
+    assert json_response(post_paystack(recycle(conn), raw), 200)["data"]["webhook_receipt_id"] ==
+             id
+
+    receipt = Store.Repo.get!(WebhookReceipt, id)
+    assert receipt.headers == %{}
+    assert receipt.payload_sha256 == Base.encode16(:crypto.hash(:sha256, raw), case: :lower)
+    refute receipt.raw_body =~ "payer@example.test"
+    refute receipt.raw_body =~ "private_processor_data"
+    assert webhook_receipt_count() == initial_receipt_count + 1
+
+    assert [%Oban.Job{args: %{"webhook_receipt_id" => ^id}}] =
+             all_enqueued(worker: ProcessRefundWebhookReceiptWorker)
+
+    refute_enqueued(worker: ProcessWebhookReceiptWorker)
+  end
+
+  test "distinct signed Paystack refund bytes produce distinct receipts", %{conn: conn} do
+    configure_paystack_signing!()
+    configure_paystack_refunds!(true)
+    processed = paystack_refund_event()
+    pending = paystack_refund_event("pending", "refund.pending")
+
+    first_id = json_response(post_paystack(conn, processed), 200)["data"]["webhook_receipt_id"]
+
+    second_id =
+      json_response(post_paystack(recycle(conn), pending), 200)["data"]["webhook_receipt_id"]
+
+    assert is_binary(first_id)
+    assert is_binary(second_id)
+    refute first_id == second_id
+    assert length(all_enqueued(worker: ProcessRefundWebhookReceiptWorker)) == 2
+    refute_enqueued(worker: ProcessWebhookReceiptWorker)
+  end
+
+  test "Paystack refund with a null refund reference is retained for investigation", %{conn: conn} do
+    configure_paystack_signing!()
+    configure_paystack_refunds!(true)
+    raw = paystack_refund_event("processed", "refund.processed", nil)
+
+    assert %{"data" => %{"webhook_receipt_id" => id}} =
+             json_response(post_paystack(conn, raw), 200)
+
+    receipt = Store.Repo.get!(WebhookReceipt, id)
+    assert %{"data" => %{"refund_reference" => nil}} = Jason.decode!(receipt.raw_body)
+
+    assert_enqueued(
+      worker: ProcessRefundWebhookReceiptWorker,
+      args: %{"webhook_receipt_id" => id}
+    )
+
+    refute_enqueued(worker: ProcessWebhookReceiptWorker)
+  end
+
+  test "Paystack refund notifications are ignored when disabled", %{
+    conn: conn,
+    initial_receipt_count: initial_receipt_count
+  } do
+    configure_paystack_signing!()
+    configure_paystack_refunds!(false)
+
+    assert response(post_paystack(conn, paystack_refund_event()), 200) == ""
+    assert webhook_receipt_count() == initial_receipt_count
+    refute_enqueued(worker: ProcessRefundWebhookReceiptWorker)
+    refute_enqueued(worker: ProcessWebhookReceiptWorker)
+  end
+
+  test "Paystack rejects an invalid signature on a refund notification", %{
+    conn: conn,
+    initial_receipt_count: initial_receipt_count
+  } do
+    configure_paystack_signing!()
+    configure_paystack_refunds!(true)
+
+    response =
+      conn
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("paystack-signature", "t=1,v1=bad")
+      |> post(~p"/api/webhooks/paystack", paystack_refund_event())
+
+    assert json_response(response, 401)["errors"]["code"] == "PAYMENT_SIGNATURE_INVALID"
+    assert webhook_receipt_count() == initial_receipt_count
+    refute_enqueued(worker: ProcessRefundWebhookReceiptWorker)
+    refute_enqueued(worker: ProcessWebhookReceiptWorker)
+  end
+
+  defp configure_paystack_refunds!(enabled) do
+    previous = Application.fetch_env(:store, :paystack_refund_test_mode)
+    Application.put_env(:store, :paystack_refund_test_mode, enabled)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:store, :paystack_refund_test_mode, value)
+        :error -> Application.delete_env(:store, :paystack_refund_test_mode)
+      end
+    end)
+  end
+
+  defp paystack_refund_event(
+         status \\ "processed",
+         event \\ "refund.processed",
+         refund_reference \\ "refund-018f4a1c7b2d7a918f0162e0a3c4b5d6"
+       ) do
+    Jason.encode!(%{
+      event: event,
+      data: %{
+        status: status,
+        transaction_reference: "checkout-018f4a1c7b2d7a918f0162e0a3c4b5d6",
+        refund_reference: refund_reference,
+        amount: "500",
+        currency: "ZAR",
+        domain: "test",
+        integration: 123,
+        customer: %{email: "payer@example.test"},
+        processor: "private_processor_data"
+      }
+    })
+  end
+
   defp configure_paystack_signing! do
     previous = Application.get_env(:store, :payments, [])
     config = [webhook_signing_secret: "whsec_controller_fixture"]
