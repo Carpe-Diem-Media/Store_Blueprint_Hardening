@@ -1,6 +1,7 @@
 # Payment Provider Readiness
 
-Last updated: 2026-05-07  
+Last updated: 2026-12-23
+
 Scope: Phase 2C payment readiness reconciliation for stabilization.
 
 ## Purpose
@@ -13,7 +14,7 @@ This document is the operational truth for payment provider readiness. It separa
 | --- | --- | --- | --- | --- |
 | Stripe | Implemented | Implemented | Implemented | Implemented |
 | PayFast | Scaffold only | Scaffold only | Scaffold only | Not production-ready |
-| Paystack | One-time ZAR card checkout and exact-reference verification in Test Mode. Off-session charging disabled. | Dedicated Test Mode signing secret and timestamped HMAC | Signed `charge.success` for one-time checkout | Sandbox only. See the [Paystack integration reference](paystack-integration.md). |
+| Paystack | Test Mode ZAR checkout and exact-reference verification. Store-scheduled renewal charges require explicit DEV opt-in. | Dedicated Test Mode signing secret and timestamped HMAC | Signed `charge.success` for checkout and claimed renewals | Sandbox only. See the [Paystack integration reference](paystack-integration.md). |
 | Yoco | Scaffold only | Scaffold only | Scaffold only | Not production-ready |
 | Peach Payments | Scaffold only | Scaffold only | Scaffold only | Not production-ready |
 
