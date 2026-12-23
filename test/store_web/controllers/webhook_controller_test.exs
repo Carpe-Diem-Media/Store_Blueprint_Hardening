@@ -3,6 +3,7 @@ defmodule StoreWeb.WebhookControllerTest do
   use Oban.Testing, repo: Store.Repo
 
   import Ash.Expr
+  import Store.TestSupport.PaystackWebhookFixture
   require Ash.Query
 
   alias Store.Payments.{PaymentIntent, WebhookReceipt}
@@ -227,18 +228,6 @@ defmodule StoreWeb.WebhookControllerTest do
     config = [webhook_signing_secret: "whsec_controller_fixture"]
     Application.put_env(:store, :payments, Keyword.put(previous, :paystack, config))
     on_exit(fn -> Application.put_env(:store, :payments, previous) end)
-  end
-
-  defp post_paystack(conn, raw_body, clock_offset \\ 0) do
-    timestamp = Integer.to_string(System.system_time(:second) + clock_offset)
-    signed = [timestamp, ".", raw_body]
-    digest = :crypto.mac(:hmac, :sha512, "whsec_controller_fixture", signed)
-    signature = "t=#{timestamp},v1=whk_fixture:" <> Base.encode16(digest, case: :lower)
-
-    conn
-    |> put_req_header("content-type", "application/json")
-    |> put_req_header("paystack-signature", signature)
-    |> post(~p"/api/webhooks/paystack", raw_body)
   end
 
   defp paystack_event do
