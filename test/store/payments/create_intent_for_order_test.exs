@@ -1,11 +1,13 @@
 defmodule Store.Payments.CreateIntentForOrderTest do
-  use Store.DataCase, async: false
+  use ExUnit.Case, async: false
   use Oban.Testing, repo: Store.DirectRepo
 
   import Ash.Expr
+  import Ecto.Query
   import Store.TestSupport.PaystackWebhookFixture
   require Ash.Query
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias Store.Carts.Facade, as: CartsFacade
   alias Store.Carts.Inputs.CartItemInput
   alias Store.Checkout
@@ -24,6 +26,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Payments.PaymentIntent
   alias Store.Payments.PaystackCredential
   alias Store.Pricing.TaxRate
+  alias Store.Repo
   alias Store.Shipping.Facade, as: ShippingFacade
   alias Store.Shipping.Inputs.QuoteRequest
   alias Store.Shipping.{ShippingMethod, ShippingRateRule, ShippingZone}
@@ -37,6 +40,10 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Workers.ProcessWebhookReceiptWorker
 
   setup context do
+    if context[:jc284_refund_race],
+      do: setup_refund_database!(),
+      else: Store.DataCase.setup_sandbox(context)
+
     previous = Application.get_env(:store, :payments, [])
     StripeAPIStub.setup_default(context)
 
@@ -404,6 +411,52 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       %{refund: refund, data: data, attrs: attrs, opts: opts}
     end
 
+    @tag dispatch: true, real_connections: true, jc284_refund_race: true
+    test "competing refund claims survive worker death after the single POST", %{
+      refund: refund,
+      data: data
+    } do
+      stub_refund_lookup(data, :interrupt)
+
+      {:ok, {{winner, first_monitor}, {loser, second_monitor}}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM refunds WHERE id=$1::text::uuid FOR UPDATE",
+              [refund.id]
+            ).rows
+
+          # First worker holds the dispatch update and waits for our refund lock.
+          {first, blocker} = start_blocked_claim(refund.id, holder)
+          # Second worker sees the same due row, then waits on the first update.
+          {second, _} = start_blocked_claim(refund.id, blocker)
+          {first, second}
+        end)
+
+      assert_receive {:refund_post, %{"reference" => reference, "amount" => amount}}, 5000
+      assert reference == data.refund_reference
+      assert amount == refund.requested_amount_minor
+      assert_receive {:DOWN, ^first_monitor, :process, ^winner, :killed}, 5000
+      assert_receive {:DOWN, ^second_monitor, :process, ^loser, :normal}, 5000
+      refute_received :refund_lookup
+      assert %{state: :submitted, provider_refund_id: nil} = Repo.get!(Payments.Refund, refund.id)
+      assert [[1, false]] = dispatch_progress(refund.id)
+      assert {:error, _} = cancel_refund(refund)
+
+      make_refund_due!(refund.id)
+      stub_refund_lookup(data, "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert [[2, true]] = dispatch_progress(refund.id)
+      assert fetch_order!(refund.order_id).state == :refunded
+
+      assert Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: refund.id).amount_minor ==
+               -amount
+
+      assert payment_application_count(refund.order_id) == 1
+    end
+
     @tag dispatch: true, download: true
     test "signed refund and subsequent polling converge on one adjustment and revoked download",
          %{refund: refund, data: data} do
@@ -646,6 +699,57 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
+  defp setup_refund_database! do
+    assert System.get_env("GITHUB_ACTIONS") == "true"
+    suffix = System.fetch_env!("STORE_TEST_DB_SUFFIX")
+    assert suffix in ["_jc284_refund_1", "_jc284_refund_2"]
+    database = "store_blueprint_test" <> suffix
+
+    for repo <- [Repo, Store.DirectRepo] do
+      assert repo.config()[:database] == database
+      :ok = Sandbox.mode(repo, :auto)
+      on_exit({:sandbox, repo}, fn -> Sandbox.mode(repo, :manual) end)
+      assert [[^database]] = repo.query!("SELECT current_database()").rows
+    end
+  end
+
+  defp start_blocked_claim(id, blocker) do
+    parent = self()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Repo.checkout(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(parent, {:claim_backend, self(), backend})
+          :ok = Payments.PaystackRefundDispatch.run_for_system(id)
+        end)
+      end)
+
+    assert_receive {:claim_backend, ^pid, worker}, 5000
+    refute worker == blocker
+    await_refund_lock(blocker, worker, 300)
+    {{pid, monitor}, worker}
+  end
+
+  defp await_refund_lock(_, _, 0), do: flunk("refund worker did not reach the expected lock")
+
+  defp await_refund_lock(blocker, worker, remaining) do
+    unless Repo.query!("SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", [
+             blocker,
+             worker
+           ]).rows == [[true]] do
+      Process.sleep(10)
+      await_refund_lock(blocker, worker, remaining - 1)
+    end
+  end
+
+  defp dispatch_progress(id) do
+    Repo.query!(
+      "SELECT attempts, completed_at IS NOT NULL FROM paystack_refund_dispatches WHERE refund_id=$1::text::uuid",
+      [id]
+    ).rows
+  end
+
   defp make_refund_due!(id) do
     Store.Repo.query!(
       "UPDATE paystack_refund_dispatches SET next_attempt_at=timezone('utc',now()) WHERE refund_id=$1::text::uuid",
@@ -700,6 +804,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       %{method: "POST", request_path: "/refund"} = conn ->
         {:ok, raw, conn} = Plug.Conn.read_body(conn)
         send(owner, {:refund_post, Jason.decode!(raw)})
+        if status == :interrupt, do: Process.exit(self(), :kill)
         Plug.Conn.send_resp(conn, 504, "")
 
       %{method: "GET", request_path: "/refund"} = conn ->
