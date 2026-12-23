@@ -199,3 +199,67 @@ payments operations with the receipt ID. Preserve the original hash and
 verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
+
+## Paid order handoff recovery
+
+For payments applied after the paid handoff migration, Store records required
+fulfillment, initial subscription and receipt work in the payment transaction.
+A receipt requires an order user under the existing recipient rules. Digital
+grant jobs already commit with payment. Renewal reconciliation retains its
+separate collection identity and replay path.
+
+Store attempts each handoff immediately after commit. Every minute the ops
+queue picks up to 50 due rows in deadline and ID order. A failed handoff retries
+after 1, 2, 4, 8 and 16 minutes. The sixth failure sets `exhausted_at`.
+A dispatch timestamp confirms a committed job. Inspect the downstream worker
+and its business records separately to confirm fulfillment, activation or
+email delivery.
+
+Use this read-only query for overdue or exhausted handoffs.
+
+```sql
+SELECT h.id, a.order_id, a.payment_intent_id, h.kind, h.attempts,
+       h.next_attempt_at, h.exhausted_at
+FROM paid_handoffs h
+JOIN payment_applications a ON a.id = h.payment_application_id
+WHERE h.dispatched_at IS NULL AND h.next_attempt_at <= timezone('utc', now())
+   OR h.exhausted_at IS NOT NULL
+ORDER BY h.exhausted_at NULLS LAST, h.next_attempt_at, h.id
+LIMIT 100;
+```
+
+After fixing an enqueue failure, use
+`Store.Payments.PaidHandoffs.recover_for_system(order_id: order_id)` to
+process due work for one order. This respects backoff and exhaustion.
+Escalate exhausted rows to operations with the handoff ID and the original
+payment application. For older payments without handoff rows, compare the
+exact payment application with the existing downstream records before any
+manual repair. Never collect again or replay a charge to deliver an order.
+
+The same minute sweep checks up to 50 paid-order jobs that have been
+executing for more than 15 minutes. It makes the existing job available
+again with its original arguments and attempt count. This covers fulfillment,
+initial activation, digital grants, paid renewal reconciliation and order
+receipts with a dispatched handoff. For those receipts the sweep waits for
+both the job and any processing claim to be stale. An earlier Oban retry
+snoozes for 15 minutes if the claim is still active. The generic email
+reclaimer skips these receipts, even after Oban prunes the job. It continues
+to handle older outboxes and other templates. A stale final attempt becomes
+discarded. The sweep logs its job ID. Check the worker and order evidence
+before retrying a discarded job. A late acknowledgement can follow an
+already committed effect. For email, check the outbox and delivery provider
+before resending, since provider acceptance can precede the local sent marker.
+
+For an individual order, inspect the handoffs above and check failed jobs
+before Oban pruning. Use the order UUID as the query parameter.
+
+```sql
+SELECT j.id, j.worker, j.state, j.attempt, j.max_attempts, j.attempted_at
+FROM oban_jobs j
+WHERE j.state IN ('executing', 'discarded', 'retryable')
+  AND (j.args->>'order_id' = $1::text OR j.args->>'email_outbox_id' IN (
+    SELECT id::text FROM email_outboxes
+    WHERE order_id = $1::text::uuid AND template_kind = 'order_receipt'
+  ))
+ORDER BY j.id DESC LIMIT 100;
+```

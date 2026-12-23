@@ -68,30 +68,36 @@ defmodule Store.Comms do
   end
 
   @spec enqueue_order_receipt_for_system(String.t(), keyword()) ::
-          {:ok, EmailOutbox.t()} | {:error, term()}
+          {:ok, EmailOutbox.t()} | {:ok, EmailOutbox.t(), list()} | {:error, term()}
   def enqueue_order_receipt_for_system(order_id, opts \\ []) when is_binary(order_id) do
     with {:ok, order} <- fetch_order(order_id),
          {:ok, to_email} <- resolve_recipient_email(order, opts),
          {:ok, provider} <- resolve_provider(opts),
-         {:ok, outbox} <-
-           upsert_outbox(%{
-             order_id: order.id,
-             refund_id: nil,
-             template_kind: :order_receipt,
-             to_email: to_email,
-             subject: "Order receipt #{order.order_ref}",
-             idempotency_key: "order_receipt:order:#{order.id}",
-             provider: provider,
-             template_assigns: %{
-               "order_id" => order.id,
-               "order_ref" => order.order_ref,
-               "amount_minor" => order.grand_total_minor || 0,
-               "currency" => order.currency_code || "USD"
-             }
-           }),
-         {:ok, _job} <- enqueue_delivery_job(outbox.id) do
+         {:ok, outbox, notifications} <-
+           upsert_order_receipt_outbox(
+             %{
+               order_id: order.id,
+               refund_id: nil,
+               template_kind: :order_receipt,
+               to_email: to_email,
+               subject: "Order receipt #{order.order_ref}",
+               idempotency_key: "order_receipt:order:#{order.id}",
+               provider: provider,
+               template_assigns: %{
+                 "order_id" => order.id,
+                 "order_ref" => order.order_ref,
+                 "amount_minor" => order.grand_total_minor || 0,
+                 "currency" => order.currency_code || "USD"
+               }
+             },
+             opts
+           ),
+         {:ok, _job} <- enqueue_order_receipt_job(outbox.id, opts) do
       emit_outbox_insert_telemetry(outbox)
-      {:ok, outbox}
+
+      if Keyword.get(opts, :transactional?, false),
+        do: {:ok, outbox, notifications},
+        else: {:ok, outbox}
     end
   end
 
@@ -351,8 +357,10 @@ defmodule Store.Comms do
     now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
     stale_before = DateTime.add(now, -timeout_seconds, :second)
 
+    # A paid handoff owns its job even after exhaustion or Oban pruning.
+    # A fresh insert here would give that receipt a second attempt budget.
     query = """
-    UPDATE email_outboxes
+    UPDATE email_outboxes AS o
     SET state = 'pending',
         processing_started_at = NULL,
         last_error = COALESCE(last_error, 'processing_timeout_reclaimed'),
@@ -360,10 +368,17 @@ defmodule Store.Comms do
     WHERE state = 'processing'
       AND processing_started_at IS NOT NULL
       AND processing_started_at < $1
+      AND ($3::text IS NULL OR o.id = $3::text::uuid)
+      AND NOT EXISTS (
+        SELECT 1 FROM payment_applications a
+        JOIN paid_handoffs h ON h.payment_application_id = a.id
+        WHERE o.template_kind = 'order_receipt' AND a.order_id = o.order_id
+          AND h.kind = 'receipt' AND h.dispatched_at IS NOT NULL
+      )
     RETURNING id::text
     """
 
-    case SQL.query(Repo, query, [stale_before, now]) do
+    case SQL.query(Repo, query, [stale_before, now, Keyword.get(opts, :outbox_id)]) do
       {:ok, %{rows: rows}} ->
         outbox_ids = Enum.map(rows, fn [id] -> id end)
         Enum.each(outbox_ids, &maybe_enqueue_delivery_job/1)
@@ -431,7 +446,14 @@ defmodule Store.Comms do
 
   defp identity_confirmation_jti(_user, _token), do: {:error, :invalid_confirmation_token}
 
-  defp upsert_outbox(attrs) when is_map(attrs) do
+  defp upsert_order_receipt_outbox(attrs, opts) do
+    case upsert_outbox(attrs, Keyword.get(opts, :transactional?, false)) do
+      {:ok, outbox} -> {:ok, outbox, []}
+      result -> result
+    end
+  end
+
+  defp upsert_outbox(attrs, return_notifications? \\ false) when is_map(attrs) do
     attrs =
       Map.merge(
         %{
@@ -445,7 +467,12 @@ defmodule Store.Comms do
 
     EmailOutbox
     |> Ash.Changeset.for_create(:enqueue, attrs, context: %{system?: true})
-    |> Ash.create(domain: __MODULE__, authorize?: false, context: %{system?: true})
+    |> Ash.create(
+      domain: __MODULE__,
+      authorize?: false,
+      context: %{system?: true},
+      return_notifications?: return_notifications?
+    )
   end
 
   defp fetch_order(order_id) do
@@ -569,6 +596,24 @@ defmodule Store.Comms do
     |> Oban.insert()
   end
 
+  defp enqueue_order_receipt_job(outbox_id, opts) do
+    if Keyword.get(opts, :transactional?, false) do
+      changeset =
+        DeliverEmailOutboxWorker.new(%{"email_outbox_id" => outbox_id},
+          meta: %{paid_receipt: true}
+        )
+
+      case Repo.transaction(Oban.insert(Ecto.Multi.new(), :delivery_job, changeset)) do
+        {:ok, %{delivery_job: %Oban.Job{id: id} = job}} when not is_nil(id) -> {:ok, job}
+        {:ok, _} -> {:error, :delivery_job_not_persisted}
+        {:error, :delivery_job, reason, _changes} -> {:error, reason}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      enqueue_delivery_job(outbox_id)
+    end
+  end
+
   defp maybe_enqueue_delivery_job(outbox_id) do
     case enqueue_delivery_job(outbox_id) do
       {:ok, _job} -> :ok
@@ -609,6 +654,8 @@ defmodule Store.Comms do
 
     case SQL.query(Repo, claim_query, [outbox_id, now, stale_before]) do
       {:ok, %{rows: [[_id]]}} ->
+        :telemetry.execute([:store, :comms, :outbox_claimed], %{count: 1}, %{outbox_id: outbox_id})
+
         {:ok, :claimed}
 
       {:ok, %{rows: []}} ->

@@ -161,6 +161,7 @@ defmodule Store.Accounts.OAuthIdentityLinkingTest do
   end
 
   test "identity-link sender enqueues durable delivery without synchronous mail" do
+    existing_jobs = delivery_job_ids()
     user = insert_historical_user!(unique_email("sender"))
     token = identity_link_token(user, unique_uid("sender"))
     email = to_string(user.email)
@@ -203,7 +204,7 @@ defmodule Store.Accounts.OAuthIdentityLinkingTest do
     refute inspect(outbox.template_assigns) =~ "oauth-secret"
 
     assert [%{args: args} = job] =
-             all_enqueued(worker: DeliverEmailOutboxWorker)
+             new_delivery_jobs(existing_jobs)
 
     assert job.args == %{"email_outbox_id" => outbox.id}
     assert Map.keys(args) == ["email_outbox_id"]
@@ -212,6 +213,7 @@ defmodule Store.Accounts.OAuthIdentityLinkingTest do
   end
 
   test "repeated identity-link sender calls share one outbox and delivery job by JTI" do
+    existing_jobs = delivery_job_ids()
     user = insert_historical_user!(unique_email("duplicate-sender"))
     token = identity_link_token(user, unique_uid("duplicate-sender"))
     email = to_string(user.email)
@@ -238,12 +240,13 @@ defmodule Store.Accounts.OAuthIdentityLinkingTest do
              |> Ash.read(domain: Store.Comms, authorize?: false, context: %{system?: true})
 
     identity_outboxes = Enum.filter(outboxes, &(&1.template_kind == :identity_link_confirmation))
-    assert [%{idempotency_key: key}] = identity_outboxes
+    assert [%{id: outbox_id, idempotency_key: key}] = identity_outboxes
     assert key =~ "identity_link_confirmation:google:"
-    assert length(all_enqueued(worker: DeliverEmailOutboxWorker)) == 1
+    assert [%{args: %{"email_outbox_id" => ^outbox_id}}] = new_delivery_jobs(existing_jobs)
   end
 
   test "different identity-link confirmation JTIs create different outbox identities" do
+    existing_jobs = delivery_job_ids()
     user = insert_historical_user!(unique_email("distinct-sender"))
     first_token = identity_link_token(user, unique_uid("distinct-first"))
     second_token = identity_link_token(user, unique_uid("distinct-second"))
@@ -275,7 +278,10 @@ defmodule Store.Accounts.OAuthIdentityLinkingTest do
     assert identity_outboxes |> Enum.map(& &1.idempotency_key) |> Enum.uniq() |> length() == 2
     refute Enum.any?(identity_outboxes, &(&1.idempotency_key =~ first_token))
     refute Enum.any?(identity_outboxes, &(&1.idempotency_key =~ second_token))
-    assert length(all_enqueued(worker: DeliverEmailOutboxWorker)) == 2
+    assert [first, second] = new_delivery_jobs(existing_jobs)
+
+    assert MapSet.new([first.args, second.args]) ==
+             MapSet.new(identity_outboxes, &%{"email_outbox_id" => &1.id})
   end
 
   test "identity-link worker delivers provider-specific copy without OAuth payloads" do
@@ -417,6 +423,16 @@ defmodule Store.Accounts.OAuthIdentityLinkingTest do
       outbox.template_assigns["confirmation_url"] =~ "/confirm-new-user/" and
       not (outbox.template_assigns["confirmation_url"] =~ oauth_token) and
       not (Map.values(outbox.template_assigns) |> Enum.any?(&(&1 == "oauth-secret")))
+  end
+
+  # Other committed orders can already have delivery jobs in this queue.
+  defp delivery_job_ids do
+    MapSet.new(all_enqueued(worker: DeliverEmailOutboxWorker), & &1.id)
+  end
+
+  defp new_delivery_jobs(existing_ids) do
+    all_enqueued(worker: DeliverEmailOutboxWorker)
+    |> Enum.reject(&MapSet.member?(existing_ids, &1.id))
   end
 
   defp fetch_identity_outbox!(email) do

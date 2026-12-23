@@ -687,7 +687,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert payment_application_count(checkout.order_id) == 1
     assert {:ok, []} = DigitalFacade.list_download_grants_for_user(user, grants_query)
 
-    refute_enqueued(
+    Oban.Testing.refute_enqueued(Repo,
       worker: EnsureFulfillmentForPaidOrderWorker,
       args: grant_job_args
     )
