@@ -46,6 +46,89 @@ defmodule Store.Workers.ProcessWebhookReceiptWorkerTest do
     :ok
   end
 
+  test "unresolved payment evidence remains retryable and a processed receipt cannot be downgraded by stale work" do
+    order = create_order!()
+    intent = create_submitted_payment_intent!(order.id)
+
+    receipt =
+      create_payment_receipt!(
+        "evt_unresolved_retry",
+        "payment_intent.payment_failed",
+        intent,
+        "requires_payment_method"
+      )
+
+    assert {:error, %Error{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             perform_job(ProcessWebhookReceiptWorker, %{"webhook_receipt_id" => receipt.id})
+
+    failed = fetch_receipt!(receipt.id)
+    assert failed.processing_status == "failed"
+    assert failed.error_code == "PAYMENT_OUTCOME_UNRESOLVED"
+    assert failed.raw_body == receipt.raw_body
+    assert fetch_order!(order.id).state == :pending_payment
+
+    failed
+    |> Ash.Changeset.for_update(:mark_processed, %{processed_at: DateTime.utc_now()},
+      context: %{system?: true}
+    )
+    |> Ash.update!(domain: Store.Payments, authorize?: false, context: %{system?: true})
+
+    assert :ok = Store.Payments.Facade.process_payment_webhook_receipt_for_system(failed)
+    processed = fetch_receipt!(receipt.id)
+    assert processed.processing_status == "processed"
+    assert is_nil(processed.error_code)
+    assert is_nil(processed.error_detail)
+  end
+
+  test "a second intent for an applied order remains visible for reconciliation" do
+    order = create_order!()
+    first = create_submitted_payment_intent!(order.id)
+
+    original =
+      create_payment_receipt!("evt_first", "payment_intent.succeeded", first, "succeeded")
+
+    assert :ok = perform_job(ProcessWebhookReceiptWorker, %{"webhook_receipt_id" => original.id})
+    other = create_submitted_payment_intent!(order.id)
+
+    conflict =
+      create_payment_receipt!("evt_other", "payment_intent.succeeded", other, "succeeded")
+
+    assert {:error, %Error{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             perform_job(ProcessWebhookReceiptWorker, %{"webhook_receipt_id" => conflict.id})
+
+    failed = fetch_receipt!(conflict.id)
+    assert failed.processing_status == "failed"
+    assert failed.error_detail =~ "reconciliation_required"
+
+    assert Store.Repo.get_by!(PaymentApplication, order_id: order.id).payment_intent_id ==
+             first.id
+  end
+
+  test "missing payment intent stays retryable" do
+    intent = %{
+      id: Ecto.UUID.generate(),
+      provider_payment_id: nil,
+      amount_received_minor: 1000,
+      currency: "USD"
+    }
+
+    receipt =
+      create_payment_receipt!(
+        "evt_missing_intent_retry",
+        "payment_intent.succeeded",
+        intent,
+        "succeeded"
+      )
+
+    assert {:error, %Error{code: "NOT_FOUND"}} =
+             perform_job(ProcessWebhookReceiptWorker, %{"webhook_receipt_id" => receipt.id})
+
+    failed = fetch_receipt!(receipt.id)
+    assert failed.processing_status == "failed"
+    assert failed.error_code == "NOT_FOUND"
+    assert failed.raw_body == receipt.raw_body
+  end
+
   test "worker performs apply-once payment success transition and order effects" do
     order = create_order!()
     payment_intent = create_submitted_payment_intent!(order.id)

@@ -1,6 +1,6 @@
 defmodule StoreWeb.PaymentCallbackControllerTest do
   use StoreWeb.ConnCase, async: false
-  use Oban.Testing, repo: Store.DirectRepo
+  use Oban.Testing, repo: Store.Repo
 
   import Ash.Expr
   require Ash.Query

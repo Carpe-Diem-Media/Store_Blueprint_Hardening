@@ -104,7 +104,7 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  def process_payment_webhook_receipt(%WebhookReceipt{} = receipt, _opts) do
+  def process_payment_webhook_receipt(%WebhookReceipt{} = receipt, opts) do
     with :ok <- ensure_receipt_verified(receipt),
          :ok <- Providers.ensure_enabled_provider(receipt.provider),
          {:ok, payload} <- decode_webhook_payload(receipt.raw_body),
@@ -116,14 +116,19 @@ defmodule Store.Payments.Interlocks do
          :ok <- validate_canonical_receipt_target(payment_intent, canonical),
          {:ok, payment_intent} <-
            hydrate_payment_intent_provider_references(payment_intent, canonical),
-         {:ok, _outcome} <-
+         {:ok, outcome} <-
            apply_provider_observation(
              payment_intent,
              observation,
              provider_event_key,
              evidence
            ) do
-      :ok
+      if outcome in [:unresolved, :reconciliation_required] and
+           Keyword.get(opts, :receipt_tracking?, false) do
+        {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "payment webhook outcome: #{outcome}")}
+      else
+        :ok
+      end
     else
       {:discard, reason} -> {:discard, reason}
       {:error, reason} -> {:error, reason}
@@ -133,6 +138,7 @@ defmodule Store.Payments.Interlocks do
   defp fetch_paystack_checkout(reference) do
     case fetch_payment_intent_by_provider_request_reference(:paystack, reference) do
       {:ok, %PaymentIntent{purpose: :order_checkout} = intent} -> {:ok, intent}
+      {:ok, nil} -> {:discard, "payment intent not found"}
       {:ok, _intent} -> {:discard, "Paystack checkout reference has no Store payment intent"}
       {:error, _} = result -> result
     end
@@ -1122,6 +1128,12 @@ defmodule Store.Payments.Interlocks do
       }
 
       with {:ok, attempt} <- ObservationEvidence.record(payment_intent, observation) do
+        :telemetry.execute(
+          [:store, :payments, :webhook_evidence_recorded],
+          %{count: 1},
+          %{receipt_id: receipt.id, provider_event_id: receipt.provider_event_id}
+        )
+
         {:ok, attempt, observation}
       end
     end

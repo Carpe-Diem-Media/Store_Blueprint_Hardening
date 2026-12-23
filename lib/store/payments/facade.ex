@@ -17,7 +17,7 @@ defmodule Store.Payments.Facade do
   alias Store.Payments.{PaymentIntent, Providers, WebhookReceipt}
   alias Store.Payments.Queries.{PaymentIntentIndexQuery, PaymentIntentShowQuery}
   alias Store.Payments.Refunds
-  alias Store.Support.Errors.Normalize
+  alias Store.Support.Errors.{Error, Normalize}
 
   @doc "Returns the enabled gateway that the storefront may explicitly select for a purchase."
   @spec purchase_provider_for_public() :: Providers.known_provider() | nil
@@ -152,13 +152,30 @@ defmodule Store.Payments.Facade do
     started_at = System.monotonic_time()
 
     case mark_processing(receipt) do
+      {:already_processed, _receipt} ->
+        :ok
+
+      {:ok, %WebhookReceipt{evidence_purged_at: purged_at} = purged} when not is_nil(purged_at) ->
+        escalate_purged(purged)
+
       {:ok, processing_receipt} ->
         result =
           with :ok <- Providers.ensure_enabled_provider(processing_receipt.provider) do
             Store.Payments.process_payment_webhook_receipt(processing_receipt,
-              context: %{system?: true}
+              context: %{system?: true},
+              receipt_tracking?: true
             )
           end
+          |> classify_delayed_dependency()
+
+        if result == :ok do
+          emit_webhook_processed_telemetry(
+            :webhook_outcome_applied,
+            processing_receipt,
+            result,
+            started_at
+          )
+        end
 
         case mark_terminal_status(processing_receipt, result) do
           :ok ->
@@ -186,6 +203,12 @@ defmodule Store.Payments.Facade do
     started_at = System.monotonic_time()
 
     case mark_processing(receipt) do
+      {:already_processed, _receipt} ->
+        :ok
+
+      {:ok, %WebhookReceipt{evidence_purged_at: purged_at} = purged} when not is_nil(purged_at) ->
+        escalate_purged(purged)
+
       {:ok, processing_receipt} ->
         result =
           with :ok <- Providers.ensure_enabled_provider(processing_receipt.provider) do
@@ -193,6 +216,7 @@ defmodule Store.Payments.Facade do
               context: %{system?: true}
             )
           end
+          |> classify_delayed_dependency()
 
         case mark_terminal_status(processing_receipt, result) do
           :ok ->
@@ -258,13 +282,42 @@ defmodule Store.Payments.Facade do
     do: {:error, Normalize.normalize(error)}
 
   defp mark_processing(%WebhookReceipt{processing_status: "processed"} = receipt),
-    do: {:ok, receipt}
+    do: {:already_processed, receipt}
 
   defp mark_processing(%WebhookReceipt{} = receipt) do
     receipt
     |> Ash.Changeset.for_update(:mark_processing, %{}, context: %{system?: true})
+    |> Ash.Changeset.filter(expr(processing_status != "processed"))
     |> Ash.update(domain: Store.Payments, context: %{system?: true}, authorize?: false)
+    |> processed_on_stale(receipt.id)
   end
+
+  defp escalate_purged(receipt) do
+    reason = "webhook evidence purged before completion"
+
+    with :ok <- mark_failed(receipt, Error.new("PAYMENT_OUTCOME_UNRESOLVED", reason)) do
+      {:discard, reason}
+    end
+  end
+
+  defp classify_delayed_dependency({:discard, reason})
+       when reason in ["payment intent not found", "refund not found for webhook"] do
+    {:error, Error.new("NOT_FOUND", reason)}
+  end
+
+  defp classify_delayed_dependency(result), do: result
+
+  defp processed_on_stale({:error, _} = error, id) do
+    case get_webhook_receipt_for_system(id) do
+      {:ok, %WebhookReceipt{processing_status: "processed"} = receipt} ->
+        {:already_processed, receipt}
+
+      _ ->
+        error
+    end
+  end
+
+  defp processed_on_stale(result, _id), do: result
 
   defp mark_terminal_status(receipt, :ok), do: mark_processed(receipt)
   defp mark_terminal_status(receipt, {:discard, _reason}), do: mark_processed(receipt)
@@ -297,9 +350,12 @@ defmodule Store.Payments.Facade do
 
     receipt
     |> Ash.Changeset.for_update(:mark_failed, attrs, context: %{system?: true})
+    |> Ash.Changeset.filter(expr(processing_status != "processed"))
     |> Ash.update(domain: Store.Payments, context: %{system?: true}, authorize?: false)
+    |> processed_on_stale(receipt.id)
     |> case do
       {:ok, _receipt} -> :ok
+      {:already_processed, _receipt} -> :ok
       {:error, error} -> {:error, error}
     end
   end

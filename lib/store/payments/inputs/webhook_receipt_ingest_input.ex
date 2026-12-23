@@ -39,6 +39,7 @@ defmodule Store.Payments.Inputs.WebhookReceiptIngestInput do
 
   @enforce_keys [:provider, :raw_body, :headers]
   defstruct [
+    :ingress_route,
     :provider,
     :raw_body,
     :headers,
@@ -57,6 +58,7 @@ defmodule Store.Payments.Inputs.WebhookReceiptIngestInput do
 
   @type t :: %__MODULE__{
           provider: Providers.known_provider(),
+          ingress_route: String.t() | nil,
           raw_body: String.t(),
           headers: map(),
           idempotency_key: String.t() | nil,

@@ -13,6 +13,12 @@ defmodule Store.Payments.WebhookReceipt do
   attributes do
     uuid_v7_primary_key(:id)
 
+    attribute :ingress_route, :string do
+      allow_nil?(false)
+      default("webhook")
+      constraints(match: ~r/\A(webhook|callback)\z/)
+    end
+
     attribute :provider, Store.Payments.Types.Provider do
       allow_nil?(false)
       public?(true)
@@ -118,6 +124,7 @@ defmodule Store.Payments.WebhookReceipt do
     create :ingest do
       accept([
         :provider,
+        :ingress_route,
         :idempotency_key,
         :payload_sha256,
         :verification_status,
@@ -159,6 +166,8 @@ defmodule Store.Payments.WebhookReceipt do
     update :mark_processed do
       accept([:processed_at])
       change(set_attribute(:processing_status, "processed"))
+      change(set_attribute(:error_code, nil))
+      change(set_attribute(:error_detail, nil))
     end
 
     update :mark_failed do

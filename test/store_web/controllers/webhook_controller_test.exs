@@ -1,6 +1,6 @@
 defmodule StoreWeb.WebhookControllerTest do
   use StoreWeb.ConnCase, async: false
-  use Oban.Testing, repo: Store.DirectRepo
+  use Oban.Testing, repo: Store.Repo
 
   import Ash.Expr
   require Ash.Query
@@ -30,7 +30,7 @@ defmodule StoreWeb.WebhookControllerTest do
     refute receipt.raw_body =~ "payer@example.test"
 
     assert [job] = all_enqueued(worker: ProcessWebhookReceiptWorker)
-    assert {:ok, _job} = Store.DirectRepo.delete(job)
+    assert {:ok, _job} = Store.Repo.delete(job)
 
     parent = self()
     handler_id = {__MODULE__, :paystack_replay, make_ref()}
@@ -140,6 +140,32 @@ defmodule StoreWeb.WebhookControllerTest do
     assert get_in(receipt.headers, ["content-type"]) == ["application/json"]
 
     assert :submitted == fetch_payment_intent!(payment_intent.id).state
+  end
+
+  test "signed conflicting evidence is rejected and a shared Stripe request keeps distinct events",
+       %{conn: conn} do
+    intent = create_submitted_payment_intent!()
+
+    send_event = fn raw ->
+      conn
+      |> recycle()
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("stripe-signature", stripe_signature(raw))
+      |> post(~p"/api/webhooks/stripe", raw)
+    end
+
+    first =
+      stripe_payment_event_raw_body(intent, "evt_shared_1")
+      |> Jason.decode!()
+      |> Map.put("request", %{"idempotency_key" => "shared_request"})
+      |> Jason.encode!()
+
+    id = json_response(send_event.(first), 202)["data"]["webhook_receipt_id"]
+    conflict = send_event.(first <> " ")
+    assert json_response(conflict, 422)["errors"]["code"] == "PAYMENT_EVENT_UNVERIFIED"
+    assert Store.Repo.get!(WebhookReceipt, id).raw_body == first
+    other = send_event.(String.replace(first, "evt_shared_1", "evt_shared_2"))
+    refute json_response(other, 202)["data"]["webhook_receipt_id"] == id
   end
 
   test "duplicate payload ingest is idempotent and reuses receipt record", %{conn: conn} do
