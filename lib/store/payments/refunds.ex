@@ -118,6 +118,7 @@ defmodule Store.Payments.Refunds do
   defp run_locked_refund_request(request, actor, context, authorize?) do
     with {:ok, payment_intent} <- lock_payment_intent_for_update(request.payment_intent_id),
          :ok <- ensure_refundable_payment_intent(payment_intent),
+         :ok <- ensure_matching_provider(request.provider, payment_intent.provider),
          :ok <- ensure_matching_order_id(request.order_id, payment_intent.order_id),
          {:ok, order} <- fetch_order(request.order_id),
          :ok <- ensure_matching_currency(request.currency, payment_intent.currency),
@@ -164,7 +165,7 @@ defmodule Store.Payments.Refunds do
          {:ok, provider_event_id} <- extract_provider_event_id(payload),
          {:ok, provider_event_key} <-
            ingest_provider_event(receipt, payload, event_type, provider_event_id),
-         {:ok, refund} <- find_refund_for_event(payload),
+         {:ok, refund} <- find_refund_for_event(receipt.provider, payload),
          {:ok, _attempt_or_duplicate} <-
            record_refund_attempt(
              refund,
@@ -254,7 +255,10 @@ defmodule Store.Payments.Refunds do
         existing_refund.scope_kind
       )
 
-    if request_fingerprint == existing_fingerprint do
+    if existing_refund.order_id == request.order_id and
+         existing_refund.payment_intent_id == request.payment_intent_id and
+         existing_refund.provider == request.provider and
+         request_fingerprint == existing_fingerprint do
       {:ok, existing_refund, []}
     else
       {:error,
@@ -362,45 +366,50 @@ defmodule Store.Payments.Refunds do
     end
   end
 
-  defp find_refund_for_event(payload) do
+  defp find_refund_for_event(provider, payload) do
     idempotency_key =
       get_in(payload, ["refund", "idempotency_key"]) || Map.get(payload, "idempotency_key")
 
     provider_refund_id =
       get_in(payload, ["refund", "provider_refund_id"]) || get_in(payload, ["refund", "id"])
 
-    with {:ok, maybe_refund} <- find_refund_by_idempotency_key(idempotency_key) do
+    with {:ok, maybe_refund} <- find_refund_by_idempotency_key(provider, idempotency_key) do
       case maybe_refund do
         %Refund{} = refund ->
           {:ok, refund}
 
         nil ->
-          find_refund_by_provider_refund_id(provider_refund_id)
+          find_refund_by_provider_refund_id(provider, provider_refund_id)
       end
     end
   end
 
-  defp find_refund_by_idempotency_key(nil), do: {:ok, nil}
-
-  defp find_refund_by_idempotency_key(idempotency_key) when is_binary(idempotency_key) do
-    query = Refund |> Ash.Query.filter(expr(idempotency_key == ^idempotency_key))
-
-    case Ash.read(query, domain: Store.Payments, authorize?: false) do
-      {:ok, [refund | _]} -> {:ok, refund}
-      {:ok, []} -> {:ok, nil}
-      {:error, error} -> {:error, error}
-    end
+  # Requests created before provider validation may disagree with the captured intent.
+  defp refunds_for_provider(provider) do
+    Refund
+    |> Ash.Query.filter(expr(provider == ^provider and payment_intent.provider == ^provider))
   end
 
-  defp find_refund_by_provider_refund_id(nil), do: {:discard, "refund not found for webhook"}
+  defp find_refund_by_idempotency_key(_provider, nil), do: {:ok, nil}
 
-  defp find_refund_by_provider_refund_id(provider_refund_id) when is_binary(provider_refund_id) do
-    query = Refund |> Ash.Query.filter(expr(provider_refund_id == ^provider_refund_id))
+  defp find_refund_by_idempotency_key(provider, idempotency_key)
+       when is_binary(idempotency_key) do
+    refunds_for_provider(provider)
+    |> Ash.Query.filter(expr(idempotency_key == ^idempotency_key))
+    |> Ash.read_one(domain: Store.Payments, authorize?: false)
+  end
 
-    case Ash.read(query, domain: Store.Payments, authorize?: false) do
-      {:ok, [refund | _]} -> {:ok, refund}
-      {:ok, []} -> {:discard, "refund not found for webhook"}
-      {:error, error} -> {:error, error}
+  defp find_refund_by_provider_refund_id(_provider, nil),
+    do: {:discard, "refund not found for webhook"}
+
+  defp find_refund_by_provider_refund_id(provider, provider_refund_id)
+       when is_binary(provider_refund_id) do
+    refunds_for_provider(provider)
+    |> Ash.Query.filter(expr(provider_refund_id == ^provider_refund_id))
+    |> Ash.read_one(domain: Store.Payments, authorize?: false)
+    |> case do
+      {:ok, nil} -> {:discard, "refund not found for webhook"}
+      result -> result
     end
   end
 
@@ -818,18 +827,19 @@ defmodule Store.Payments.Refunds do
 
   defp lock_payment_intent_for_update(payment_intent_id) do
     query = """
-    SELECT id::text, state, amount_received_minor, currency, order_id::text
+    SELECT id::text, state, amount_received_minor, currency, order_id::text, provider
     FROM payment_intents
     WHERE id::text = $1
     FOR UPDATE
     """
 
     case SQL.query(Repo, query, [payment_intent_id]) do
-      {:ok, %{rows: [[id, state, amount_received_minor, currency, order_id]]}} ->
+      {:ok, %{rows: [[id, state, amount_received_minor, currency, order_id, provider]]}} ->
         {:ok,
          %{
            id: id,
            state: state,
+           provider: Providers.normalize_provider(provider),
            amount_received_minor: amount_received_minor || 0,
            currency: currency,
            order_id: order_id
@@ -848,6 +858,12 @@ defmodule Store.Payments.Refunds do
 
   defp ensure_refundable_payment_intent(_payment_intent) do
     {:error, Error.new("REFUND_NOT_ALLOWED", "refund requires succeeded payment intent")}
+  end
+
+  defp ensure_matching_provider(provider, provider), do: :ok
+
+  defp ensure_matching_provider(_, _) do
+    {:error, Error.new("REFUND_NOT_ALLOWED", "refund provider must match payment intent")}
   end
 
   defp ensure_matching_order_id(order_id, order_id), do: :ok

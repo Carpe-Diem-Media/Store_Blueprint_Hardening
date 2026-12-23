@@ -23,6 +23,101 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
     :ok
   end
 
+  describe "Paystack and Stripe refund isolation" do
+    setup do
+      Application.put_env(:store, :payments, enabled_providers: [:stripe, :paystack])
+      %{order: order, payment_intent: intent} = create_refundable_order_fixture!(:paystack)
+      attrs = refund_request_attrs(order.id, intent.id, 10_000, "refund_isolation")
+      %{attrs: %{attrs | provider: :paystack, currency: "ZAR"}, order: order}
+    end
+
+    test "request provider must match the captured intent", %{attrs: attrs} do
+      assert {:error, %Error{code: "REFUND_NOT_ALLOWED"}} = request(%{attrs | provider: :stripe})
+      assert {:ok, refund} = request(attrs)
+      assert refund.provider == :paystack
+    end
+
+    test "a request key cannot replay a different purchase", %{attrs: attrs} do
+      assert {:ok, refund} = request(attrs)
+      %{order: other, payment_intent: intent} = create_refundable_order_fixture!(:paystack)
+
+      other_request =
+        Map.merge(attrs, %{
+          order_id: other.id,
+          payment_intent_id: intent.id,
+          idempotency_key: refund.idempotency_key
+        })
+
+      assert {:error, %Error{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} = request(other_request)
+      assert {:ok, %{id: id}} = request(attrs)
+      assert id == refund.id
+    end
+
+    test "a legacy refund with the wrong provider cannot settle the captured payment", %{
+      attrs: attrs,
+      order: order
+    } do
+      assert {:ok, refund} = request(attrs)
+      Repo.query!("UPDATE refunds SET provider = 'stripe' WHERE id = $1::text::uuid", [refund.id])
+
+      receipt =
+        create_refund_webhook_receipt!(:stripe, %{
+          "event_type" => "refund.succeeded",
+          "provider_event_id" => "evt_legacy_provider",
+          "refund" => %{"idempotency_key" => refund.idempotency_key, "id" => "re_legacy"}
+        })
+
+      assert {:error, %Error{code: "NOT_FOUND"}} =
+               perform_job(ProcessRefundWebhookReceiptWorker, %{
+                 "webhook_receipt_id" => receipt.id
+               })
+
+      assert fetch_refund!(refund.id).state == refund.state
+      assert fetch_order!(order.id).state == :paid
+      refute Repo.get_by(RefundAttempt, refund_id: refund.id)
+    end
+
+    test "Stripe cannot complete a Paystack refund by either identifier", %{
+      attrs: attrs,
+      order: order
+    } do
+      assert {:ok, refund} = request(attrs)
+
+      submitted =
+        refund
+        |> Ash.Changeset.for_update(
+          :mark_submitted,
+          %{provider_refund_id: "re_shared", submitted_at: DateTime.utc_now()},
+          context: %{system?: true}
+        )
+        |> Ash.update!(domain: Store.Payments, authorize?: false, context: %{system?: true})
+
+      for {event, fields} <- [
+            {"by_key", %{"idempotency_key" => refund.idempotency_key, "id" => "re_other"}},
+            {"by_id", %{"id" => "re_shared"}}
+          ] do
+        receipt =
+          create_refund_webhook_receipt!(:stripe, %{
+            "event_type" => "refund.succeeded",
+            "provider_event_id" => event,
+            "refund" => fields
+          })
+
+        assert {:error, %Error{code: "NOT_FOUND"}} =
+                 perform_job(ProcessRefundWebhookReceiptWorker, %{
+                   "webhook_receipt_id" => receipt.id
+                 })
+
+        assert fetch_refund!(refund.id).state == submitted.state
+        assert fetch_order!(order.id).state == :paid
+        refute Repo.get_by(RefundAttempt, refund_id: refund.id)
+      end
+    end
+  end
+
+  defp request(attrs),
+    do: Store.Payments.request_refund(attrs, context: %{system?: true}, authorize?: false)
+
   test "missing refund stays retryable with its evidence" do
     receipt =
       create_refund_webhook_receipt!(:stripe, %{
@@ -167,14 +262,15 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
     assert updated_receipt.error_code == "PAYMENT_PROVIDER_DISABLED"
   end
 
-  defp create_refundable_order_fixture! do
+  defp create_refundable_order_fixture!(provider \\ :stripe) do
     customer =
       TestFixtures.register_user!(email: TestFixtures.unique_email("phase23_refund_customer"))
 
     order = create_order!(customer.id)
     paid_order = mark_order_paid!(order)
-    payment_intent = create_succeeded_payment_intent!(paid_order.id, 10_000, "USD")
-    create_order_snapshot_line_item!(paid_order.id, 10_000, "USD")
+    currency = if provider == :paystack, do: "ZAR", else: "USD"
+    payment_intent = create_succeeded_payment_intent!(paid_order.id, 10_000, currency, provider)
+    create_order_snapshot_line_item!(paid_order.id, 10_000, currency)
 
     %{order: paid_order, payment_intent: payment_intent}
   end
@@ -191,14 +287,14 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
     |> Ash.update!(domain: Store.Orders, authorize?: false, context: %{system?: true})
   end
 
-  defp create_succeeded_payment_intent!(order_id, amount_received_minor, currency) do
+  defp create_succeeded_payment_intent!(order_id, amount_received_minor, currency, provider) do
     intent =
       PaymentIntent
       |> Ash.Changeset.for_create(:create, %{
         order_id: order_id,
         amount_received_minor: amount_received_minor,
         currency: currency,
-        provider: :stripe
+        provider: provider
       })
       |> Ash.create!(domain: Store.Payments, authorize?: false)
 
