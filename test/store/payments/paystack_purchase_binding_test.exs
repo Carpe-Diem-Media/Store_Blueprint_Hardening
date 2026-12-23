@@ -7,7 +7,8 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     ObservationReconciliation,
     PaymentIntent,
     PaystackCredential,
-    PaystackPurchaseBinding
+    PaystackPurchaseBinding,
+    WebhookReceipt
   }
 
   alias Store.Payments.Facade, as: PaymentsFacade
@@ -229,6 +230,246 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:posted, _}
   end
 
+  test "a late renewal webhook verifies a pending charge and recovers access once", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert_receive {:observed, ^reference}
+    receipt = renewal_receipt(reference, amount, 876_124)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at ==
+             subscription.current_period_end_at
+
+    configure_renewal(ctx, "success")
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    extended = Repo.get!(Subscription, subscription.id).current_period_end_at
+    assert DateTime.after?(extended, subscription.current_period_end_at)
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at == extended
+    refute_received {:posted, _}
+  end
+
+  defp renewal_receipt(reference, amount, transaction_id) do
+    data = %{
+      id: transaction_id,
+      reference: reference,
+      amount: amount,
+      currency: "ZAR",
+      status: "success",
+      domain: "test"
+    }
+
+    %WebhookReceipt{
+      provider: :paystack,
+      verification_status: "verified",
+      received_at: DateTime.utc_now(),
+      raw_body: Jason.encode!(%{event: "charge.success", data: data})
+    }
+  end
+
+  test "an earlier verified transaction becomes visible when a different payment wins", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert_receive {:observed, ^reference}
+    collection = collection_for(subscription)
+    configure_renewal(Map.put(ctx, :transaction_id, 876_127), "success")
+    input = %ObservePaymentIntentInput{payment_intent_id: collection.payment_intent_id}
+
+    assert {:ok, %{eligibility: :eligible}} =
+             PaymentsFacade.observe_payment_intent_for_system(input)
+
+    assert_receive {:observed, ^reference}
+    assert excess_rows(collection.renewal_attempt_id) == []
+
+    configure_renewal(ctx, "success")
+    receipt = renewal_receipt(reference, amount, 876_124)
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    assert [["876127", _, _, _, ^amount, "ZAR"]] = excess_rows(collection.renewal_attempt_id)
+    refute_received {:posted, _}
+  end
+
+  test "upgrade recovers a paid application interrupted before collection settlement", ctx do
+    {subscription, job, collection, _, _} = legacy_paid_application(ctx)
+    assert %{num_rows: 1} = backfill_winners(collection)
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    settled = collection_for(subscription)
+    assert settled.id == collection.id
+    assert settled.financial_outcome == :verified_success
+    extended = Repo.get!(Subscription, subscription.id).current_period_end_at
+    assert DateTime.after?(extended, subscription.current_period_end_at)
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at == extended
+    refute_received {:posted, _}
+  end
+
+  test "upgrade leaves conflicting historical certifications for settlement review", ctx do
+    {subscription, _, collection, reference, amount} = legacy_paid_application(ctx)
+    configure_renewal(Map.put(ctx, :transaction_id, 876_125), "success")
+    receipt = renewal_receipt(reference, amount, 876_125)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert %{num_rows: 0} = backfill_winners(collection)
+    assert excess_rows(collection.renewal_attempt_id) == []
+    assert collection_for(subscription).financial_outcome == :unresolved
+
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at ==
+             subscription.current_period_end_at
+
+    refute_received {:posted, _}
+  end
+
+  defp legacy_paid_application(ctx) do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :paid_handoffs_committed, :payments)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5000
+    collection = collection_for(subscription)
+    assert collection.financial_outcome == :unresolved
+
+    assert %{num_rows: 1} =
+             Repo.query!(
+               "UPDATE payment_applications SET renewal_payment_attempt_id = NULL WHERE payment_intent_id = $1::text::uuid",
+               [collection.payment_intent_id]
+             )
+
+    {subscription, job, collection, reference, amount}
+  end
+
+  defp backfill_winners(collection) do
+    sql = File.read!("priv/repo/contracts/20261223120000_paystack_renewal_winners.sql")
+
+    Repo.query!(sql <> " AND a.payment_intent_id = $1::text::uuid", [collection.payment_intent_id])
+  end
+
+  test "a second transaction cannot take the winner's identity after payment commit", ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :paid_handoffs_committed, :payments)
+    assert_receive {:posted, %{"reference" => reference, "amount" => amount}}
+    assert_receive {:observed, ^reference}
+    collection = collection_for(subscription)
+    assert collection.financial_outcome == :unresolved
+    renewal = Repo.get!(RenewalAttempt, collection.renewal_attempt_id)
+    application = Repo.get_by!(PaymentApplication, order_id: renewal.order_id)
+    assert application.payment_intent_id == collection.payment_intent_id
+
+    assert [[winner_id, "876124"]] =
+             Repo.query!(
+               """
+               SELECT a.renewal_payment_attempt_id::text, e.provider_transaction_id
+               FROM payment_applications a JOIN payment_attempts e ON e.id = a.renewal_payment_attempt_id
+               WHERE a.id = $1::text::uuid
+               """,
+               [application.id]
+             ).rows
+
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5000
+    configure_renewal(Map.put(ctx, :transaction_id, 876_125), "success")
+    receipt = renewal_receipt(reference, amount, 876_125)
+
+    assert :ok =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    assert_receive {:observed, ^reference}
+    assert [["876125", _, _, _, ^amount, "ZAR"]] = excess_rows(renewal.id)
+    assert collection_for(subscription).payment_attempt_id == winner_id
+
+    assert [["876124"]] =
+             Repo.query!(
+               "SELECT applied_transaction_id FROM paystack_renewal_excesses WHERE renewal_attempt_id=$1::text::uuid",
+               [renewal.id]
+             ).rows
+
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    refute_received {:posted, _}
+  end
+
+  test "a second verified renewal transaction records one excess without another paid period",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+    configure_renewal(ctx, "success")
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference}}
+    assert_receive {:observed, ^reference}
+
+    renewal = Repo.get_by!(RenewalAttempt, subscription_id: subscription.id)
+    collection = collection_for(subscription)
+    application = Repo.get_by!(PaymentApplication, order_id: renewal.order_id)
+    renewed_until = Repo.get!(Subscription, subscription.id).current_period_end_at
+    assert DateTime.after?(renewed_until, subscription.current_period_end_at)
+    input = %ObservePaymentIntentInput{payment_intent_id: collection.payment_intent_id}
+
+    configure_renewal(
+      Map.merge(ctx, %{
+        transaction_id: 876_125,
+        charge_amount: ctx.intent.amount_received_minor + 1
+      }),
+      "success"
+    )
+
+    assert {:ok, %{eligibility: {:error, _}}} =
+             PaymentsFacade.observe_payment_intent_for_system(input)
+
+    assert_receive {:observed, ^reference}
+    assert excess_rows(renewal.id) == []
+
+    configure_renewal(Map.put(ctx, :transaction_id, 876_126), "success")
+    assert {:ok, %{evidence: evidence}} = PaymentsFacade.observe_payment_intent_for_system(input)
+    assert_receive {:observed, ^reference}
+
+    expected = [
+      "876126",
+      renewal.id,
+      application.id,
+      evidence.id,
+      ctx.intent.amount_received_minor,
+      "ZAR"
+    ]
+
+    assert excess_rows(renewal.id) == [expected]
+    assert {:ok, _} = PaymentsFacade.observe_payment_intent_for_system(input)
+    assert_receive {:observed, ^reference}
+    configure_renewal(ctx, "success")
+    assert {:ok, _} = PaymentsFacade.observe_payment_intent_for_system(input)
+    assert_receive {:observed, ^reference}
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert excess_rows(renewal.id) == [expected]
+    assert Repo.get!(Subscription, subscription.id).current_period_end_at == renewed_until
+
+    assert Repo.aggregate(
+             from(a in PaymentApplication, where: a.order_id == ^renewal.order_id),
+             :count
+           ) == 1
+
+    refute_received {:posted, _}
+  end
+
   test "the system facade cannot submit a fresh charge even with sandbox dispatch enabled", ctx do
     {subscription, job} = due_paystack(ctx)
     configure_renewal(ctx, "success")
@@ -237,6 +478,14 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
              SubscriptionsFacade.process_due_subscription_renewal_for_system(subscription.id)
 
     refute_received {:posted, _}
+    prepared = collection_for(subscription)
+    reference = "renewal-" <> String.replace(prepared.id, "-", "")
+    receipt = renewal_receipt(reference, ctx.intent.amount_received_minor, 876_124)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Store.Payments.process_payment_webhook_receipt(receipt, context: %{system?: true})
+
+    refute_received {:observed, _}
     assert collection_for(subscription).dispatch_state == :not_started
     assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
     assert_receive {:posted, _}
@@ -462,6 +711,17 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     Repo.get_by!(RenewalCollectionAttempt, renewal_attempt_id: attempt.id)
   end
 
+  defp excess_rows(renewal_attempt_id) do
+    Repo.query!(
+      """
+      SELECT provider_transaction_id, renewal_attempt_id::text, payment_application_id::text,
+             payment_attempt_id::text, amount_minor, currency
+      FROM paystack_renewal_excesses WHERE renewal_attempt_id = $1::text::uuid
+      """,
+      [renewal_attempt_id]
+    ).rows
+  end
+
   defp revoke!(subscription) do
     method = Repo.get!(StoredPaymentMethod, subscription.stored_payment_method_id)
 
@@ -475,7 +735,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
              )
   end
 
-  defp pause_worker(job, event) do
+  defp pause_worker(job, event, domain \\ :subscriptions) do
     parent = self()
 
     {pid, monitor} =
@@ -488,7 +748,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     id = make_ref()
 
     :ok =
-      :telemetry.attach(id, [:store, :subscriptions, event], &__MODULE__.pause/4, {parent, pid})
+      :telemetry.attach(id, [:store, domain, event], &__MODULE__.pause/4, {parent, pid})
 
     on_exit(fn ->
       :telemetry.detach(id)
@@ -550,7 +810,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
         send(parent, {:observed, reference})
 
         data = %{
-          id: 876_124,
+          id: Map.get(ctx, :transaction_id, 876_124),
           reference: reference,
           domain: "test",
           currency: "ZAR",

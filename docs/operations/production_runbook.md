@@ -200,6 +200,44 @@ verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
 
+## Paystack Test Mode renewal exceptions
+
+During sandbox qualification, check the following read-only view after each renewal batch and when investigating an unexpected charge. It matches successful Test Mode verification evidence to a different certified payment for the same renewal. It groups repeated evidence by renewal and provider transaction ID, even when verification arrived before payment application.
+
+```sql
+SELECT renewal_attempt_id, payment_application_id, applied_transaction_id,
+       collection_attempt_id, payment_intent_id, payment_attempt_id,
+       provider_transaction_id, provider_reference, amount_minor, currency
+FROM paystack_renewal_excesses
+ORDER BY renewal_attempt_id, provider_transaction_id
+LIMIT 100;
+```
+
+For another page, filter on the last returned pair with
+`WHERE (renewal_attempt_id, provider_transaction_id) > ($1::uuid, $2::text)`
+before ordering. Restart each sweep from the beginning to catch late evidence.
+
+The application stores its winning certified evidence ID when it commits. A crash before collection settlement cannot change that identity. Before upgrading, drain old payment and renewal workers and keep them stopped until the new code is deployed. The migration fills in a historical winner only when the successful certifications for the applied intent identify a single matching Test Mode transaction. Resume the existing renewal job to recover an interrupted period settlement. Never infer the winning payment from webhook arrival order.
+
+Check for unassigned payments separately. These rows are excluded from the excess report.
+
+```sql
+SELECT a.id AS application_id, a.payment_intent_id, r.renewal_attempt_id,
+       r.financial_outcome, i.provider_request_reference
+FROM payment_applications a
+JOIN payment_intents i ON i.id = a.payment_intent_id AND i.order_id = a.order_id
+JOIN renewal_collection_attempts r ON r.payment_intent_id = i.id
+WHERE i.provider = 'paystack' AND a.renewal_payment_attempt_id IS NULL;
+```
+
+For each result, open a settlement case and compare the original reference, amount, currency and transaction IDs with the provider ledger and the intent’s successful certifications. Keep the case open if the winner cannot be established. Do not submit another charge. If the winner is confirmed, obtain approval for a targeted repair. In one transaction lock the exact application, verify the field is still null and set it only to the matching verified-success certification’s payment attempt ID for that intent. Record the evidence and repair in the case. Retry the original renewal through Oban and confirm one payment application, a settled collection and one period extension. Review any remaining excess transactions below.
+
+1. Look up the support case by Test Mode, renewal attempt ID and excess transaction ID. Reuse that case on replay. The view includes historical cases after resolution.
+2. Compare both transaction IDs, original reference, settlement status, amount and currency with Paystack. If the provider cannot confirm both payments, keep the case open. A second signed notification alone cannot establish a second payment. Check unresolved webhook receipts separately when reference verification returns a different transaction.
+3. Preserve the applied payment, inventory and paid period. Escalate the specific excess transaction for make-whole review. Record the decision and any separately authorized correction reference in the same case. Never refund by order ID alone, submit another charge, extend access again or put authorization codes or payer emails into the case.
+
+The view does not submit refunds or track case closure. It excludes other environments, unmatched amounts, and unverified reports. Investigate those through the receipt and payment evidence paths.
+
 ## Paid order handoff recovery
 
 For payments applied after the paid handoff migration, Store records required

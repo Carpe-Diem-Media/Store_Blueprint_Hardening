@@ -88,15 +88,16 @@ defmodule Store.Payments.Interlocks do
          :ok <- Providers.ensure_enabled_provider(:paystack),
          {:ok, payload} <- decode_webhook_payload(receipt.raw_body),
          {:ok, canonical} <- normalize_canonical_receipt(:paystack, payload),
-         {:ok, payment_intent} <- fetch_paystack_checkout(canonical.provider_request_reference),
-         {:ok, verified} <- verify_paystack_checkout(payment_intent, canonical),
+         {:ok, payment_intent} <- fetch_paystack_intent(canonical.provider_request_reference),
+         {:ok, collection} <- paystack_charge_collection(payment_intent),
+         {:ok, verified} <- verify_paystack_charge(payment_intent, canonical),
          {:ok, _event_key} <- ingest_provider_event(receipt, canonical),
          {:ok, %{outcome: outcome}}
          when outcome in [:authoritative_success, :already_applied_success] <-
            apply_observed_payment_outcome(verified) do
-      :ok
+      reconcile_paystack_charge(collection, payment_intent)
     else
-      :ignore -> {:discard, "Paystack event is outside sandbox checkout"}
+      :ignore -> {:discard, "Paystack event is outside sandbox payments"}
       {:ok, _outcome} -> paystack_outcome_unresolved()
       {:discard, _} = result -> result
       {:error, _} = result -> result
@@ -134,7 +135,7 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  defp fetch_paystack_checkout(reference) do
+  defp fetch_paystack_intent(reference) do
     case fetch_payment_intent_by_provider_request_reference(:paystack, reference) do
       {:ok, %PaymentIntent{purpose: :order_checkout} = intent} -> {:ok, intent}
       {:ok, nil} -> {:discard, "payment intent not found"}
@@ -143,7 +144,35 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  defp verify_paystack_checkout(payment_intent, %CanonicalReceipt{
+  defp paystack_charge_collection(%PaymentIntent{provider_request_reference: "checkout-" <> _}),
+    do: {:ok, nil}
+
+  defp paystack_charge_collection(%PaymentIntent{id: id, provider_request_reference: reference}) do
+    with {:ok, %RenewalCollectionAttempt{dispatch_state: :may_have_been_reached} = collection} <-
+           fetch_collection_for_payment_intent(id),
+         {:ok, ^reference} <-
+           Providers.renewal_collection_request_reference(:paystack, collection.id) do
+      {:ok, collection}
+    else
+      {:error, _} = error -> error
+      _ -> paystack_outcome_unresolved()
+    end
+  end
+
+  defp reconcile_paystack_charge(nil, _intent), do: :ok
+
+  defp reconcile_paystack_charge(collection, intent) do
+    case SubscriptionsFacade.reconcile_paid_subscription_renewal_for_system(intent.order_id,
+           renewal_attempt_id: collection.renewal_attempt_id,
+           collection_attempt_id: collection.id,
+           payment_intent_id: intent.id
+         ) do
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp verify_paystack_charge(payment_intent, %CanonicalReceipt{
          provider_payment_id: transaction_id,
          amount_minor: amount,
          currency: currency,
@@ -176,7 +205,7 @@ defmodule Store.Payments.Interlocks do
     {:error,
      Error.new(
        "PAYMENT_OUTCOME_UNRESOLVED",
-       "Paystack webhook and checkout verification do not match"
+       "Paystack webhook and transaction verification do not match"
      )}
   end
 
@@ -1407,17 +1436,20 @@ defmodule Store.Payments.Interlocks do
           }}
        )
        when is_binary(collection_attempt_id) and is_binary(payment_attempt_id) do
-    RenewalCollectionAttempts.record_financial_outcome_for_system(%RecordFinancialOutcomeInput{
-      collection_attempt_id: collection_attempt_id,
-      payment_intent_id: payment_intent.id,
-      payment_attempt_id: payment_attempt_id,
-      financial_outcome: financial_outcome,
-      renewal_attempt_id: attempt.id,
-      subscription_id: attempt.subscription_id
-    })
-    |> case do
-      {:ok, _updated} -> :ok
-      {:error, reason} -> {:error, reason}
+    with {:ok, evidence_id} <-
+           collection_evidence_id(payment_intent, financial_outcome, payment_attempt_id),
+         {:ok, _updated} <-
+           RenewalCollectionAttempts.record_financial_outcome_for_system(
+             %RecordFinancialOutcomeInput{
+               collection_attempt_id: collection_attempt_id,
+               payment_intent_id: payment_intent.id,
+               payment_attempt_id: evidence_id,
+               financial_outcome: financial_outcome,
+               renewal_attempt_id: attempt.id,
+               subscription_id: attempt.subscription_id
+             }
+           ) do
+      :ok
     end
   end
 
@@ -1447,6 +1479,27 @@ defmodule Store.Payments.Interlocks do
        ),
        do:
          {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "renewal collection identity is invalid")}
+
+  # A replay can arrive between the application commit and collection settlement.
+  # Only the verification that won the application can identify the paid charge.
+  defp collection_evidence_id(
+         %PaymentIntent{provider: :paystack} = intent,
+         :verified_success,
+         _id
+       ) do
+    query = """
+    SELECT renewal_payment_attempt_id::text FROM payment_applications
+    WHERE order_id = $1::text::uuid AND payment_intent_id = $2::text::uuid
+      AND application_key = 'paid_apply:order:' || order_id::text
+    """
+
+    case SQL.query(Repo, query, [intent.order_id, intent.id]) do
+      {:ok, %{rows: [[id]]}} when is_binary(id) -> {:ok, id}
+      _ -> paystack_outcome_unresolved()
+    end
+  end
+
+  defp collection_evidence_id(_intent, _outcome, id), do: {:ok, id}
 
   defp collection_financial_outcome(outcome) do
     case outcome do
@@ -1826,7 +1879,8 @@ defmodule Store.Payments.Interlocks do
            insert_payment_application(
              current_order.id,
              current_intent.id,
-             "paid_apply:order:#{current_order.id}"
+             "paid_apply:order:#{current_order.id}",
+             certified_payment_attempt_id
            ),
          {:ok, updated_intent, intent_notifications} <-
            maybe_mark_payment_intent_succeeded(current_intent, verified_correction?),
@@ -1869,20 +1923,20 @@ defmodule Store.Payments.Interlocks do
      Error.new("PAYMENT_EVENT_UNVERIFIED", "order already has a different payment application")}
   end
 
-  defp insert_payment_application(order_id, payment_intent_id, application_key) do
+  defp insert_payment_application(order_id, payment_intent_id, application_key, evidence_id) do
     query = """
     INSERT INTO payment_applications (
-      id, order_id, payment_intent_id, application_key, applied_at, inserted_at, updated_at
+      id, order_id, payment_intent_id, application_key, renewal_payment_attempt_id, applied_at, inserted_at, updated_at
     )
     VALUES (
-      uuid_generate_v7(), $1::text::uuid, $2::text::uuid, $3, (now() AT TIME ZONE 'utc'),
+      uuid_generate_v7(), $1::text::uuid, $2::text::uuid, $3, $4::text::uuid, (now() AT TIME ZONE 'utc'),
       (now() AT TIME ZONE 'utc'), (now() AT TIME ZONE 'utc')
     )
     ON CONFLICT (application_key) DO NOTHING
     RETURNING id::text
     """
 
-    case SQL.query(Repo, query, [order_id, payment_intent_id, application_key]) do
+    case SQL.query(Repo, query, [order_id, payment_intent_id, application_key, evidence_id]) do
       {:ok, %{rows: [[_id]]}} ->
         {:ok, :inserted}
 
