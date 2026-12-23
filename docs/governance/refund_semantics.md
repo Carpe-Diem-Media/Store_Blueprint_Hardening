@@ -96,6 +96,14 @@ This is mandatory to prevent concurrent overshoot of refundable bounds.
 - Provider refund events MUST be processed receipt-first and idempotently (same as payments).
 - Refund state transitions MUST happen in Oban worker, not in controller.
 
+### 8.1 Paystack Test Mode dispatch and recovery (MUST)
+
+- Dispatch defaults off. When enabled for a configured Test Mode integration, only a new stepped-up admin or super-admin request for a one-time ZAR checkout may create dispatch work. Store records the approved amount, integration and single certified purchase transaction in the refund transaction. Missing or conflicting certification blocks that request.
+- Orders containing any subscription line retain ordinary refund recording without dispatch. System remediation and replay of existing requests cannot create dispatch work.
+- Cancellation must commit before the Paystack submission claim. The worker locks the refund and commits the first claim and `submitted` state before making at most one POST outside the transaction. A claim means the provider may have been reached. A crash even before the POST leaves the amount reserved.
+- Each later claim permits only a GET by the same refund reference. A signed receipt may trigger verification. The scheduled worker can settle without a receipt using the same exact lookup, recording a separate lookup attempt. Match Test Mode, integration, transaction, reference, ZAR amount and any bound refund ID. Bind the returned ID before settlement.
+- Only verified `processed` or `failed` results settle a refund. Commit success and the unique negative adjustment together. Preserve the reservation on ambiguous or pending results. Each sweep claims up to ten due rows. Delays double from one minute. After ten claims, stop automatic polling and escalate incomplete rows for manual review.
+
 ## 9) Partial refund allocation (MUST)
 If refund is line-item scoped:
 - Use deterministic allocation rules similar to pricing_determinism:
@@ -120,6 +128,9 @@ If refund is line-item scoped:
 4) Refund webhook replay is NOOP (no double transitions).
 5) Order transitions to refunded only when refunds reach refundable_total.
 6) Refund evidence records exist and are immutable after success (no update/destroy beyond state machine transitions).
+7) A Paystack subscription purchase refund persists with zero dispatch rows. A system request and replay cannot initiate dispatch.
+8) Cancellation before claim suppresses the POST. A stale cancellation after claim fails. Lost responses, empty lookups and missing events permit no second POST.
+9) Exact lookup can settle full and partial refunds once without a receipt. A mismatched integration cannot settle. Exhaustion stops polling and preserves the reservation.
 
 ## 12) Drift protocol (MUST)
 If refund semantics change:

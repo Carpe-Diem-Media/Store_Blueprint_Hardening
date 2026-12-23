@@ -532,6 +532,21 @@ settle the refund. Simulated replay produced one adjustment for success and
 none for failure. This path performs no submission. Provider delivery and
 recovery without a notification still need qualification.
 
+### Simulated one-time refund dispatch
+
+Dispatch requires the Test Mode flag, a positive `paystack_refund_integration_id`,
+an enabled Paystack provider and a restricted test key. No runtime setting
+enables this combination by default. A new admin refund with recent step-up
+records its amount, integration and certified transaction with the refund.
+System remediation and replay of an existing request cannot create dispatch work.
+
+The first worker claim moves the refund to `submitted` before the POST.
+Later attempts only look up the saved operation by its deterministic reference.
+A crash before the POST can therefore leave a reservation needing manual
+review. A missing webhook does not prevent settlement. Simulations cover
+HTTP 504, an empty first lookup, partial and full settlement, cancellation
+and exhaustion. Hosted dispatch and signed delivery still need qualification.
+
 ## Certification gaps and proposed Store changes
 
 ### OQ-004 capability status
@@ -559,7 +574,7 @@ Store chose [authorization charging](https://paystack.com/docs/payments/recurrin
 5. **Decline, timeout, and authentication.** A real decline and bank-authentication cases supplied provider diagnostics. Fixtures cover ambiguous HTTP and transport responses. A real network interruption after acceptance and a recurring retry with authentication still need proof.
 6. **Cancellation and finality.** Store treats failed, missing, or ambiguous evidence as unresolved. Verify which provider operations can neutralize a submitted charge and how long a later success is possible.
 7. **Replacement while renewal is unresolved.** Prove how the existing renewal resolves when the customer replaces the card. The original reference and authorization evidence must remain traceable.
-8. **Webhook verification and identity.** Dedicated test signing, canonical receipt redaction, signed checkout delivery, and dashboard replay were exercised. Renewal charge success is covered by signed fixtures. Refund and dispute events are ignored.
+8. **Webhook verification and identity.** Dedicated test signing, canonical receipt redaction, signed checkout delivery, and dashboard replay were exercised. Renewal charge success is covered by signed fixtures. Refund notifications require the Test Mode flag. Dispute events are ignored.
 9. **Missing, delayed, and reordered delivery.** Exact-reference reads and fixture-based reordering are covered. Exercise automatic recovery from a missing event or an initialize response lost before persistence.
 10. **Failure followed by success.** Store's checkout fixture accepted later authoritative success after an unresolved failure and preserved it on replay. Prove renewal semantics and resolve success after checkout expiry.
 11. **Monthly and annual billing.** Prove scheduling, boundary times, and one paid-period extension for each selected launch cadence.

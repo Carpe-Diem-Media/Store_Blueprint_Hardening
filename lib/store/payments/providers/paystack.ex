@@ -222,6 +222,11 @@ defmodule Store.Payments.Providers.Paystack do
     end
   end
 
+  def validate_refund_credentials do
+    config = Application.get_env(:store, :payments, [])[:paystack] || []
+    with :ok <- refund_enabled(), {:ok, _} <- restricted_key(config[:restricted_key]), do: :ok
+  end
+
   defp refund_enabled do
     if Application.get_env(:store, :paystack_refund_test_mode, false) == true do
       :ok

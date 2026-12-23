@@ -35,6 +35,7 @@ defmodule Store.Payments.PaystackRefundObservation do
            Repo.get(Refund, UUIDv7.encode!(raw_id)),
          {:ok, transaction_id} <- purchase_transaction(refund, data["transaction_reference"]),
          {:ok, bound_id} <- numeric_id(refund.provider_refund_id),
+         true <- matches_dispatch?(refund.id, transaction_id, data["integration"]),
          request = %RefundRequest{
            refund_id: refund.id,
            amount_minor: amount,
@@ -54,6 +55,19 @@ defmodule Store.Payments.PaystackRefundObservation do
 
   def observe(_), do: unresolved()
 
+  # Manually submitted refunds predate the dispatch table. For a Store
+  # dispatch the notification must agree with the frozen purchase and account.
+  defp matches_dispatch?(id, transaction, integration) do
+    case Repo.query!(
+           "SELECT transaction_id, integration_id FROM paystack_refund_dispatches WHERE refund_id=$1::text::uuid",
+           [id]
+         ).rows do
+      [] -> true
+      [[^transaction, ^integration]] -> true
+      _ -> false
+    end
+  end
+
   defp terminal("processed"), do: {:ok, "refund.succeeded"}
   defp terminal("failed"), do: {:ok, "refund.failed"}
   defp terminal(_), do: unresolved()
@@ -69,7 +83,7 @@ defmodule Store.Payments.PaystackRefundObservation do
 
   # An application binds the order and intent. Repeated verification is safe
   # only when the successful evidence agrees on the original transaction.
-  defp purchase_transaction(refund, reference) do
+  def purchase_transaction(refund, reference) do
     result =
       Repo.query!(
         """

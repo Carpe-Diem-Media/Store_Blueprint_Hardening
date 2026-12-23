@@ -200,6 +200,31 @@ verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
 
+### Paystack Test Mode refund recovery
+
+The refund worker checks up to ten due rows per minute per sweep. It reserves
+the next attempt before contacting Paystack. Delays double from one minute.
+After ten claims automatic polling stops. The following read-only query also
+shows work delayed by missing configuration or an integration change.
+
+```sql
+SELECT d.refund_id, r.state, d.attempts, d.next_attempt_at,
+       d.integration_id, d.transaction_id, d.amount_minor, r.provider_refund_id
+FROM paystack_refund_dispatches d JOIN refunds r ON r.id = d.refund_id
+WHERE d.completed_at IS NULL
+ORDER BY d.next_attempt_at, d.refund_id LIMIT 50;
+```
+
+For a submitted refund, preserve its reserved balance. Check the original
+Test Mode integration by the reference `refund-` followed by the lowercase
+refund UUID without hyphens. Compare the transaction, ZAR amount, refund ID
+and status. An empty result can mean the worker stopped before submission
+or Paystack has yet to expose the result. Never reset the attempt counter
+or submit another refund to resolve uncertainty. Escalate unresolved or
+conflicting evidence and exhausted work to the payment owner. For a settled
+row check the adjustment, order and relevant access effects before closing
+the investigation. No live refund operations are authorized by this procedure.
+
 ### Historical refund success without an adjustment
 
 For a known affected refund, identify its original processed receipt using the

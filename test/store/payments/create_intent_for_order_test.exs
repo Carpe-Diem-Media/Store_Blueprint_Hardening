@@ -314,8 +314,18 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   describe "Paystack Test Mode refund reconciliation" do
-    setup do
+    setup context do
       previous = Application.fetch_env(:store, :paystack_refund_test_mode)
+      previous_integration = Application.fetch_env(:store, :paystack_refund_integration_id)
+      Application.put_env(:store, :paystack_refund_integration_id, 42)
+
+      on_exit(fn ->
+        case previous_integration do
+          :error -> Application.delete_env(:store, :paystack_refund_integration_id)
+          {:ok, old} -> Application.put_env(:store, :paystack_refund_integration_id, old)
+        end
+      end)
+
       Application.put_env(:store, :paystack_refund_test_mode, true)
 
       on_exit(fn ->
@@ -325,9 +335,20 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         end
       end)
 
-      {user, checkout} = finalized_paystack_checkout!()
+      {user, checkout} =
+        if context[:subscription_purchase] do
+          {user, checkout, _plan} = subscription_checkout!()
+          Application.put_env(:store, :paystack_subscription_test_mode, true)
+          Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
+          configure_paystack!(checkout.grand_total_minor, {:subscription, to_string(user.email)})
+          {user, checkout}
+        else
+          {user, checkout} = finalized_paystack_checkout!()
+          configure_paystack!(checkout.grand_total_minor, "success")
+          {user, checkout}
+        end
+
       amount = checkout.grand_total_minor
-      configure_paystack!(amount, "success")
       {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
       {:ok, first} = Payments.create_intent_for_order(user, checkout.checkout_key, input)
 
@@ -339,32 +360,167 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       {:ok, %{outcome: :authoritative_success}} =
         PaymentsFacade.apply_observed_payment_outcome_for_system(success)
 
-      {:ok, refund} =
-        Payments.request_refund(
-          %{
-            order_id: checkout.order_id,
-            payment_intent_id: first.payment_intent_id,
-            requested_amount_minor: amount,
-            currency: "ZAR",
-            provider: :paystack,
-            reason: "fixture",
-            line_item_ids: []
-          },
-          context: %{system?: true},
-          authorize?: false
-        )
+      attrs = %{
+        order_id: checkout.order_id,
+        payment_intent_id: first.payment_intent_id,
+        requested_amount_minor: if(context[:partial], do: div(amount, 2), else: amount),
+        currency: "ZAR",
+        provider: :paystack,
+        reason: "fixture",
+        line_item_ids: []
+      }
+
+      opts =
+        if context[:dispatch] do
+          admin =
+            TestFixtures.register_user!(email: TestFixtures.unique_email("paystack_refund_admin"))
+
+          TestFixtures.assign_role!(admin, :admin)
+
+          assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+                   Payments.request_refund(attrs, actor: admin)
+
+          [actor: admin, context: %{step_up_at_mono_usec: Store.Support.Time.now_mono_usec()}]
+        else
+          [context: %{system?: true}, authorize?: false]
+        end
+
+      {:ok, refund} = Payments.request_refund(attrs, opts)
 
       data = %{
         transaction_reference: "checkout-" <> String.replace(checkout.order_id, "-", ""),
         refund_reference: "refund-" <> String.replace(refund.id, "-", ""),
         integration: 42,
-        amount: Integer.to_string(amount),
+        amount: Integer.to_string(refund.requested_amount_minor),
         currency: "ZAR",
         domain: "test",
         status: "processed"
       }
 
-      %{refund: refund, data: data}
+      %{refund: refund, data: data, attrs: attrs, opts: opts}
+    end
+
+    @tag dispatch: true, subscription_purchase: true
+    test "subscription purchase refunds remain recorded without one-time dispatch", %{
+      refund: refund
+    } do
+      assert Store.Repo.get!(Payments.Refund, refund.id).state == :requested
+
+      assert %{rows: []} =
+               Store.Repo.query!(
+                 "SELECT 1 FROM paystack_refund_dispatches WHERE refund_id=$1::text::uuid",
+                 [refund.id]
+               )
+    end
+
+    @tag dispatch: true, partial: true
+    test "lost submission response and missing events recover by lookup without a second POST", %{
+      refund: refund,
+      data: data,
+      attrs: attrs,
+      opts: opts
+    } do
+      assert {:ok, %{id: id}} = Payments.request_refund(attrs, opts)
+      assert id == refund.id
+      stub_refund_lookup(data, "pending")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(id)
+
+      assert_received {:refund_post,
+                       %{
+                         "reference" => reference,
+                         "amount" => amount,
+                         "transaction" => 123_456_789,
+                         "currency" => "ZAR"
+                       }}
+
+      assert reference == data.refund_reference
+      assert amount == refund.requested_amount_minor
+      assert_received :refund_lookup
+
+      assert %{state: :submitted, provider_refund_id: "123"} =
+               Store.Repo.get!(Payments.Refund, id)
+
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(id)
+      refute_received :refund_lookup
+      stub_refund_lookup(data, "processed")
+      make_refund_due!(id)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(id)
+      assert_received :refund_lookup
+      assert Store.Repo.get!(Payments.Refund, id).state == :succeeded
+
+      assert Store.Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: id).amount_minor ==
+               -amount
+
+      assert fetch_order!(refund.order_id).state == :paid
+      make_refund_due!(id)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(id)
+      refute_received :refund_lookup
+      refute_received {:refund_post, _}
+    end
+
+    @tag dispatch: true
+    test "an empty first lookup preserves the submitted claim and recovers without a webhook", %{
+      refund: refund,
+      data: data
+    } do
+      stub_refund_lookup(data, :missing)
+      Application.put_env(:store, :paystack_refund_integration_id, 43)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      refute_received {:refund_post, _}
+      Application.put_env(:store, :paystack_refund_integration_id, 42)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received {:refund_post, _}
+      assert_received :refund_lookup
+
+      assert %{state: :submitted, provider_refund_id: nil} =
+               Store.Repo.get!(Payments.Refund, refund.id)
+
+      make_refund_due!(refund.id)
+      stub_refund_lookup(data, "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert fetch_order!(refund.order_id).state == :refunded
+
+      assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+               refund_job(refund_receipt!(%{data | integration: 43}))
+
+      refute_received :refund_lookup
+    end
+
+    @tag dispatch: true
+    test "cancellation before claim prevents submission", %{refund: refund, data: data} do
+      stub_refund_lookup(data, "processed")
+      assert {:ok, _} = cancel_refund(refund)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      refute_received {:refund_post, _}
+      refute_received :refund_lookup
+    end
+
+    @tag dispatch: true
+    test "an ambiguous claim prevents stale cancellation and exhausted work stays reserved", %{
+      refund: refund,
+      data: data
+    } do
+      stub_refund_lookup(data, "processing")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received {:refund_post, _}
+      assert_received :refund_lookup
+      assert {:error, _} = cancel_refund(refund)
+
+      Store.Repo.query!(
+        "UPDATE paystack_refund_dispatches SET attempts=9 WHERE refund_id=$1::text::uuid",
+        [refund.id]
+      )
+
+      make_refund_due!(refund.id)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received :refund_lookup
+      make_refund_due!(refund.id)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      refute_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert Store.Repo.get!(Payments.Refund, refund.id).state == :submitted
     end
 
     test "only a submitted refund with both references can trigger lookup", %{
@@ -372,6 +528,8 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       data: data
     } do
       stub_refund_lookup(data, "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      refute_received {:refund_post, _}
       assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} = refund_job(refund_receipt!(data))
       submit_fixture!(refund)
 
@@ -424,6 +582,21 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
+  defp make_refund_due!(id) do
+    Store.Repo.query!(
+      "UPDATE paystack_refund_dispatches SET next_attempt_at=timezone('utc',now()) WHERE refund_id=$1::text::uuid",
+      [id]
+    )
+  end
+
+  defp cancel_refund(refund) do
+    refund
+    |> Ash.Changeset.for_update(:cancel, %{finalized_at: DateTime.utc_now()},
+      context: %{system?: true}
+    )
+    |> Ash.update(domain: Payments, authorize?: false)
+  end
+
   defp submit_fixture!(refund) do
     refund
     |> Ash.Changeset.for_update(
@@ -459,24 +632,35 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   defp stub_refund_lookup(data, status) do
     owner = self()
 
-    plug = fn %{method: "GET", request_path: "/refund"} = conn ->
-      send(owner, :refund_lookup)
-      assert URI.decode_query(conn.query_string) == %{"reference" => data.refund_reference}
+    plug = fn
+      %{method: "POST", request_path: "/refund"} = conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+        send(owner, {:refund_post, Jason.decode!(raw)})
+        Plug.Conn.send_resp(conn, 504, "")
 
-      row = %{
-        transaction: 123_456_789,
-        integration: 42,
-        id: 123,
-        reference: data.refund_reference,
-        currency: "ZAR",
-        amount: String.to_integer(data.amount),
-        domain: "test",
-        status: status
-      }
+      %{method: "GET", request_path: "/refund"} = conn ->
+        send(owner, :refund_lookup)
+        assert URI.decode_query(conn.query_string) == %{"reference" => data.refund_reference}
 
-      conn
-      |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, Jason.encode!(%{status: true, meta: %{total: 1}, data: [row]}))
+        row = %{
+          transaction: 123_456_789,
+          integration: 42,
+          id: 123,
+          reference: data.refund_reference,
+          currency: "ZAR",
+          amount: String.to_integer(data.amount),
+          domain: "test",
+          status: status
+        }
+
+        rows = if status == :missing, do: [], else: [row]
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{status: true, meta: %{total: length(rows)}, data: rows})
+        )
     end
 
     Application.put_env(:store, :payments,
@@ -1041,47 +1225,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   test "Paystack checkout binds the paid card, activates once and renews access once" do
-    flags = Application.get_env(:store, :subscription_features, [])
-    key = Application.fetch_env(:store, :paystack_credential_key)
-
-    renewal_mode = Application.fetch_env(:store, :paystack_renewal_test_mode)
-
-    on_exit(fn ->
-      case renewal_mode do
-        :error -> Application.delete_env(:store, :paystack_renewal_test_mode)
-        {:ok, value} -> Application.put_env(:store, :paystack_renewal_test_mode, value)
-      end
-
-      Application.put_env(:store, :subscription_features, flags)
-      Application.delete_env(:store, :paystack_subscription_test_mode)
-
-      case key do
-        :error -> Application.delete_env(:store, :paystack_credential_key)
-        {:ok, value} -> Application.put_env(:store, :paystack_credential_key, value)
-      end
-    end)
-
-    Application.put_env(
-      :store,
-      :subscription_features,
-      Keyword.put(flags, :expose_purchase?, true)
-    )
-
-    %{variant: variant} =
-      Store.SubscriptionsFixtures.create_subscription_sellable!(%{
-        base_variant_currency_code: "ZAR"
-      })
-
-    plan =
-      Store.SubscriptionsFixtures.create_subscription_plan!(%{
-        currency: "ZAR",
-        entitlement_kind: :membership_access,
-        entitlement_scope_key: "membership:#{Ash.UUIDv7.generate()}"
-      })
-
-    Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
-    Store.SubscriptionsFixtures.create_plan_revision!(plan)
-    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
+    {user, checkout, plan} = subscription_checkout!()
     configure_paystack!(checkout.grand_total_minor, {:subscription, to_string(user.email)})
     {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
 
@@ -1172,6 +1316,51 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert payment_application_count(attempt.order_id) == 1
     refute_received {:renewal_charge, _}
     refute_received {:paystack_initialized, _}
+  end
+
+  defp subscription_checkout! do
+    flags = Application.get_env(:store, :subscription_features, [])
+    key = Application.fetch_env(:store, :paystack_credential_key)
+
+    renewal_mode = Application.fetch_env(:store, :paystack_renewal_test_mode)
+
+    on_exit(fn ->
+      case renewal_mode do
+        :error -> Application.delete_env(:store, :paystack_renewal_test_mode)
+        {:ok, value} -> Application.put_env(:store, :paystack_renewal_test_mode, value)
+      end
+
+      Application.put_env(:store, :subscription_features, flags)
+      Application.delete_env(:store, :paystack_subscription_test_mode)
+
+      case key do
+        :error -> Application.delete_env(:store, :paystack_credential_key)
+        {:ok, value} -> Application.put_env(:store, :paystack_credential_key, value)
+      end
+    end)
+
+    Application.put_env(
+      :store,
+      :subscription_features,
+      Keyword.put(flags, :expose_purchase?, true)
+    )
+
+    %{variant: variant} =
+      Store.SubscriptionsFixtures.create_subscription_sellable!(%{
+        base_variant_currency_code: "ZAR"
+      })
+
+    plan =
+      Store.SubscriptionsFixtures.create_subscription_plan!(%{
+        currency: "ZAR",
+        entitlement_kind: :membership_access,
+        entitlement_scope_key: "membership:#{Ash.UUIDv7.generate()}"
+      })
+
+    Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+    Store.SubscriptionsFixtures.create_plan_revision!(plan)
+    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
+    {user, checkout, plan}
   end
 
   defp active_grant!(subscription) do
