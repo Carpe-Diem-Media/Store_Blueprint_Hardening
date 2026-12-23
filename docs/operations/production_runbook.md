@@ -199,3 +199,39 @@ payments operations with the receipt ID. Preserve the original hash and
 verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
+
+## Paid order handoff recovery
+
+For payments applied after the paid handoff migration, Store records required
+fulfillment, initial subscription and receipt work in the payment transaction.
+A receipt requires an order user under the existing recipient rules. Digital
+grant jobs already commit with payment. Renewal reconciliation retains its
+separate collection identity and replay path.
+
+Store attempts each handoff immediately after commit. Every minute the ops
+queue picks up to 50 due rows in deadline and ID order. A failed handoff retries
+after 1, 2, 4, 8 and 16 minutes. The sixth failure sets `exhausted_at`.
+A dispatch timestamp confirms a committed job. Inspect the downstream worker
+and its business records separately to confirm fulfillment, activation or
+email delivery.
+
+Use this read-only query for overdue or exhausted handoffs.
+
+```sql
+SELECT h.id, a.order_id, a.payment_intent_id, h.kind, h.attempts,
+       h.next_attempt_at, h.exhausted_at
+FROM paid_handoffs h
+JOIN payment_applications a ON a.id = h.payment_application_id
+WHERE h.dispatched_at IS NULL AND h.next_attempt_at <= timezone('utc', now())
+   OR h.exhausted_at IS NOT NULL
+ORDER BY h.exhausted_at NULLS LAST, h.next_attempt_at, h.id
+LIMIT 100;
+```
+
+After fixing an enqueue failure, use
+`Store.Payments.PaidHandoffs.recover_for_system(order_id: order_id)` to
+process due work for one order. This respects backoff and exhaustion.
+Escalate exhausted rows to operations with the handoff ID and the original
+payment application. For older payments without handoff rows, compare the
+exact payment application with the existing downstream records before any
+manual repair. Never collect again or replay a charge to deliver an order.

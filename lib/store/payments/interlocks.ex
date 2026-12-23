@@ -9,12 +9,12 @@ defmodule Store.Payments.Interlocks do
 
   alias Ecto.Adapters.SQL
   alias Store.Digital.Facade, as: DigitalFacade
-  alias Store.Fulfillment.Facade, as: FulfillmentFacade
   alias Store.Orders.Order
 
   alias Store.Payments.{
     ObservationEvidence,
     ObservationReconciliation,
+    PaidHandoffs,
     PaymentAttempt,
     PaymentIntent,
     PaymentOutcomeCertification,
@@ -40,7 +40,6 @@ defmodule Store.Payments.Interlocks do
   alias Store.Support.AshNotifications
   alias Store.Support.Errors.{Error, Normalize}
   alias Store.Support.Governance.Idempotency
-  alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
   alias Store.Workers.ReconcilePaidSubscriptionRenewalWorker
 
   @type payment_intent_request :: %{
@@ -649,7 +648,7 @@ defmodule Store.Payments.Interlocks do
                result.order.state,
                :payment_succeeded
              ),
-           :ok <- maybe_enqueue_fulfillment(result),
+           :ok <- PaidHandoffs.dispatch_after_commit(result),
            :ok <-
              maybe_record_renewal_collection_outcome(
                payment_intent,
@@ -657,8 +656,7 @@ defmodule Store.Payments.Interlocks do
                payment_attempt_id,
                renewal_attempt_lookup
              ),
-           :ok <- maybe_enqueue_subscriptions(result, renewal_attempt_lookup),
-           :ok <- maybe_enqueue_order_receipt(result) do
+           :ok <- maybe_enqueue_subscriptions(result, renewal_attempt_lookup) do
         {:ok, result}
       else
         false ->
@@ -1841,7 +1839,8 @@ defmodule Store.Payments.Interlocks do
              certified_payment_attempt_id
            ),
          result = apply_once_result(status, updated_order, updated_intent),
-         :ok <- maybe_enqueue_digital_grants(result, renewal_attempt_lookup) do
+         :ok <- maybe_enqueue_digital_grants(result, renewal_attempt_lookup),
+         :ok <- PaidHandoffs.record_for_system(result, renewal_attempt_lookup) do
       notifications = intent_notifications ++ order_notifications
 
       {:ok,
@@ -2188,55 +2187,6 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  defp maybe_enqueue_order_receipt(%{applied?: true, order: %Order{} = order}) do
-    case Store.Comms.enqueue_order_receipt_for_system(order.id) do
-      {:ok, _outbox} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning(
-          "order_receipt_enqueue_failed order_id=#{order.id} reason=#{inspect(reason)}"
-        )
-
-        :ok
-    end
-  end
-
-  defp maybe_enqueue_order_receipt(_result), do: :ok
-
-  defp maybe_enqueue_fulfillment(%{order: %Order{billing_country_code: country}})
-       when is_binary(country),
-       do: :ok
-
-  defp maybe_enqueue_fulfillment(%{applied?: true, order: %Order{} = order}) do
-    case SubscriptionsFacade.order_is_subscription_only_for_system(order.id) do
-      {:ok, true} ->
-        :ok
-
-      {:ok, false} ->
-        case FulfillmentFacade.enqueue_paid_order_fulfillment_for_system(order.id) do
-          {:ok, _job} ->
-            :ok
-
-          {:error, reason} ->
-            Logger.warning(
-              "ensure_fulfillment_enqueue_failed order_id=#{order.id} reason=#{inspect(reason)}"
-            )
-
-            :ok
-        end
-
-      {:error, reason} ->
-        Logger.warning(
-          "ensure_fulfillment_precheck_failed order_id=#{order.id} reason=#{inspect(reason)}"
-        )
-
-        :ok
-    end
-  end
-
-  defp maybe_enqueue_fulfillment(_result), do: :ok
-
   defp maybe_enqueue_digital_grants(
          %{applied?: true, order: %Order{}},
          {:ok,
@@ -2311,10 +2261,6 @@ defmodule Store.Payments.Interlocks do
            "renewal success has no exact collection identity"
          )}
     end
-  end
-
-  defp maybe_enqueue_subscriptions(%{applied?: true, order: %Order{} = order}, :none) do
-    maybe_enqueue_initial_subscriptions(order)
   end
 
   defp maybe_enqueue_subscriptions(
@@ -2637,40 +2583,6 @@ defmodule Store.Payments.Interlocks do
          _payment_attempt_id
        ) do
     {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "renewal payment identity conflicts")}
-  end
-
-  defp maybe_enqueue_initial_subscriptions(%Order{} = order) do
-    case SubscriptionsFacade.order_has_subscription_lines_for_system(order.id) do
-      {:ok, true} -> enqueue_initial_subscription_job(order)
-      {:ok, false} -> :ok
-      {:error, reason} -> log_subscription_precheck_failure(order.id, reason)
-    end
-  end
-
-  defp enqueue_initial_subscription_job(%Order{} = order) do
-    %{"order_id" => order.id}
-    |> EnsureSubscriptionsForPaidOrderWorker.new()
-    |> Oban.insert()
-    |> case do
-      {:ok, _job} -> :ok
-      {:error, reason} -> log_subscription_enqueue_failure(order.id, reason)
-    end
-  end
-
-  defp log_subscription_precheck_failure(order_id, reason) do
-    Logger.warning(
-      "ensure_subscriptions_precheck_failed order_id=#{order_id} reason=#{inspect(reason)}"
-    )
-
-    :ok
-  end
-
-  defp log_subscription_enqueue_failure(order_id, reason) do
-    Logger.warning(
-      "ensure_subscriptions_enqueue_failed order_id=#{order_id} reason=#{inspect(reason)}"
-    )
-
-    :ok
   end
 
   defp fetch_renewal_attempt_by_order_id(order_id) when is_binary(order_id) do

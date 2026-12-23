@@ -1380,7 +1380,7 @@ defmodule Store.Subscriptions.CancellationRenewalAuthorityTest do
         ),
       fulfillment_jobs:
         length(
-          all_enqueued(
+          Oban.Testing.all_enqueued(Repo,
             worker: EnsureFulfillmentForPaidOrderWorker,
             args: %{order_id: attempt.order_id}
           )
@@ -1443,7 +1443,7 @@ defmodule Store.Subscriptions.CancellationRenewalAuthorityTest do
         ),
       fulfillment_jobs:
         length(
-          all_enqueued(
+          Oban.Testing.all_enqueued(Repo,
             worker: EnsureFulfillmentForPaidOrderWorker,
             args: %{order_id: attempt.order_id}
           )

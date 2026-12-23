@@ -21,7 +21,7 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
       path = Application.app_dir(:store, "priv/repo/migrations")
 
       assert length(Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_193_823, log: false)) ==
-               12
+               13
 
       assert %{rows: [[nil]]} =
                SQL.query!(
@@ -37,11 +37,11 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
         AllocationRuntimeContract.guard_standard_migrations!(db.repo)
       end
 
-      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 3
+      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 4
       assert :ok = AllocationRuntimeContract.check_checkout_grants!(db.repo)
 
       assert length(Ecto.Migrator.run(db.repo, path, :down, to: 20_261_116_195_399, log: false)) ==
-               8
+               9
 
       assert %{rows: [[true]]} =
                SQL.query!(
@@ -54,7 +54,7 @@ defmodule Store.Orders.MembershipFoundationMigrationTest do
         AllocationRuntimeContract.guard_standard_migrations!(db.repo)
       end
 
-      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 8
+      assert length(Ecto.Migrator.run(db.repo, path, :up, all: true, log: false)) == 9
       assert_protection_attestation(db.repo)
     after
       IsolatedMigrationDatabase.stop!(db)
