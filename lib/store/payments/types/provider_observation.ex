@@ -170,6 +170,11 @@ defmodule Store.Payments.Types.ProviderObservation do
     end
   end
 
+  # Paystack verifies by reference. The numeric transaction ID is a separate check.
+  defp provider_identity(%{provider: provider, provider_request_reference: reference})
+       when provider in [:paystack, "paystack"] and is_binary(reference) and reference != "",
+       do: {reference, :transaction_reference}
+
   defp provider_identity(payment_intent) do
     case {Map.get(payment_intent, :purpose), Map.get(payment_intent, :provider_payment_id),
           Map.get(payment_intent, :provider_session_id),

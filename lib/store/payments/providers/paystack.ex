@@ -8,7 +8,7 @@ defmodule Store.Payments.Providers.Paystack do
 
   @behaviour Store.Payments.Providers.Behaviour
 
-  alias Store.Payments.Providers.Paystack.{Response, Webhook}
+  alias Store.Payments.Providers.Paystack.{Authorization, Response, Webhook}
   alias Store.Payments.Types.ProviderObservation
   alias Store.Support.Errors.Error
   alias Store.Support.HTTP.ReqClient
@@ -65,12 +65,16 @@ defmodule Store.Payments.Providers.Paystack do
 
   @impl true
   def observe_payment(
-        %{provider_reference_kind: :transaction_reference, provider_reference: reference},
+        %{provider_reference_kind: :transaction_reference, provider_reference: reference} =
+          identity,
         opts
       ) do
     with :ok <- validate_reference(reference),
-         {:ok, response} <- request(:verify, :get, "/transaction/verify/" <> reference, [], opts) do
-      observation(response, reference)
+         {:ok, response, raw} <-
+           request(:verify, :get, "/transaction/verify/" <> reference, [], opts),
+         {:ok, observation} <- observation(response, reference),
+         :ok <- verify_renewal_binding(observation, identity, raw) do
+      {:ok, observation}
     end
   end
 
@@ -80,6 +84,76 @@ defmodule Store.Payments.Providers.Paystack do
        "PAYMENT_PROVIDER_OBSERVATION_UNSUPPORTED",
        "Paystack verification requires a transaction reference"
      )}
+  end
+
+  @doc """
+  Reads reusable authorization evidence for a known paid checkout. The caller
+  supplies the original payer email and independently established transaction
+  identity. Ordinary checkout observations never include the credential.
+  """
+  @spec verify_purchase_authorization(map(), keyword()) ::
+          {:ok, Authorization.t()} | {:error, Error.t()}
+  def verify_purchase_authorization(
+        %{
+          provider_request_reference: "checkout-" <> suffix = reference,
+          provider_transaction_id: transaction_id,
+          amount_minor: amount,
+          currency: "ZAR",
+          customer_email: email
+        },
+        opts
+      )
+      when is_binary(transaction_id) and is_integer(amount) and amount > 0 and is_binary(email) do
+    with true <- suffix =~ ~r/\A[0-9a-f]{32}\z/ and transaction_id =~ ~r/\A[1-9][0-9]*\z/,
+         {:ok, response, raw} <-
+           request(:verify, :get, "/transaction/verify/" <> reference, [], opts),
+         {:ok,
+          %ProviderObservation{
+            normalized_outcome: :authoritative_success,
+            provider_transaction_id: ^transaction_id,
+            amount_minor: ^amount,
+            currency: "ZAR"
+          }} <-
+           observation(response, reference),
+         {:ok, %Authorization{provider_customer_email: ^email} = authorization} <-
+           authorization(raw) do
+      {:ok, authorization}
+    else
+      {:error, %Error{}} = error -> error
+      _ -> unverified_authorization()
+    end
+  end
+
+  def verify_purchase_authorization(_, _), do: unverified_authorization()
+
+  defp authorization({:ok, 200, %{"status" => true, "data" => data}}),
+    do: Authorization.from_verification(data)
+
+  defp authorization(_), do: :error
+
+  # A renewal must match the method frozen on the payment intent, even if the
+  # subscriber has since changed cards. Never copy secrets into observations.
+  defp verify_renewal_binding(
+         %ProviderObservation{
+           provider_reference: "renewal-" <> _,
+           normalized_outcome: :authoritative_success
+         },
+         identity,
+         raw
+       ) do
+    with {:ok, 200, %{"data" => data}} <- raw,
+         true <- Authorization.matches_payment?(data, identity) do
+      :ok
+    else
+      _ -> unverified_authorization()
+    end
+  end
+
+  defp verify_renewal_binding(_, _, _), do: :ok
+
+  defp unverified_authorization do
+    {:error,
+     Error.new("PAYMENT_EVENT_UNVERIFIED", "Paystack card authorization could not be verified")}
   end
 
   @impl true
@@ -106,7 +180,7 @@ defmodule Store.Payments.Providers.Paystack do
   @impl true
   def create_intent(%{checkout_mode: :payment} = attrs, opts) do
     with {:ok, payload} <- checkout_payload(attrs),
-         {:ok, response} <-
+         {:ok, response, _raw} <-
            request(:initialize, :post, "/transaction/initialize", [json: payload], opts) do
       checkout_result(response, payload.reference)
     end
@@ -247,7 +321,8 @@ defmodule Store.Payments.Providers.Paystack do
         )
 
       started_at = System.monotonic_time()
-      result = decode_response(operation, transport_response(ReqClient.request(method, options)))
+      raw = transport_response(ReqClient.request(method, options))
+      result = decode_response(operation, raw)
 
       :telemetry.execute(
         [:store, :payments, :paystack, :response],
@@ -259,7 +334,7 @@ defmodule Store.Payments.Providers.Paystack do
         })
       )
 
-      {:ok, result}
+      {:ok, result, raw}
     end
   end
 

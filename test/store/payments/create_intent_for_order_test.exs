@@ -375,6 +375,50 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert fetch_order!(checkout.order_id).state == :paid
   end
 
+  test "Paystack renewal verification uses the stored reference, transaction, customer and method" do
+    {_user, checkout} = finalized_paystack_checkout!()
+    reference = "renewal-" <> String.replace(Ash.UUIDv7.generate(), "-", "")
+    amount = checkout.grand_total_minor
+
+    intent =
+      PaymentIntent
+      |> Ash.Changeset.for_create(
+        :create,
+        %{
+          order_id: checkout.order_id,
+          provider: :paystack,
+          currency: "ZAR",
+          amount_received_minor: amount,
+          provider_request_reference: reference,
+          provider_payment_id: "123456789",
+          provider_customer_ref: "CUS_original",
+          provider_payment_method_ref: "AUTH_original"
+        },
+        context: %{system?: true}
+      )
+      |> Ash.create!(domain: Store.Payments, authorize?: false)
+
+    input = %ObservePaymentIntentInput{payment_intent_id: intent.id}
+    configure_paystack!(amount, {:card, 123_456_789, "AUTH_original"})
+
+    assert {:ok, %{eligibility: :eligible, evidence: evidence, observation: observation}} =
+             PaymentsFacade.observe_payment_intent_for_system(input)
+
+    assert observation.provider_reference == reference
+    assert evidence.payment_intent_id == intent.id
+    refute inspect(evidence) =~ "AUTH_original"
+
+    configure_paystack!(amount, {:card, 123_456_790, "AUTH_original"})
+
+    assert {:ok, %{eligibility: {:error, :provider_transaction_mismatch}}} =
+             PaymentsFacade.observe_payment_intent_for_system(input)
+
+    configure_paystack!(amount, {:card, 123_456_789, "AUTH_replacement"})
+
+    assert {:error, %{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+             PaymentsFacade.observe_payment_intent_for_system(input)
+  end
+
   test "an intent from the old Paystack scaffold requires review before dispatch" do
     {user, checkout} = finalized_paystack_checkout!()
     configure_paystack!(checkout.grand_total_minor, "ongoing")
@@ -921,6 +965,20 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
   defp stub_paystack_verification(conn, _reference, _amount, :not_found),
     do: paystack_error(conn, 404, "transaction_not_found")
+
+  defp stub_paystack_verification(conn, reference, amount, {:card, id, method}) do
+    paystack_reply(conn, %{
+      "id" => id,
+      "reference" => reference,
+      "domain" => "test",
+      "amount" => amount,
+      "currency" => "ZAR",
+      "status" => "success",
+      "channel" => "card",
+      "customer" => %{"customer_code" => "CUS_original"},
+      "authorization" => %{"channel" => "card", "authorization_code" => method}
+    })
+  end
 
   defp stub_paystack_verification(conn, reference, amount, status) do
     paystack_reply(conn, %{
