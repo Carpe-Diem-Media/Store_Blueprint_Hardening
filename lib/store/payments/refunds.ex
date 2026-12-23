@@ -184,6 +184,63 @@ defmodule Store.Payments.Refunds do
     end
   end
 
+  # Historical receipts may have been acknowledged after success committed without
+  # an adjustment. Only the recorded successful attempt can identify the refund.
+  def repair_processed_adjustment_for_system(%WebhookReceipt{
+        processing_status: "processed",
+        verification_status: "verified",
+        provider: provider,
+        provider_event_id: event_id,
+        event_type: type
+      })
+      when is_binary(event_id) and type in ["refund.succeeded", "charge.refunded"] do
+    key = Idempotency.provider_event_key(provider, event_id)
+
+    case find_refund_attempt_by_provider_event_key(key) do
+      {:ok,
+       %RefundAttempt{
+         provider: ^provider,
+         provider_event_id: ^event_id,
+         outcome: "succeeded",
+         refund_id: id
+       }} ->
+        repair_successful_adjustment(provider, id)
+
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def repair_processed_adjustment_for_system(%WebhookReceipt{}), do: :ok
+
+  defp repair_successful_adjustment(provider, id) do
+    query =
+      refunds_for_provider(provider)
+      |> Ash.Query.filter(expr(id == ^id and state == :succeeded))
+      |> Ash.Query.lock("FOR UPDATE")
+
+    result =
+      Repo.transaction(fn ->
+        with {:ok, %Refund{} = refund} <-
+               Ash.read_one(query, domain: Store.Payments, authorize?: false),
+             {:ok, notifications} <- ensure_refund_adjustment(refund) do
+          notifications
+        else
+          {:ok, nil} -> []
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    with {:ok, notifications} <- result do
+      AshNotifications.notify_post_commit(notifications,
+        context: %{flow: :repair_refund_adjustment, refund_id: id}
+      )
+    end
+  end
+
   @spec refundable_base_minor(String.t(), integer()) :: {:ok, integer()} | {:error, Error.t()}
   def refundable_base_minor(order_id, captured_amount_minor)
       when is_binary(order_id) and is_integer(captured_amount_minor) do

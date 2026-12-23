@@ -203,8 +203,8 @@ defmodule Store.Payments.Facade do
     started_at = System.monotonic_time()
 
     case mark_processing(receipt) do
-      {:already_processed, _receipt} ->
-        :ok
+      {:already_processed, processed} ->
+        Refunds.repair_processed_adjustment_for_system(processed)
 
       {:ok, %WebhookReceipt{evidence_purged_at: purged_at} = purged} when not is_nil(purged_at) ->
         escalate_purged(purged)

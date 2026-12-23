@@ -199,6 +199,66 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
       refute Repo.get_by(RefundAdjustment, refund_id: refund.id)
     end
 
+    test "replaying a processed success repairs only the original missing adjustment", %{
+      refund: refund
+    } do
+      event = "evt_processed_repair"
+      receipt = success_receipt(refund, event)
+      processed_at = DateTime.utc_now()
+
+      refund
+      |> Ash.Changeset.for_update(
+        :mark_succeeded,
+        %{provider_refund_id: "re_adjustment", finalized_at: processed_at},
+        context: %{system?: true}
+      )
+      |> Ash.update!(domain: Store.Payments, authorize?: false)
+
+      attempt =
+        RefundAttempt
+        |> Ash.Changeset.for_create(
+          :record,
+          %{
+            refund_id: refund.id,
+            provider: :stripe,
+            provider_event_id: event,
+            provider_event_key: "stripe:" <> event,
+            provider_refund_id: "re_adjustment",
+            outcome: "succeeded",
+            sequence_no: 1
+          },
+          context: %{system?: true}
+        )
+        |> Ash.create!(domain: Store.Payments, authorize?: false)
+
+      receipt
+      |> Ash.Changeset.for_update(:mark_processed, %{processed_at: processed_at},
+        context: %{system?: true}
+      )
+      |> Ash.update!(domain: Store.Payments, authorize?: false)
+
+      refute Repo.get_by(RefundAdjustment, refund_id: refund.id)
+
+      ids =
+        for _ <- 1..2 do
+          assert :ok =
+                   perform_job(ProcessRefundWebhookReceiptWorker, %{
+                     "webhook_receipt_id" => receipt.id
+                   })
+
+          adjustment = Repo.get_by!(RefundAdjustment, refund_id: refund.id)
+          assert adjustment.amount_minor == -refund.requested_amount_minor
+          assert adjustment.order_id == refund.order_id
+          assert adjustment.currency == refund.currency
+          assert Repo.get!(WebhookReceipt, receipt.id).processed_at == processed_at
+          assert Repo.get_by!(RefundAttempt, refund_id: refund.id).id == attempt.id
+          refute Repo.get_by(EmailOutbox, refund_id: refund.id, template_kind: :refund_processed)
+          adjustment.id
+        end
+
+      assert [id, id] = ids
+    end
+
     test "a historical success missing its adjustment is repaired exactly once", %{
       refund: refund,
       order: order
@@ -458,6 +518,8 @@ defmodule Store.Workers.ProcessRefundWebhookReceiptWorkerTest do
       :ingest,
       %{
         provider: provider,
+        provider_event_id: payload["provider_event_id"],
+        event_type: payload["event_type"],
         raw_body: Jason.encode!(payload),
         headers: %{"content-type" => ["application/json"]}
       }
