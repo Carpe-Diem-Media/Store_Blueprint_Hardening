@@ -26,13 +26,14 @@ defmodule Store.Payments.PaystackRefundDispatch do
 
       integration ->
         with {:ok, transaction} <- PaystackRefundObservation.purchase_transaction(refund, ref) do
-          Repo.query!(
-            """
-            INSERT INTO paystack_refund_dispatches (refund_id, transaction_id, integration_id, amount_minor)
-            VALUES ($1::text::uuid, $2, $3, $4)
-            """,
-            [refund.id, transaction, integration, refund.requested_amount_minor]
-          )
+          %{num_rows: 1} =
+            Repo.query!(
+              """
+              INSERT INTO paystack_refund_dispatches (refund_id, transaction_id, integration_id, amount_minor)
+              VALUES ($1::text::uuid, $2, $3, $4)
+              """,
+              [refund.id, transaction, integration, refund.requested_amount_minor]
+            )
 
           :ok
         end
@@ -118,10 +119,11 @@ defmodule Store.Payments.PaystackRefundDispatch do
   end
 
   defp prepare(%Refund{state: :cancelled} = refund, _, _) do
-    Repo.query!(
-      "UPDATE paystack_refund_dispatches SET completed_at = timezone('utc', now()) WHERE refund_id=$1::text::uuid",
-      [refund.id]
-    )
+    %{num_rows: 1} =
+      Repo.query!(
+        "UPDATE paystack_refund_dispatches SET completed_at = timezone('utc', now()) WHERE refund_id=$1::text::uuid",
+        [refund.id]
+      )
 
     :skip
   end
