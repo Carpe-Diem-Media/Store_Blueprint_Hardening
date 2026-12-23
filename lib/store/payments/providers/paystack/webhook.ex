@@ -28,8 +28,8 @@ defmodule Store.Payments.Providers.Paystack.Webhook do
   @spec normalize(map()) :: {:ok, CanonicalReceipt.t()} | :ignore | {:error, Error.t()}
   def normalize(%{"event" => "charge.success", "data" => %{"reference" => reference} = data})
       when is_binary(reference) do
-    if reference =~ ~r/\Acheckout-[a-f0-9]{32}\z/ do
-      normalize_checkout(Map.take(data, @event_fields))
+    if reference =~ ~r/\A(?:checkout|renewal)-[a-f0-9]{32}\z/ do
+      normalize_charge(Map.take(data, @event_fields))
     else
       :ignore
     end
@@ -40,7 +40,7 @@ defmodule Store.Payments.Providers.Paystack.Webhook do
 
   def normalize(_payload), do: invalid_payload()
 
-  defp normalize_checkout(data) do
+  defp normalize_charge(data) do
     case Response.decode(:verify, {:ok, 200, %{"status" => true, "data" => data}}) do
       %{
         outcome: :success_observation,

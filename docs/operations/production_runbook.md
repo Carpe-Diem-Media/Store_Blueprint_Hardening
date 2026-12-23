@@ -200,6 +200,29 @@ verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
 
+## Paystack Test Mode renewal exceptions
+
+During sandbox qualification, check the following read-only view after each renewal batch and when investigating an unexpected charge. It matches successful Test Mode verification evidence to a different certified payment for the same renewal. It groups repeated evidence by renewal and provider transaction ID, even when verification arrived before payment application.
+
+```sql
+SELECT renewal_attempt_id, payment_application_id, applied_transaction_id,
+       collection_attempt_id, payment_intent_id, payment_attempt_id,
+       provider_transaction_id, provider_reference, amount_minor, currency
+FROM paystack_renewal_excesses
+ORDER BY renewal_attempt_id, provider_transaction_id
+LIMIT 100;
+```
+
+For another page, filter on the last returned pair with
+`WHERE (renewal_attempt_id, provider_transaction_id) > ($1::uuid, $2::text)`
+before ordering. Restart each sweep from the beginning to catch late evidence.
+
+1. Look up the support case by Test Mode, renewal attempt ID and excess transaction ID. Reuse that case on replay. The view includes historical cases after resolution.
+2. Compare both transaction IDs, original reference, settlement status, amount and currency with Paystack. If the provider cannot confirm both payments, keep the case open. A second signed notification alone cannot establish a second payment. Check unresolved webhook receipts separately when reference verification returns a different transaction.
+3. Preserve the applied payment, inventory and paid period. Escalate the specific excess transaction for make-whole review. Record the decision and any separately authorized correction reference in the same case. Never refund by order ID alone, submit another charge, extend access again or put authorization codes or payer emails into the case.
+
+The view does not submit refunds or track case closure. It excludes other environments, unmatched amounts, and unverified reports. Investigate those through the receipt and payment evidence paths.
+
 ## Paid order handoff recovery
 
 For payments applied after the paid handoff migration, Store records required

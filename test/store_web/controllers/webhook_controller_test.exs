@@ -57,6 +57,24 @@ defmodule StoreWeb.WebhookControllerTest do
     assert webhook_receipt_count() == initial_receipt_count + 1
   end
 
+  test "a signed renewal notification stores only verification fields and queues one worker", %{
+    conn: conn
+  } do
+    configure_paystack_signing!()
+    raw = String.replace(paystack_event(), "checkout-", "renewal-")
+
+    assert %{"data" => %{"webhook_receipt_id" => id}} =
+             json_response(post_paystack(conn, raw), 200)
+
+    receipt = Store.Repo.get!(WebhookReceipt, id)
+    assert receipt.raw_body =~ "renewal-"
+    refute receipt.raw_body =~ "AUTH_fixture"
+    refute receipt.raw_body =~ "payer@example.test"
+
+    assert [%Oban.Job{args: %{"webhook_receipt_id" => ^id}}] =
+             all_enqueued(worker: ProcessWebhookReceiptWorker)
+  end
+
   test "Paystack acknowledges a signed ping and rejects unsigned events", %{
     conn: conn,
     initial_receipt_count: initial_receipt_count

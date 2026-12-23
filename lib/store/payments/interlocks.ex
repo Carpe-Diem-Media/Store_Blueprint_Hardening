@@ -88,15 +88,16 @@ defmodule Store.Payments.Interlocks do
          :ok <- Providers.ensure_enabled_provider(:paystack),
          {:ok, payload} <- decode_webhook_payload(receipt.raw_body),
          {:ok, canonical} <- normalize_canonical_receipt(:paystack, payload),
-         {:ok, payment_intent} <- fetch_paystack_checkout(canonical.provider_request_reference),
-         {:ok, verified} <- verify_paystack_checkout(payment_intent, canonical),
+         {:ok, payment_intent} <- fetch_paystack_intent(canonical.provider_request_reference),
+         {:ok, collection} <- paystack_charge_collection(payment_intent),
+         {:ok, verified} <- verify_paystack_charge(payment_intent, canonical),
          {:ok, _event_key} <- ingest_provider_event(receipt, canonical),
          {:ok, %{outcome: outcome}}
          when outcome in [:authoritative_success, :already_applied_success] <-
            apply_observed_payment_outcome(verified) do
-      :ok
+      reconcile_paystack_charge(collection, payment_intent)
     else
-      :ignore -> {:discard, "Paystack event is outside sandbox checkout"}
+      :ignore -> {:discard, "Paystack event is outside sandbox payments"}
       {:ok, _outcome} -> paystack_outcome_unresolved()
       {:discard, _} = result -> result
       {:error, _} = result -> result
@@ -134,7 +135,7 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  defp fetch_paystack_checkout(reference) do
+  defp fetch_paystack_intent(reference) do
     case fetch_payment_intent_by_provider_request_reference(:paystack, reference) do
       {:ok, %PaymentIntent{purpose: :order_checkout} = intent} -> {:ok, intent}
       {:ok, nil} -> {:discard, "payment intent not found"}
@@ -143,7 +144,35 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  defp verify_paystack_checkout(payment_intent, %CanonicalReceipt{
+  defp paystack_charge_collection(%PaymentIntent{provider_request_reference: "checkout-" <> _}),
+    do: {:ok, nil}
+
+  defp paystack_charge_collection(%PaymentIntent{id: id, provider_request_reference: reference}) do
+    with {:ok, %RenewalCollectionAttempt{dispatch_state: :may_have_been_reached} = collection} <-
+           fetch_collection_for_payment_intent(id),
+         {:ok, ^reference} <-
+           Providers.renewal_collection_request_reference(:paystack, collection.id) do
+      {:ok, collection}
+    else
+      {:error, _} = error -> error
+      _ -> paystack_outcome_unresolved()
+    end
+  end
+
+  defp reconcile_paystack_charge(nil, _intent), do: :ok
+
+  defp reconcile_paystack_charge(collection, intent) do
+    case SubscriptionsFacade.reconcile_paid_subscription_renewal_for_system(intent.order_id,
+           renewal_attempt_id: collection.renewal_attempt_id,
+           collection_attempt_id: collection.id,
+           payment_intent_id: intent.id
+         ) do
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp verify_paystack_charge(payment_intent, %CanonicalReceipt{
          provider_payment_id: transaction_id,
          amount_minor: amount,
          currency: currency,
@@ -176,7 +205,7 @@ defmodule Store.Payments.Interlocks do
     {:error,
      Error.new(
        "PAYMENT_OUTCOME_UNRESOLVED",
-       "Paystack webhook and checkout verification do not match"
+       "Paystack webhook and transaction verification do not match"
      )}
   end
 
