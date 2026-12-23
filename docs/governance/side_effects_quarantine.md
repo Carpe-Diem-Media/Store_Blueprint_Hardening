@@ -46,11 +46,14 @@ Webhook signature pin (Phase 21):
 
 ### Webhook Receipt Idempotency (Canonical)
 
-Webhook controllers must compute a deterministic receipt idempotency key and persist the receipt before enqueue.
+Webhook and callback controllers pass verified events to the payments domain.
+Persist the receipt before enqueueing. Use `{provider}:{provider_event_id}`
+for new receipts. A Stripe request key can span several events and serves
+only as request metadata.
 
-**Canonical idempotency key precedence:**
-1. If the provider payload includes an explicit idempotency key -> use it (`provider_idempotency_key`).
-2. Otherwise use the provider event identity -> `"{provider}:{provider_event_id}"`.
+Look up existing receipts by provider and event ID, including receipts stored
+under legacy request keys. Preserve the original key, hash and verification
+evidence. Reject a different payload under the same event identity.
 
 **Persistence requirements:**
 - Always persist `provider_event_id` (required).

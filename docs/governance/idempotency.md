@@ -2,24 +2,21 @@
 Defines receipt-first webhook processing, event identity, and uniqueness constraints.
 
 ## Receipt-first pipeline (MUST)
-1) Webhook controller computes `idempotency_key` and inserts WebhookReceipt (unique).
-2) Controller enqueues Oban job with receipt id.
-3) Worker verifies signature, normalizes ProviderEvent, applies transitions ONCE.
+1. Verify the signature against the raw body at ingress.
+2. Persist the verified receipt through the payments domain before enqueueing its processing job.
+3. Normalize the event in the worker and apply financial effects once.
 
 ## Canonical identities (MUST)
 
 ### WebhookReceipt.idempotency_key (MUST)
-Purpose: dedupe raw inbound deliveries.
 
-Canonical:
-`idempotency_key = "#{provider}:#{delivery_id}"`
+For new receipts use `"#{provider}:#{provider_event_id}"`. Reject a missing
+event ID. The payload hash detects conflicting deliveries. A request key
+provides request metadata and can be shared by distinct Stripe events.
 
-delivery_id MUST be:
-- provider’s event id if present (preferred), else
-- deterministic SHA-256 of (provider + normalized headers subset + raw body bytes)
-
-Uniqueness:
-- DB unique index on `webhook_receipts.idempotency_key`
+Enforce database uniqueness on both `idempotency_key` and
+`(provider, provider_event_id)`. Look up legacy receipts by the latter pair
+without rewriting their stored keys.
 
 ### ProviderEvent.provider_event_key (MUST)
 Purpose: dedupe normalized events (post verification).
@@ -31,8 +28,9 @@ Uniqueness:
 - DB unique index on `(provider, provider_event_id)` OR on `provider_event_key`
 
 ## Duplicate semantics (MUST)
-- Duplicate WebhookReceipt insert: NOOP and return 200/204.
-- Duplicate ProviderEvent insert: worker MUST NOOP (no transitions, no side effects).
+- Matching redelivery preserves the original receipt and verification evidence. Repair a missing processing job when eligible. A successful acknowledgement does not establish payment.
+- Reject conflicting payload hashes for the same provider and event ID.
+- Reuse a previously normalized event after interruption. Check the original payment application before applying any financial effect. Never repeat an applied effect.
 - Optional: create an AuditLog entry noting duplicate receipt/event (scrubbed metadata only).
 
 ## Required fields (recommended)
