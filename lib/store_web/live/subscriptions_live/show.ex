@@ -6,6 +6,7 @@ defmodule StoreWeb.SubscriptionsLive.Show do
   use StoreWeb, :live_view
 
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+  alias Store.Subscriptions.Inputs.SelectPaystackCardInput
   alias StoreWeb.Live.EntitlementAware
 
   alias StoreWeb.Params.Subscriptions.{
@@ -159,6 +160,33 @@ defmodule StoreWeb.SubscriptionsLive.Show do
       {:error, _reason} ->
         {:noreply, put_flash(socket, :error, "Unable to update cancellation")}
     end
+  end
+
+  @impl true
+  def handle_event("select_paystack_card", %{"select_paystack_card" => params}, socket)
+      when is_map(params) do
+    with {:ok, input} <- SelectPaystackCardInput.new(params),
+         {:ok, _subscription} <-
+           SubscriptionsFacade.select_paystack_card_for_user(
+             socket.assigns.current_user,
+             socket.assigns.subscription_id,
+             input
+           ) do
+      {:noreply,
+       socket
+       |> put_flash(:info, "Card selected for future renewals")
+       |> reload_detail()}
+    else
+      {:error, _reason} ->
+        {:noreply,
+         socket
+         |> put_flash(:error, "Unable to select card. Please review your options and try again.")
+         |> reload_detail()}
+    end
+  end
+
+  def handle_event("select_paystack_card", _params, socket) do
+    {:noreply, put_flash(socket, :error, "Invalid card selection")}
   end
 
   @impl true
@@ -358,20 +386,48 @@ defmodule StoreWeb.SubscriptionsLive.Show do
         <section class="grid gap-4 lg:grid-cols-2">
           <section class="space-y-3 rounded-lg border border-base-300 bg-base-100 p-4">
             <h2 class="text-lg font-semibold">Payment Method</h2>
-            <p class="text-sm text-base-content/70">
-              <%= if @detail.subscription.provider == :paystack do %>
-                Removing your card stops future renewals on that card. A renewal already in progress
-                may still be charged. Contact support if you see an unexpected or duplicate payment.
-              <% else %>
+            <%= if @detail.subscription.provider == :paystack do %>
+              <p class="text-sm text-base-content/70">
+                Select a card from a previous paid purchase for future renewals. Charges already in
+                progress may still settle on the original card.
+              </p>
+              <.form
+                :let={form}
+                :if={@detail.paystack_card_options != []}
+                for={to_form(%{}, as: :select_paystack_card)}
+                phx-submit="select_paystack_card"
+              >
+                <input
+                  type="hidden"
+                  name="select_paystack_card[expected_generation]"
+                  value={@detail.payment_method_setup_generation}
+                />
+                <.input
+                  field={form[:purchase_intent_id]}
+                  type="select"
+                  label="Card used for purchase"
+                  prompt="Select a purchase"
+                  options={
+                    Enum.map(@detail.paystack_card_options, &{&1.order_ref, &1.purchase_intent_id})
+                  }
+                  required
+                />
+                <.button type="submit" class="mt-3">Select Card</.button>
+              </.form>
+              <p :if={@detail.paystack_card_options == []} class="text-sm text-base-content/70">
+                No other eligible cards are available from your paid purchases.
+              </p>
+            <% else %>
+              <p class="text-sm text-base-content/70">
                 Update the saved card used for future renewals.
-              <% end %>
-            </p>
-            <.button
-              phx-click="start_payment_method_update"
-              disabled={!@detail.action_capabilities.can_update_payment_method?}
-            >
-              Update Card
-            </.button>
+              </p>
+              <.button
+                phx-click="start_payment_method_update"
+                disabled={!@detail.action_capabilities.can_update_payment_method?}
+              >
+                Update Card
+              </.button>
+            <% end %>
           </section>
 
           <section class="space-y-3 rounded-lg border border-base-300 bg-base-100 p-4">

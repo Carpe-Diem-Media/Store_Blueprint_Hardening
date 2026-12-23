@@ -1,6 +1,7 @@
 defmodule Store.Payments.PaystackPurchaseBindingTest do
   use Store.DataCase, async: false
 
+  alias AshAuthentication.Plug.Helpers
   alias Store.Orders.PaymentApplication
 
   alias Store.Payments.{
@@ -23,6 +24,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
   }
 
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+  alias Store.Subscriptions.Inputs.SelectPaystackCardInput
   alias Store.SubscriptionsFixtures, as: Fixtures
 
   alias Store.TestSupport.PhysicalRenewalFixtures
@@ -87,7 +89,15 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
       if context[:physical],
         do: PhysicalRenewalFixtures.configure_shipping!(order, variant, "ZAR")
 
-    %{intent: intent, owner: customer.id, email: to_string(customer.email), rule: rule}
+    %{
+      intent: intent,
+      owner: customer.id,
+      actor: customer,
+      email: to_string(customer.email),
+      variant: variant,
+      plan: plan,
+      rule: rule
+    }
   end
 
   test "the first payer is immutable and a paid order alone cannot bind a card", %{
@@ -623,6 +633,307 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     refute_received {:observed, _}
   end
 
+  test "selection requires the owner's active verified purchase and binds renewal", %{
+    intent: intent,
+    owner: owner,
+    email: email
+  } do
+    assert PaystackPurchaseBinding.options_for_owner(owner) == []
+    paid = apply_purchase(intent, owner, email)
+    assert {:ok, _} = PaystackPurchaseBinding.for_activation(paid, owner)
+    assert_receive :verified
+
+    assert :ok =
+             EnsureSubscriptionsForPaidOrderWorker.perform(%Oban.Job{
+               args: %{"order_id" => paid.order_id}
+             })
+
+    subscription = Repo.get_by!(Subscription, source_order_id: paid.order_id)
+
+    assert [%{purchase_intent_id: id, stored_payment_method_id: method_id, order_ref: order_ref}] =
+             PaystackPurchaseBinding.options_for_owner(owner)
+
+    assert id == intent.id
+    assert method_id == subscription.stored_payment_method_id
+    assert is_binary(order_ref)
+    assert {:ok, selected} = PaystackPurchaseBinding.selection_for_owner(owner, id)
+    assert selected.stored_payment_method_id == method_id
+    assert {:error, _} = PaystackPurchaseBinding.selection_for_owner(Ash.UUIDv7.generate(), id)
+    assert {:error, _} = PaystackPurchaseBinding.selection_for_owner(owner, "invalid")
+    selected_subscription = Map.put(subscription, :paystack_purchase_intent_id, id)
+
+    frozen = %{
+      paid
+      | provider_customer_ref: selected.provider_customer_ref,
+        provider_payment_method_ref: selected.provider_payment_method_ref
+    }
+
+    assert {:ok, authorization} =
+             PaystackPurchaseBinding.for_renewal(selected_subscription, frozen)
+
+    assert authorization.provider_customer_email == email
+
+    assert {:error, _} =
+             PaystackPurchaseBinding.for_renewal(selected_subscription, %{
+               frozen
+               | provider_customer_ref: "CUS_wrong"
+             })
+
+    assert {:error, _} =
+             PaystackPurchaseBinding.for_renewal(
+               Map.put(
+                 selected_subscription,
+                 :paystack_purchase_intent_id,
+                 Ash.UUIDv7.generate()
+               ),
+               frozen
+             )
+
+    method = Repo.get!(StoredPaymentMethod, method_id)
+
+    method
+    |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+    assert PaystackPurchaseBinding.options_for_owner(owner) == []
+    assert {:error, _} = PaystackPurchaseBinding.selection_for_owner(owner, id)
+    assert {:error, _} = PaystackPurchaseBinding.for_renewal(selected_subscription, frozen)
+  end
+
+  @endpoint StoreWeb.Endpoint
+  test "the signed-in owner selects a paid purchase by its public order reference", ctx do
+    import Phoenix.ConnTest, only: [get: 2]
+    import Phoenix.LiveViewTest
+
+    {subscription, _} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    order = Repo.get!(Store.Orders.Order, selected.order_id)
+    actor = Store.TestFixtures.sign_in_user!(ctx.email)
+
+    conn =
+      Phoenix.ConnTest.build_conn()
+      |> Phoenix.ConnTest.init_test_session(%{})
+      |> Helpers.store_in_session(actor)
+
+    {:ok, view, html} = live(conn, "/account/subscriptions/#{subscription.id}")
+    assert html =~ order.order_ref
+    refute html =~ "selected@example.test"
+    refute html =~ "AUTH_selected"
+    refute html =~ "CUS_fixture"
+
+    html =
+      view
+      |> form("form[phx-submit=select_paystack_card]",
+        select_paystack_card: %{purchase_intent_id: selected.id}
+      )
+      |> render_submit()
+
+    assert html =~ "Card selected for future renewals"
+    assert Repo.get!(Subscription, subscription.id).paystack_purchase_intent_id == selected.id
+    refute_received {:posted, _}
+  end
+
+  test "an obsolete payment method failure cannot start dunning after selection", ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    revoke!(subscription)
+    {pid, monitor} = pause_worker(job, :renewal_failure_settlement_start)
+    assert {:ok, _} = select_card(ctx.actor, subscription, selected)
+    send(pid, :resume)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+    assert_receive {:finished, {:error, %{code: "STALE_RECORD"}}}
+    current = Repo.get!(Subscription, subscription.id)
+    assert current.status == :active
+    assert current.dunning_attempt_count == subscription.dunning_attempt_count
+    refute_received {:posted, _}
+  end
+
+  test "restarting after a claim and selection verifies only the original purchase", ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    configure_renewal(ctx, "pending")
+    assert {:error, _} = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:posted, %{"reference" => reference}}
+    assert_receive {:observed, ^reference}
+    original = collection_for(subscription)
+    assert {:ok, _} = select_card(ctx.actor, subscription, selected)
+    configure_renewal(ctx, "success")
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    assert_receive {:observed, ^reference}
+    settled = collection_for(subscription)
+    assert settled.id == original.id
+    assert settled.payment_intent_id == original.payment_intent_id
+    assert settled.paystack_purchase_intent_id == ctx.intent.id
+    assert settled.financial_outcome == :verified_success
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+    refute_received {:posted, _}
+  end
+
+  test "selection before claim charges the explicitly selected paid purchase", ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    configure_renewal(
+      Map.merge(ctx, %{authorization: "AUTH_selected", email: "selected@example.test"}),
+      "success"
+    )
+
+    {pid, monitor} = pause_worker(job, :renewal_charge_dispatch_check)
+    assert {:ok, changed} = select_card(ctx.actor, subscription, selected)
+    assert changed.paystack_purchase_intent_id == selected.id
+    refute_received {:posted, _}
+    refute_received {:observed, _}
+    send(pid, :resume)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+    assert_receive {:finished, :ok}
+
+    assert_receive {:posted,
+                    %{"authorization_code" => "AUTH_selected", "email" => "selected@example.test"}}
+
+    assert collection_for(subscription).paystack_purchase_intent_id == selected.id
+    refute_received {:posted, _}
+  end
+
+  test "selection after claim preserves its card, payer and reference and applies to a later renewal",
+       ctx do
+    {subscription, job} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    configure_renewal(ctx, "success")
+    {pid, monitor} = pause_worker(job, :paystack_claim_committed)
+    collection = collection_for(subscription)
+    reference = Repo.get!(PaymentIntent, collection.payment_intent_id).provider_request_reference
+    assert collection.paystack_purchase_intent_id == ctx.intent.id
+    assert {:ok, changed} = select_card(ctx.actor, subscription, selected)
+    assert changed.paystack_purchase_intent_id == selected.id
+    refute_received {:posted, _}
+    refute_received {:observed, _}
+    send(pid, :resume)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+    assert_receive {:finished, :ok}
+
+    assert_receive {:posted,
+                    %{
+                      "reference" => ^reference,
+                      "authorization_code" => "AUTH_fixture",
+                      "email" => email
+                    }}
+
+    assert email == ctx.email
+    assert collection_for(subscription).paystack_purchase_intent_id == ctx.intent.id
+    refute_received {:posted, _}
+
+    Repo.query!(
+      "UPDATE subscriptions SET next_renewal_at=now()-interval '1 second' WHERE id=$1::text::uuid",
+      [subscription.id]
+    )
+
+    configure_renewal(
+      Map.merge(ctx, %{
+        transaction_id: 876_131,
+        authorization: "AUTH_selected",
+        email: "selected@example.test"
+      }),
+      "success"
+    )
+
+    assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+
+    assert_receive {:posted,
+                    %{"authorization_code" => "AUTH_selected", "email" => "selected@example.test"}}
+
+    refute_received {:posted, _}
+  end
+
+  test "selection rejects stale forms, foreign purchases and revoked cards without dispatch",
+       ctx do
+    {subscription, _job} = due_paystack(ctx)
+
+    selected =
+      another_paid_purchase(ctx, ctx.actor, "selected@example.test", "AUTH_selected", 876_130)
+
+    foreign = Fixtures.create_customer!("foreign_card")
+
+    foreign_intent =
+      another_paid_purchase(ctx, foreign, "foreign@example.test", "AUTH_foreign", 876_132)
+
+    for _ <- 1..3, do: assert_received(:verified)
+    assert {:ok, unchanged} = select_card(ctx.actor, subscription, ctx.intent)
+
+    assert unchanged.payment_method_setup_generation ==
+             subscription.payment_method_setup_generation
+
+    assert {:error, _} = select_card(ctx.actor, subscription, foreign_intent)
+    assert {:error, _} = select_card(foreign, subscription, selected)
+    assert {:ok, changed} = select_card(ctx.actor, subscription, selected)
+    assert {:error, _} = select_card(ctx.actor, subscription, ctx.intent)
+    # Replaying the same stale form cannot change the selected purchase or advance its generation.
+    assert {:ok, _} = select_card(ctx.actor, subscription, selected)
+    current = Repo.get!(Subscription, subscription.id)
+    assert current.paystack_purchase_intent_id == selected.id
+    assert current.payment_method_setup_generation == changed.payment_method_setup_generation
+    revoke!(current)
+    assert {:ok, restored} = select_card(ctx.actor, current, ctx.intent)
+    assert {:error, _} = select_card(ctx.actor, restored, selected)
+    assert Repo.get!(Subscription, subscription.id).paystack_purchase_intent_id == ctx.intent.id
+    refute_received {:posted, _}
+    refute_received :verified
+  end
+
+  defp select_card(actor, subscription, intent) do
+    {:ok, input} =
+      SelectPaystackCardInput.new(%{
+        purchase_intent_id: intent.id,
+        expected_generation: subscription.payment_method_setup_generation
+      })
+
+    SubscriptionsFacade.select_paystack_card_for_user(actor, subscription.id, input)
+  end
+
+  defp another_paid_purchase(ctx, actor, email, authorization, transaction_id) do
+    %{order: order} =
+      Fixtures.create_paid_order_with_subscription_line!(actor.id, ctx.variant, ctx.plan, %{
+        create_payment_intent?: false
+      })
+
+    intent =
+      PaymentIntent
+      |> Ash.Changeset.for_create(
+        :create,
+        %{
+          order_id: order.id,
+          provider: :paystack,
+          currency: "ZAR",
+          amount_received_minor: ctx.plan.amount_minor,
+          provider_request_reference: "checkout-" <> String.replace(order.id, "-", "")
+        },
+        context: %{system?: true}
+      )
+      |> Ash.create!(domain: Store.Payments, authorize?: false)
+
+    paid = apply_purchase(intent, actor.id, email, authorization, transaction_id)
+
+    assert :ok =
+             EnsureSubscriptionsForPaidOrderWorker.perform(%Oban.Job{
+               args: %{"order_id" => paid.order_id}
+             })
+
+    paid
+  end
+
   test "revocation after preflight but before the claim prevents submission", ctx do
     {subscription, job} = due_paystack(ctx)
     configure_renewal(ctx, "success")
@@ -818,7 +1129,11 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
           status: status,
           channel: "card",
           customer: %{customer_code: "CUS_fixture", email: ctx.email},
-          authorization: %{channel: "card", reusable: true, authorization_code: "AUTH_fixture"}
+          authorization: %{
+            channel: "card",
+            reusable: true,
+            authorization_code: Map.get(ctx, :authorization, "AUTH_fixture")
+          }
         }
 
         conn
@@ -832,9 +1147,15 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     )
   end
 
-  defp apply_purchase(intent, owner, email) do
+  defp apply_purchase(
+         intent,
+         owner,
+         email,
+         authorization \\ "AUTH_fixture",
+         transaction_id \\ 876_123
+       ) do
     assert :ok = PaystackPurchaseBinding.reserve_for_system(intent, owner, email)
-    configure(intent, email)
+    configure(intent, email, authorization, transaction_id)
 
     assert {:ok, %{eligibility: :eligible}} =
              ObservationReconciliation.observe_payment_intent(%ObservePaymentIntentInput{
@@ -860,14 +1181,14 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
     ).rows
   end
 
-  defp configure(intent, email) do
+  defp configure(intent, email, authorization \\ "AUTH_fixture", transaction_id \\ 876_123) do
     parent = self()
 
     plug = fn %{method: "GET", request_path: "/transaction/verify/" <> reference} = conn ->
       send(parent, :verified)
 
       data = %{
-        id: 876_123,
+        id: transaction_id,
         reference: reference,
         domain: "test",
         currency: "ZAR",
@@ -875,7 +1196,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
         status: "success",
         channel: "card",
         customer: %{customer_code: "CUS_fixture", email: email},
-        authorization: %{channel: "card", reusable: true, authorization_code: "AUTH_fixture"}
+        authorization: %{channel: "card", reusable: true, authorization_code: authorization}
       }
 
       conn

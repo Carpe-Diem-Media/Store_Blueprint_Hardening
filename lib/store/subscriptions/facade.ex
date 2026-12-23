@@ -40,6 +40,7 @@ defmodule Store.Subscriptions.Facade do
     QueueSubscriptionPlanChangeInput,
     QueueSubscriptionVariantChangeInput,
     ReconcileSubscriptionAccessInput,
+    SelectPaystackCardInput,
     StartSubscriptionPaymentMethodUpdateInput
   }
 
@@ -1192,7 +1193,18 @@ defmodule Store.Subscriptions.Facade do
   def get_subscription_detail_for_user(actor, subscription_id)
       when is_map(actor) and is_binary(subscription_id) do
     with {:ok, subscription} <- get_subscription_for_user(actor, subscription_id) do
-      build_subscription_detail_result(subscription, true)
+      case build_subscription_detail_result(subscription, true) do
+        {:ok, %SubscriptionDetail{} = detail} ->
+          {:ok,
+           %{
+             detail
+             | paystack_card_options: paystack_card_options(subscription),
+               payment_method_setup_generation: subscription.payment_method_setup_generation
+           }}
+
+        other ->
+          other
+      end
     end
   end
 
@@ -1368,6 +1380,113 @@ defmodule Store.Subscriptions.Facade do
        "VALIDATION_ERROR",
        "actor, subscription, and queue variant change input are required"
      )}
+  end
+
+  @doc "Selects a verified Paystack purchase for future claims without starting a charge."
+  def select_paystack_card_for_user(%{id: owner} = actor, id, %SelectPaystackCardInput{} = input)
+      when is_binary(owner) and is_binary(id) do
+    with {:ok, input} <- SelectPaystackCardInput.new(input),
+         {:ok, %Subscription{user_id: ^owner}} <- get_subscription_for_user(actor, id),
+         {:ok, result, notifications} <-
+           Repo.transaction(fn -> select_paystack_card_tx(owner, id, input) end)
+           |> normalize_transaction_notifications() do
+      :ok =
+        AshNotifications.notify_post_commit(notifications,
+          context: %{flow: :select_paystack_card, subscription_id: id}
+        )
+
+      with :ok <- maybe_enqueue_immediate_collection_retry(result.subscription, result.retry_now?) do
+        {:ok, result.subscription}
+      end
+    else
+      {:ok, _} -> {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def select_paystack_card_for_user(_, _, _),
+    do: {:error, Error.new("FORBIDDEN", "Subscription owner required")}
+
+  defp paystack_selection_enabled?(subscription) do
+    subscription.provider == :paystack and subscription.billing_mode == :merchant_managed and
+      subscription.status in [:active, :past_due] and not subscription.cancel_at_period_end and
+      Application.get_env(:store, :paystack_subscription_test_mode, false) == true
+  end
+
+  defp paystack_card_options(subscription) do
+    if paystack_selection_enabled?(subscription) do
+      subscription.user_id
+      |> PaystackPurchaseBinding.options_for_owner()
+      |> Enum.reject(&(&1.stored_payment_method_id == subscription.stored_payment_method_id))
+      |> Enum.map(&Map.take(&1, [:purchase_intent_id, :order_ref]))
+    else
+      []
+    end
+  end
+
+  defp select_paystack_card_tx(owner, id, input) do
+    with :ok <- PaymentMethodAuthorityGate.lock_binding_for_transaction(owner, :paystack),
+         {:ok, %Subscription{user_id: ^owner} = current} <-
+           fetch_subscription_for_renewal_locked(id),
+         true <- paystack_selection_enabled?(current),
+         {:ok, selection} <-
+           PaystackPurchaseBinding.selection_for_owner(owner, input.purchase_intent_id),
+         :ok <-
+           PaymentMethodAuthorityGate.lock_method_for_transaction(
+             :paystack,
+             selection.provider_customer_ref,
+             selection.provider_payment_method_ref
+           ),
+         {:ok, %StoredPaymentMethod{} = method} <- lock_selected_paystack_method(owner, selection) do
+      cond do
+        current.stored_payment_method_id == method.id ->
+          {:ok, no_setup_binding_result(current)}
+
+        current.payment_method_setup_generation != input.expected_generation ->
+          Repo.rollback(
+            Error.new("STALE_RECORD", "Payment method changed. Refresh the subscription.")
+          )
+
+        true ->
+          apply_paystack_selection(current, input, method)
+      end
+    else
+      {:error, :lock_unavailable} ->
+        Repo.rollback(Error.new("STALE_RECORD", "Payment method authority gate unavailable"))
+
+      _ ->
+        Repo.rollback(Error.new("PAYMENT_METHOD_REQUIRED", "Selected card is unavailable"))
+    end
+  end
+
+  defp lock_selected_paystack_method(owner, selection) do
+    StoredPaymentMethod
+    |> Ash.Query.filter(
+      expr(
+        id == ^selection.stored_payment_method_id and user_id == ^owner and
+          provider == :paystack and status == :active and
+          provider_customer_ref == ^selection.provider_customer_ref and
+          provider_payment_method_ref == ^selection.provider_payment_method_ref
+      )
+    )
+    |> Ash.Query.lock("FOR UPDATE")
+    |> Ash.read_one(domain: Subscriptions, authorize?: false, context: %{system?: true})
+  end
+
+  defp apply_paystack_selection(current, input, method) do
+    repair? = retry_repair_authorized?(current, :payment_method)
+
+    attrs =
+      payment_method_reference_attrs(current, method, method, repair?)
+      |> Map.put(:paystack_purchase_intent_id, input.purchase_intent_id)
+
+    case persist_payment_method_reference(current, attrs) do
+      {:ok, updated, notifications} ->
+        {:ok, %{subscription: updated, retry_now?: repair?, notifications: notifications}}
+
+      {:error, reason} ->
+        Repo.rollback(reason)
+    end
   end
 
   @doc """
@@ -2918,15 +3037,22 @@ defmodule Store.Subscriptions.Facade do
          stored_payment_method,
          retry_repair_authorized?
        ) do
-    subscription
-    |> Ash.Changeset.for_update(
-      :set_provider_billing_reference,
+    attrs =
       payment_method_reference_attrs(
         subscription,
         payment_intent,
         stored_payment_method,
         retry_repair_authorized?
-      ),
+      )
+
+    persist_payment_method_reference(subscription, attrs)
+  end
+
+  defp persist_payment_method_reference(subscription, attrs) do
+    subscription
+    |> Ash.Changeset.for_update(
+      :set_provider_billing_reference,
+      attrs,
       context: %{system?: true}
     )
     |> Ash.update(
@@ -6747,6 +6873,7 @@ defmodule Store.Subscriptions.Facade do
       Repo.transaction(fn ->
         with {:ok, locked_subscription} <-
                fetch_subscription_for_renewal_locked(subscription.id),
+             :ok <- ensure_current_failure_binding(subscription, locked_subscription),
              {:ok, locked_attempt} <-
                fetch_renewal_attempt_for_failure_settlement(attempt.id, subscription.id),
              {:ok, settlement} <-
@@ -6773,6 +6900,12 @@ defmodule Store.Subscriptions.Facade do
         {:error, settlement_error}
     end
   end
+
+  defp ensure_current_failure_binding(%Subscription{provider: :paystack} = previous, current)
+       when previous.payment_method_setup_generation != current.payment_method_setup_generation,
+       do: {:error, Error.new("STALE_RECORD", "Payment method changed during renewal")}
+
+  defp ensure_current_failure_binding(_, _), do: :ok
 
   defp settle_locked_renewal_failure(
          %Subscription{} = subscription,
