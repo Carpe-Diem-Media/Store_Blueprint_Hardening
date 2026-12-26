@@ -46,7 +46,13 @@ defmodule Store.Payments.ReplacementRefund do
     with [[original, attempt, transaction, gross, reference]] <- result.rows,
          {:ok, %{order_id: ^original, transaction: ^transaction, gross: ^gross, available: 0}} <-
            LateRefundReservations.verified_charge(intent_id, attempt) do
-      {:ok, %{transaction_id: String.to_integer(transaction), reference: reference, gross: gross}}
+      {:ok,
+       %{
+         original_id: original,
+         transaction_id: String.to_integer(transaction),
+         reference: reference,
+         gross: gross
+       }}
     else
       _ -> denied()
     end

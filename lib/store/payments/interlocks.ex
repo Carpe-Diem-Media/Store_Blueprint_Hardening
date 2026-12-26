@@ -726,7 +726,7 @@ defmodule Store.Payments.Interlocks do
             )
 
           :ok =
-            Store.Orders.notify_order_state_change(
+            Store.Orders.notify_late_checkout_change(
               payment_intent.order_id,
               state,
               :payment_under_review

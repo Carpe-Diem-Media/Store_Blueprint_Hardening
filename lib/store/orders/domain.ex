@@ -887,6 +887,28 @@ defmodule Store.Orders do
   defp finalize_pending_provider_setup_sweep_notifications({:error, reason}),
     do: {:error, reason}
 
+  @doc false
+  def notify_late_checkout_change(id, state, reason) do
+    :ok = notify_order_state_change(id, state, reason)
+
+    # Each view listens only to its own order. Broadcast no linked identifiers.
+    if state == :cancelled do
+      query =
+        from l in "late_checkout_allocations",
+          join: o in Order,
+          on: o.id == l.replacement_order_id,
+          where: l.order_id == type(^id, Ecto.UUID),
+          select: {o.id, o.state}
+
+      case Repo.one(query) do
+        {replacement_id, current} -> notify_order_state_change(replacement_id, current, reason)
+        nil -> :ok
+      end
+    else
+      :ok
+    end
+  end
+
   @spec notify_order_state_change(String.t(), atom(), atom()) :: :ok
   def notify_order_state_change(order_id, state, reason)
       when is_binary(order_id) and is_atom(state) and is_atom(reason) do

@@ -187,7 +187,7 @@ defmodule Store.Checkout do
           {:ok, PaymentStatus.t()} | {:error, Error.t()}
   def get_payment_status_for_user(actor, checkout_key) when is_binary(checkout_key) do
     with {:ok, %{order: order}} <- checkout_context_for_user(actor, checkout_key) do
-      {:ok, PaymentStatus.from_order(order)}
+      {:ok, PaymentStatus.from_order(order, actor)}
     end
     |> normalize_result()
   end

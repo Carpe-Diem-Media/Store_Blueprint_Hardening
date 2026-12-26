@@ -709,8 +709,10 @@ defmodule Store.Payments.Refunds do
 
   defp after_refund_commit(%Refund{state: :failed}, _), do: :ok
 
-  defp after_refund_commit(%Refund{state: :succeeded} = refund, %{}),
-    do: maybe_enqueue_refund_processed(refund)
+  defp after_refund_commit(%Refund{state: :succeeded} = refund, %{original_id: original_id}) do
+    :ok = Store.Orders.notify_late_checkout_change(original_id, :cancelled, :replacement_refund)
+    maybe_enqueue_refund_processed(refund)
+  end
 
   defp after_refund_commit(%Refund{state: :succeeded} = refund, :ordinary) do
     with :ok <- maybe_mark_order_refunded(refund.order_id, refund.payment_intent_id),

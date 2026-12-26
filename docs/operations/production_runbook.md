@@ -206,6 +206,8 @@ Open **Late Payment Review** from Account or go to `/admin/late-checkouts`. Admi
 
 Before deployment, set `STORE_COMMS_SUPPORT_EMAIL` to a monitored support mailbox and verify the contact link. The local and example defaults are placeholders. Checkout and order detail show the original reference and support address. A verified charge prompts the customer to avoid paying again. A cancellation alone prompts them to contact support if charged or unsure.
 
+For a linked replacement, ask the customer to sign in with the account that placed the original order. The original stays cancelled. Its detail and checkout link to the replacement, which links back by order reference. A cart token alone cannot show these links. The replacement uses the original payment and requires no new checkout. Check the replacement timeline for shipment information. Read refunds on that order separately from any additional payments still under review on the original.
+
 For exact transaction identification use the authorized Store console with the authenticated staff actor. No provider access is needed.
 
 ```elixir

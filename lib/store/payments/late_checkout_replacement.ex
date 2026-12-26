@@ -96,7 +96,7 @@ defmodule Store.Payments.LateCheckoutReplacement do
          audit = allocate!(actor_id, input, charge, application),
          result = %{applied?: true, order: paid, payment_intent: %{id: charge.intent_id}},
          :ok <- PaidHandoffs.record_for_system(result, :none) do
-      {result, variants, applied ++ marked ++ audit}
+      {result, charge.order_id, variants, applied ++ marked ++ audit}
     else
       {:ok, true} ->
         Repo.rollback(Error.new("VALIDATION_ERROR", "Digital purchases cannot be replaced"))
@@ -165,7 +165,7 @@ defmodule Store.Payments.LateCheckoutReplacement do
 
   defp after_commit({:replay, id}), do: {:ok, %{order_id: id, replayed?: true}}
 
-  defp after_commit({result, variants, notifications}) do
+  defp after_commit({result, original_id, variants, notifications}) do
     id = result.order.id
     :ok = Orders.invalidate_inventory_availability_for_variants(variants)
 
@@ -174,6 +174,7 @@ defmodule Store.Payments.LateCheckoutReplacement do
         context: %{flow: :late_checkout_replacement, order_id: id}
       )
 
+    :ok = Orders.notify_order_state_change(original_id, :cancelled, :replacement_created)
     :ok = Orders.notify_order_state_change(id, :paid, :payment_succeeded)
     :ok = PaidHandoffs.dispatch_after_commit(result)
     {:ok, %{order_id: id, replayed?: false}}

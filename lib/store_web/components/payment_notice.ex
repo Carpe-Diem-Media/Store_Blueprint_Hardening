@@ -21,6 +21,42 @@ defmodule StoreWeb.PaymentNotice do
       <h2 class="text-base font-semibold">
         {heading(@status.notice)}
       </h2>
+      <div :if={@status.linked_order_ref} class="space-y-2">
+        <p :if={@status.notice == :replaced}>
+          This order remains cancelled. We applied your original payment to a replacement order.
+        </p>
+        <p :if={@status.notice == :replacement}>
+          This replacement uses the payment from your cancelled original order.
+        </p>
+        <p>There was no new charge for the replacement. <strong>Do not pay again.</strong></p>
+        <.link
+          id="linked-order"
+          navigate={~p"/account/orders/#{@status.linked_order_ref}"}
+          class="inline-flex min-h-11 items-center rounded font-semibold underline underline-offset-4 hover:decoration-2 focus-visible:outline-2 focus-visible:outline-offset-4"
+        >
+          {if @status.notice == :replaced, do: "View replacement order", else: "View original order"}
+          {@status.linked_order_ref}
+        </.link>
+        <p :if={@status.replacement_refund == :partial}>
+          We’ve refunded part of the replacement order payment.
+        </p>
+        <p :if={@status.replacement_refund == :full}>
+          We’ve refunded the replacement order payment in full.
+        </p>
+        <p :if={@status.other_payments == :review}>
+          Our team is reviewing additional payments for the original order.
+        </p>
+        <p :if={@status.other_payments == :late_partial_refund}>
+          We’ve refunded part of the additional payments. Our team is reviewing the remaining balance.
+        </p>
+        <p :if={@status.other_payments == :late_full_refund}>
+          We’ve refunded all additional payments for the original order.
+        </p>
+      </div>
+      <p :if={@status.notice == :received}>
+        This order was cancelled. We received your payment. <strong>Do not pay again.</strong>
+        Sign in to the account that placed the order for details.
+      </p>
       <p :if={@status.notice == :review}>
         We received your payment. Our team is reviewing it. <strong>Do not pay again.</strong>
       </p>
@@ -51,6 +87,9 @@ defmodule StoreWeb.PaymentNotice do
     """
   end
 
+  defp heading(:replaced), do: "Replacement order created"
+  defp heading(:replacement), do: "Replacement order"
+  defp heading(:received), do: "Payment received"
   defp heading(:review), do: "Payment under review"
   defp heading(:late_partial_refund), do: "Partial refund processed"
   defp heading(:late_full_refund), do: "Refunded in full"
