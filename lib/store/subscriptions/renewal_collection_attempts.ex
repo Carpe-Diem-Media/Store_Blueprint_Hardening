@@ -37,6 +37,7 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
   alias Store.Subscriptions.{
     RenewalAttempt,
     RenewalCollectionAttempt,
+    ReplacementStarts,
     Subscription
   }
 
@@ -1561,9 +1562,10 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
     SET payment_intent_id = COALESCE($3::uuid, payment_intent_id),
         paystack_purchase_intent_id = COALESCE($6::text::uuid, (
           SELECT b.payment_intent_id FROM payment_applications a
+          JOIN payment_intents i ON i.id=a.payment_intent_id AND i.order_id=a.order_id
           JOIN paystack_purchase_bindings b ON b.payment_intent_id = a.payment_intent_id
           WHERE a.order_id = $7::text::uuid AND a.application_key = 'paid_apply:order:' || a.order_id::text
-        )),
+        ), (SELECT payment_intent_id FROM late_checkout_allocations WHERE replacement_order_id=$7::text::uuid)),
         dispatch_state = 'may_have_been_reached',
         updated_at = clock_timestamp()
     WHERE id = $1::uuid
@@ -1577,7 +1579,11 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
         ($4 = 'past_due' AND $5::timestamptz IS NOT NULL
           AND clock_timestamp() < $5::timestamptz)
       )
-    RETURNING id, updated_at AT TIME ZONE 'UTC', paystack_purchase_intent_id::text
+    RETURNING id, updated_at AT TIME ZONE 'UTC', paystack_purchase_intent_id::text,
+      EXISTS (SELECT 1 FROM late_checkout_allocations WHERE replacement_order_id=$7::text::uuid)
+      OR EXISTS (SELECT 1 FROM payment_applications a JOIN payment_intents i ON i.id=a.payment_intent_id
+                 WHERE a.order_id=$7::text::uuid AND i.order_id<>a.order_id
+                   AND a.application_key='paid_apply:order:' || a.order_id::text)
     """
 
     params = [
@@ -1591,7 +1597,10 @@ defmodule Store.Subscriptions.RenewalCollectionAttempts do
     ]
 
     case Repo.query(query, params) do
-      {:ok, %{rows: [[_id, updated_at, purchase_id]]}} ->
+      {:ok, %{rows: [[_id, updated_at, purchase_id, replacement?]]}} ->
+        if replacement?,
+          do: ReplacementStarts.freeze_renewal!(subscription, collection.id)
+
         {:ok,
          %{
            collection

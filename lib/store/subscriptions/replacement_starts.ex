@@ -1,8 +1,10 @@
 defmodule Store.Subscriptions.ReplacementStarts do
-  @moduledoc "Durable first-period activation for allocated late subscription lines."
+  @moduledoc "Activation and renewal evidence for allocated late subscription lines."
   alias Store.Payments.{LateRefundReservations, LateSubscriptionBinding, PaymentIntent}
+  alias Store.Payments.Providers.Paystack
   alias Store.Repo
   alias Store.Subscriptions.MembershipAdmission
+  alias Store.Support.Errors.Error
 
   # An interrupted batch becomes eligible again. Moving its sort key also
   # prevents a repeatedly failing line from monopolizing the first page.
@@ -47,7 +49,7 @@ defmodule Store.Subscriptions.ReplacementStarts do
     with {:ok, intent_id} <- LateRefundReservations.lock_charge(attempt),
          {:ok, %{available: 0} = charge} <-
            LateRefundReservations.verified_charge(intent_id, attempt),
-         [[order, line, owner, binding, start]] <- evidence(id, charge),
+         [[order, line, owner, binding, start]] <- evidence(id, charge, :activation),
          :ok <- MembershipAdmission.lock_owner(owner),
          {:ok, customer, method} <-
            LateSubscriptionBinding.activation_method_locked(owner, charge, binding),
@@ -59,7 +61,73 @@ defmodule Store.Subscriptions.ReplacementStarts do
     end
   end
 
-  defp evidence(id, charge) do
+  # The collection and subscription are already locked. Bind the paid line
+  # independently of the card selected for this particular collection.
+  def freeze_renewal!(subscription, collection_id) do
+    %{source_order_id: order, source_order_line_item_id: line, user_id: owner} = subscription
+
+    with true <- Paystack.renewal_dispatch_enabled?(),
+         [[id, attempt, intent, start]] <- activated_source(subscription.id, collection_id),
+         {:ok, %{available: 0} = charge} <-
+           LateRefundReservations.verified_charge(intent, attempt),
+         [[^order, ^line, ^owner, binding, ^start]] <- evidence(id, charge, :renewal),
+         {:ok, _} <- LateSubscriptionBinding.authorization_locked(owner, charge, binding),
+         %{num_rows: 1} <-
+           Repo.query!(
+             """
+             INSERT INTO late_renewal_claims (collection_id,start_id,binding_id,transaction_id)
+             SELECT k.id,$2::text::uuid,$3::text::uuid,$4
+             FROM renewal_collection_attempts k JOIN renewal_attempts r ON r.id=k.renewal_attempt_id
+             WHERE k.id=$1::text::uuid AND r.period_start_at<=timezone('utc',clock_timestamp())
+               AND r.period_end_at>timezone('utc',clock_timestamp())
+             """,
+             [collection_id, id, binding, charge.transaction]
+           ) do
+      :ok
+    else
+      _ ->
+        Repo.rollback(
+          Error.new(
+            "PAYMENT_EVENT_UNVERIFIED",
+            "Replacement renewal evidence unavailable"
+          )
+        )
+    end
+  end
+
+  defp activated_source(subscription_id, collection_id) do
+    Repo.query!(
+      """
+      SELECT s.id::text,a.payment_attempt_id::text,a.payment_intent_id::text,s.starts_at
+      FROM subscriptions u
+      JOIN composition_snapshots x ON x.subscription_id=u.id AND x.source_version=1
+        AND x.user_id=u.user_id AND x.order_id=u.source_order_id
+        AND x.source_order_line_item_id=u.source_order_line_item_id AND x.period_start_at=u.started_at
+      JOIN late_subscription_starts s ON s.replacement_line_id=x.source_order_line_item_id
+        AND s.starts_at=x.period_start_at AND s.activated_at IS NOT NULL AND s.review_reason IS NULL
+      JOIN late_checkout_allocations a ON a.id=s.allocation_id AND a.replacement_order_id=x.order_id
+        AND a.payment_application_id=x.payment_application_id AND a.payment_intent_id=x.payment_intent_id
+        AND a.amount_minor=x.payment_amount_minor
+      JOIN late_subscription_consents c ON c.id=s.consent_id AND c.plan_revision_id=x.plan_revision_id
+        AND c.quantity=x.quantity AND c.unit_amount_minor=x.renewal_amount_minor AND c.currency=x.currency
+      JOIN plan_revisions p ON p.id=c.plan_revision_id AND p.term_mode='until_canceled'
+      JOIN renewal_attempts r ON r.subscription_id=u.id AND r.plan_revision_id=c.plan_revision_id
+        AND r.quantity=c.quantity AND r.amount_minor=c.unit_amount_minor AND r.currency=c.currency
+      JOIN renewal_collection_attempts k ON k.renewal_attempt_id=r.id
+        AND k.paystack_purchase_intent_id=COALESCE(u.paystack_purchase_intent_id,a.payment_intent_id)
+      WHERE u.id=$1::text::uuid AND k.id=$2::text::uuid AND u.current_plan_revision_id=c.plan_revision_id
+        AND u.billing_mode='merchant_managed' AND u.provider='paystack'
+        AND u.quantity=c.quantity AND u.renewal_amount_minor=c.unit_amount_minor AND u.renewal_currency=c.currency
+      """,
+      [subscription_id, collection_id]
+    ).rows
+  end
+
+  # Activation takes the order lock before method authority. A claim already
+  # owns the method lock, so read the historical sale without reversing that order.
+  defp evidence(id, charge, purpose) do
+    lock = if purpose == :activation, do: "FOR UPDATE OF o", else: ""
+
     Repo.query!(
       """
       SELECT o.id::text,n.id::text,o.user_id::text,c.binding_id::text,s.starts_at
@@ -88,7 +156,7 @@ defmodule Store.Subscriptions.ReplacementStarts do
         AND n.subscription_interval_unit_snapshot=c.interval_unit AND l.subscription_interval_unit_snapshot=c.interval_unit
         AND n.subscription_interval_count_snapshot=c.interval_count AND l.subscription_interval_count_snapshot=c.interval_count
         AND r.interval_unit=c.interval_unit AND r.interval_count=c.interval_count AND r.billing_timezone=c.billing_timezone
-      FOR UPDATE OF o
+      #{lock}
       """,
       [id, charge.order_id, charge.intent_id, charge.transaction, charge.gross]
     ).rows

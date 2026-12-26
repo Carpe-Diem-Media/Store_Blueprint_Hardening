@@ -128,7 +128,15 @@ Calculate the first period from the agreed UTC instant using the purchased revis
 
 When a fixed term ends within or exactly at the funded period boundary, persist the terminal boundary on the active subscription in the activation transaction. The ordinary scheduled cancellation worker closes the row at that instant, establishes the non-effective access effect and releases the tier. No customer can rescind the purchased term end. Replaying the worker cannot close the same row twice.
 
-Leave `next_renewal_at` unset until separate replacement renewal authority exists. This temporary restriction prevents automatic renewal and catch-up collection. Keep the paid boundary on the subscription and grant. Ordinary activation still requires a succeeded intent on the paid order.
+Leave `next_renewal_at` unset. Do not backfill a due date. Keep the paid boundary on the subscription and grant. Ordinary activation still requires a succeeded intent on the paid order.
+
+### Replacement renewal claim evidence
+
+Only an explicitly enabled Test Mode collection for an unchanged, until-canceled contract can use the [replacement allocation](checkout_interlocks.md#47-subscription-only-replacement-allocation). The database clock must fall within the renewal period, including the start and excluding the end. Reject an early claim or an elapsed period even if a stale due date says otherwise. Keep fixed terms and contract changes out of this path pending separate scheduling support.
+
+Under the ordinary collection, subscription and active method locks, verify the activated line against the initial composition, paid application, allocation, certified late transaction, encrypted payer and authorization, owner, current consent and purchased revision. Match unit amount, quantity, currency, cadence, billing zone and agreed start. Record the start, binding and original transaction in an immutable `late_renewal_claims` row unique to the collection. An absent or conflicting proof rolls back the entire claim.
+
+By default, only the allocated transaction supplies the authorization. A different verified paid purchase explicitly selected by the same owner supplies the collection credential instead. Preserve the original allocation proof in both cases. The ordinary frozen purchase intent and renewal intent record the chosen source and method. A committed claim permits at most one submission. Recovery verifies its reference without reopening either credential or checking today's card.
 
 ## 5) Access policy (what happens to access/benefits)
 

@@ -35,6 +35,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Shipping.Inputs.QuoteRequest
   alias Store.Shipping.{ShippingMethod, ShippingRateRule, ShippingZone}
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+  alias Store.Subscriptions.Inputs.SelectPaystackCardInput
 
   alias Store.Subscriptions.{
     MembershipAdmission,
@@ -2314,7 +2315,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   defp late_subscription_case(context) do
-    {user, checkout, plan} = subscription_checkout!(context[:extra_line], context[:fixed_term])
+    terms =
+      cond do
+        context[:fixed_term] ->
+          %{term_mode: :fixed_end_at, term_end_at: DateTime.add(DateTime.utc_now(), 3 * 86_400)}
+
+        context[:replacement_renewal] ->
+          %{interval_unit: :day}
+
+        true ->
+          %{}
+      end
+
+    {user, checkout, plan} = subscription_checkout!(context[:extra_line], terms)
     Application.put_env(:store, :paystack_subscription_test_mode, true)
     Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
     interrupted = interrupted_checkout!({user, checkout})
@@ -2929,6 +2942,170 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       refute Repo.get_by(StoredPaymentMethod, user_id: ctx.input.user_id)
     end
 
+    @tag replacement_renewal: true
+    test "a claim pins only the allocated charge across an ambiguous response and replay", ctx do
+      configure_paystack!(ctx.amount, {:subscription, ctx.email, 831_765, true})
+
+      assert :ok =
+               ProcessWebhookReceiptWorker.perform(
+                 checkout_receipt_job!(ctx.intent.provider_request_reference, ctx.amount, 831_765)
+               )
+
+      second =
+        Enum.find(
+          reviews(review_staff!(), ctx.checkout),
+          &(&1["provider_transaction_id"] == "831765")
+        )
+
+      assert {:ok, other} =
+               LateSubscriptionBinding.prepare_for_system(%{
+                 ctx.input
+                 | payment_attempt_id: second["payment_attempt_id"]
+               })
+
+      refute other == ctx.allocation.binding_id
+
+      sub = replacement_due!(ctx)
+      args = %{subscription_id: sub.id}
+
+      configure_paystack!(
+        ctx.plan.amount_minor,
+        {:subscription, ctx.email, 831_764, true, "pending"}
+      )
+
+      assert {:error, _} = perform_job(ProcessSubscriptionRenewalWorker, args)
+
+      assert_receive {:renewal_charge,
+                      %{
+                        "reference" => reference,
+                        "authorization_code" => "AUTH_purchase",
+                        "amount" => amount,
+                        "email" => email
+                      }}
+
+      assert amount == ctx.plan.amount_minor
+      assert email == ctx.email
+      assert_receive {:renewal_verified, ^reference}
+      assert [[binding, "831763", purchase]] = replacement_claims(sub)
+      assert binding == ctx.allocation.binding_id
+      assert purchase == ctx.intent.id
+      revoke_replacement_card!(sub)
+      configure_paystack!(ctx.plan.amount_minor, {:subscription, ctx.email})
+      assert :ok = perform_job(ProcessSubscriptionRenewalWorker, args)
+      assert_receive {:renewal_verified, ^reference}
+      renewed = Repo.get!(Subscription, sub.id)
+      assert renewed.current_period_start_at == sub.current_period_end_at
+      assert :ok = perform_job(ProcessSubscriptionRenewalWorker, args)
+
+      assert Repo.get!(Subscription, sub.id).current_period_end_at ==
+               renewed.current_period_end_at
+
+      assert [[^binding, "831763", ^purchase]] = replacement_claims(sub)
+      refute_received {:renewal_charge, _}
+    end
+
+    @tag replacement_renewal: true
+    test "a separately selected paid card changes only the collection source", ctx do
+      {variant, plan} = subscription_offer!()
+      [[old | _]] = replacement_lines(ctx.checkout.order_id)
+      assert {:ok, _} = CartsFacade.remove_item_for_user(ctx.user, Ash.UUIDv7.generate(), old)
+      {_, draft} = start_paystack_checkout!(variant.id, plan.id, [], ctx.user)
+      {_, checkout} = finalize_started_checkout!(ctx.user, draft)
+      configure_paystack!(checkout.grand_total_minor, {:subscription, ctx.email, 831_765, true})
+      {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+
+      assert {:ok, result} =
+               Payments.create_intent_for_order(ctx.user, checkout.checkout_key, input)
+
+      assert {:ok, verified} =
+               PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+                 payment_intent_id: result.payment_intent_id
+               })
+
+      assert {:ok, _} = PaymentsFacade.apply_observed_payment_outcome_for_system(verified)
+
+      assert :ok =
+               perform_job(EnsureSubscriptionsForPaidOrderWorker, %{order_id: checkout.order_id})
+
+      sub = replacement_due!(ctx)
+
+      {:ok, selection} =
+        SelectPaystackCardInput.new(%{
+          purchase_intent_id: result.payment_intent_id,
+          expected_generation: sub.payment_method_setup_generation
+        })
+
+      assert {:ok, selected} =
+               SubscriptionsFacade.select_paystack_card_for_user(ctx.user, sub.id, selection)
+
+      refute selected.stored_payment_method_id == sub.stored_payment_method_id
+      revoke_replacement_card!(sub)
+      configure_paystack!(ctx.plan.amount_minor, {:subscription, ctx.email, 831_766, true})
+      assert :ok = perform_job(ProcessSubscriptionRenewalWorker, %{subscription_id: sub.id})
+      assert_receive {:renewal_charge, %{"authorization_code" => "AUTH_other"}}
+      assert [[binding, "831763", purchase]] = replacement_claims(sub)
+      assert binding == ctx.allocation.binding_id
+      assert purchase == result.payment_intent_id
+    end
+
+    for {timing, offset} <- [early: 3600, elapsed: -90_000] do
+      @tag replacement_renewal: true
+      test "the claim rejects an #{timing} replacement period even with a stale due date", ctx do
+        {order, [id]} = scheduled_replacement!(ctx)
+        move_start!(id, -3600)
+        assert {:ok, :applied} = activate_start(id)
+        sub = Repo.get_by!(Subscription, source_order_id: order)
+        configure_paystack!(ctx.plan.amount_minor, {:subscription, ctx.email})
+        Application.put_env(:store, :paystack_renewal_test_mode, true)
+        boundary = DateTime.add(DateTime.utc_now(), unquote(offset))
+
+        Repo.query!(
+          """
+          UPDATE subscriptions SET current_period_end_at=$2::timestamp,
+            current_period_start_at=$2::timestamp-interval '1 day',next_renewal_at=now()-interval '1 second'
+          WHERE id=$1::text::uuid
+          """,
+          [sub.id, DateTime.to_naive(boundary)]
+        )
+
+        assert {:error, %{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+                 perform_job(ProcessSubscriptionRenewalWorker, %{subscription_id: sub.id})
+
+        assert [] == replacement_claims(sub)
+        refute_received {:renewal_charge, _}
+      end
+    end
+
+    @tag replacement_renewal: true
+    test "a conflicting binding rolls back the claim instead of falling back to the intent",
+         ctx do
+      sub = replacement_due!(ctx)
+
+      Repo.query!(
+        "UPDATE late_subscription_bindings SET transaction_id='831765' WHERE id=$1::text::uuid",
+        [ctx.allocation.binding_id]
+      )
+
+      assert {:error, _} =
+               perform_job(ProcessSubscriptionRenewalWorker, %{subscription_id: sub.id})
+
+      assert [] == replacement_claims(sub)
+
+      Repo.query!(
+        "UPDATE late_subscription_bindings SET transaction_id='831763' WHERE id=$1::text::uuid",
+        [ctx.allocation.binding_id]
+      )
+
+      revoke_replacement_card!(sub)
+
+      assert {:error, _} =
+               perform_job(ProcessSubscriptionRenewalWorker, %{subscription_id: sub.id})
+
+      assert [] == replacement_claims(sub)
+      refute_received {:renewal_charge, _}
+      assert Repo.get!(Subscription, sub.id).current_period_end_at == sub.current_period_end_at
+    end
+
     test "a revoked prepared method remains revoked at activation", ctx do
       {order, [id]} = scheduled_replacement!(ctx)
       move_start!(id, -60)
@@ -3263,6 +3440,44 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     if choice == :implicit, do: assert([%{subscription_plan_id: nil}] = cart.items)
     {:ok, input} = CheckoutStartInput.new(%{})
     {token, input}
+  end
+
+  defp revoke_replacement_card!(sub) do
+    Repo.get!(StoredPaymentMethod, sub.stored_payment_method_id)
+    |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+  end
+
+  defp replacement_due!(ctx) do
+    {order, [id]} = scheduled_replacement!(ctx)
+    move_start!(id, -86_400 + 4)
+    assert {:ok, :applied} = activate_start(id)
+    sub = Repo.get_by!(Subscription, source_order_id: order)
+    assert is_nil(sub.next_renewal_at)
+    configure_paystack!(ctx.plan.amount_minor, {:subscription, ctx.email})
+    Application.put_env(:store, :paystack_renewal_test_mode, true)
+
+    # Scheduling stays disabled in production. Seed only this sandbox occurrence.
+    Repo.query!(
+      "UPDATE subscriptions SET next_renewal_at=current_period_end_at WHERE id=$1::text::uuid",
+      [sub.id]
+    )
+
+    wait = DateTime.diff(sub.current_period_end_at, DateTime.utc_now(), :millisecond)
+    assert wait < 5000
+    Process.sleep(max(0, wait + 2))
+    sub
+  end
+
+  defp replacement_claims(sub) do
+    Repo.query!(
+      """
+      SELECT l.binding_id::text,l.transaction_id,k.paystack_purchase_intent_id::text
+      FROM late_renewal_claims l JOIN renewal_collection_attempts k ON k.id=l.collection_id
+      JOIN renewal_attempts r ON r.id=k.renewal_attempt_id WHERE r.subscription_id=$1::text::uuid
+      """,
+      [sub.id]
+    ).rows
   end
 
   defp scheduled_replacement!(ctx) do
@@ -4599,7 +4814,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     refute_received {:paystack_initialized, _}
   end
 
-  defp subscription_checkout!(extra_line \\ nil, fixed_term \\ nil) do
+  defp subscription_checkout!(extra_line \\ nil, terms \\ %{}) do
     flags = Application.get_env(:store, :subscription_features, [])
     key = Application.fetch_env(:store, :paystack_credential_key)
 
@@ -4625,11 +4840,6 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       :subscription_features,
       Keyword.put(flags, :expose_purchase?, true)
     )
-
-    terms =
-      if fixed_term,
-        do: %{term_mode: :fixed_end_at, term_end_at: DateTime.add(DateTime.utc_now(), 3 * 86_400)},
-        else: %{}
 
     {variant, plan} = subscription_offer!(terms)
 
@@ -4658,6 +4868,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     plan =
       Store.SubscriptionsFixtures.create_subscription_plan!(%{
+        interval_unit: Map.get(terms, :interval_unit, :month),
         currency: "ZAR",
         entitlement_kind: :membership_access,
         entitlement_scope_key: "membership:#{Ash.UUIDv7.generate()}"
@@ -4715,8 +4926,12 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   defp start_paystack_checkout!(variant_id, plan_id \\ nil, extra \\ []) do
-    token = Ash.UUIDv7.generate()
     user = TestFixtures.register_user!(email: TestFixtures.unique_email("paystack_payer"))
+    start_paystack_checkout!(variant_id, plan_id, extra, user)
+  end
+
+  defp start_paystack_checkout!(variant_id, plan_id, extra, user) do
+    token = Ash.UUIDv7.generate()
 
     for {variant, plan} <- [{variant_id, plan_id} | extra] do
       attrs = %{"variant_id" => variant, "qty" => 1}
@@ -4820,19 +5035,34 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   defp stub_paystack_verification(conn, reference, amount, {:subscription, email, id, reusable}) do
+    stub_paystack_verification(
+      conn,
+      reference,
+      amount,
+      {:subscription, email, id, reusable, "success"}
+    )
+  end
+
+  defp stub_paystack_verification(
+         conn,
+         reference,
+         amount,
+         {:subscription, email, id, reusable, status}
+       ) do
     paystack_reply(conn, %{
       "id" => id,
       "reference" => reference,
       "domain" => "test",
       "amount" => amount,
       "currency" => "ZAR",
-      "status" => "success",
+      "status" => status,
       "channel" => "card",
       "customer" => %{"customer_code" => "CUS_purchase", "email" => email},
       "authorization" => %{
         "channel" => "card",
         "reusable" => reusable,
-        "authorization_code" => if(id == 831_765, do: "AUTH_other", else: "AUTH_purchase")
+        "authorization_code" =>
+          if(id in [831_765, 831_766], do: "AUTH_other", else: "AUTH_purchase")
       }
     })
   end
