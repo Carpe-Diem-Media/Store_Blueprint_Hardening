@@ -386,7 +386,9 @@ The regression tests use a finalized Store order, PostgreSQL TEST, and controlle
 
 Staff may instead arrange full or partial refunds against the exact unapplied charge, recording the reason and outstanding balance. A partial refund leaves too little for the original total. Do not pool charges or request a top-up. An intact charge can fund one replacement. Review any additional charges separately. Neither fulfillment nor refunds are automatic.
 
-Staff and customer screens, allocation, consent capture and refund execution remain outside this change. Amend the checkout, payment provider, subscription and refund contracts before implementing those operations. Existing paid-order refunds and subscription restrictions still apply. This decision grants no authority to contact Paystack or move funds.
+**Read-only status.** The [staff queue](../operations/production_runbook.md#late-paystack-checkout-review) lists separate verified charges without displaying provider identifiers. Checkout and original order detail tell the customer that staff are reviewing the payment and to avoid paying again. A review notification after commit prompts both views to reread the authorized order. A cancellation without verified evidence offers support without claiming payment. Return and cancel URLs remain read-only.
+
+Allocation, consent capture and refund execution remain outside this change. Amend the checkout, payment provider, subscription and refund contracts before implementing those operations. Existing paid-order refunds and subscription restrictions still apply. This decision grants no authority to contact Paystack or move funds.
 
 Run the checkout and webhook regression tests locally with DevCore TEST. The simulated responses need no Paystack credentials.
 

@@ -12,6 +12,7 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:list_orders_for_user, 2},
         {:list_orders_for_admin, 2},
         {:get_order_for_user, 2},
+        {:get_payment_status_for_user, 2},
         {:get_order_for_admin, 2},
         {:get_order_detail_for_user, 2}
       ]

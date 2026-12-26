@@ -6,14 +6,15 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
   use StoreWeb, :live_view
 
   alias Store.Checkout
-  alias Store.Orders
   alias Store.Payments
   alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Support.Errors.Normalize
   alias Store.Support.Telemetry.RepoStats
+  alias StoreWeb.Live.OrderUpdates
   alias StoreWeb.Live.StaticToLive
   alias StoreWeb.Params.Checkout.{CheckoutFinalizeParams, CheckoutShippingParams}
   alias StoreWeb.Params.Payments.CreateIntentForOrderParams
+  alias StoreWeb.PaymentNotice
 
   @mount_event [:store, :checkout_live, :mount]
 
@@ -27,10 +28,10 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
       |> assign(:cart_token, Map.get(session, "cart_token"))
       |> assign(:checkout_key, nil)
       |> assign(:payment_intent, nil)
+      |> assign(:payment_status, nil)
       |> assign(:purchase_provider, PaymentsFacade.purchase_provider_for_public())
       |> assign(:hydrating?, true)
       |> assign(:resume_state, :loading)
-      |> assign(:order_topic, nil)
       |> assign(:warm_load_ref, nil)
 
     if connected?(socket) do
@@ -50,7 +51,16 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
   @impl true
   def handle_params(%{"checkout_key" => checkout_key}, _uri, socket) do
     started_at = System.monotonic_time()
-    socket = assign(socket, :checkout_key, checkout_key)
+
+    socket =
+      assign(socket,
+        checkout_key: checkout_key,
+        checkout: nil,
+        payment_status: nil,
+        payment_intent: nil,
+        resume_state: :loading,
+        hydrating?: true
+      )
 
     if connected?(socket) do
       ref = make_ref()
@@ -82,86 +92,90 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
      |> push_navigate(to: ~p"/cart")}
   end
 
+  defguardp editable?(action, state)
+            when action == :index and state in [:pending_payment, :pending_provider_setup]
+
   @impl true
+  def handle_event(
+        _event,
+        _params,
+        %{assigns: %{live_action: action, resume_state: state}} = socket
+      )
+      when not editable?(action, state), do: {:noreply, socket}
+
   def handle_event("set_shipping", params, socket) do
-    if return_mode?(socket) or expired_resume?(socket) do
-      {:noreply, socket}
+    actor = checkout_actor(socket)
+
+    with {:ok, input} <- CheckoutShippingParams.input(params),
+         {:ok, checkout} <- Checkout.set_shipping(actor, socket.assigns.checkout_key, input) do
+      {:noreply,
+       socket
+       |> assign(:checkout, checkout)
+       |> put_flash(:info, "Shipping details saved")}
     else
-      actor = checkout_actor(socket)
+      {:error, error} ->
+        {:noreply, put_flash(socket, :error, checkout_error_message(error, :shipping))}
 
-      with {:ok, input} <- CheckoutShippingParams.input(params),
-           {:ok, checkout} <- Checkout.set_shipping(actor, socket.assigns.checkout_key, input) do
-        {:noreply,
-         socket
-         |> assign(:checkout, checkout)
-         |> put_flash(:info, "Shipping details saved")}
-      else
-        {:error, error} ->
-          {:noreply, put_flash(socket, :error, checkout_error_message(error, :shipping))}
-
-        _ ->
-          {:noreply, put_flash(socket, :error, "Unable to save shipping details")}
-      end
+      _ ->
+        {:noreply, put_flash(socket, :error, "Unable to save shipping details")}
     end
   end
 
-  @impl true
   def handle_event("finalize_totals", params, socket) do
-    if return_mode?(socket) or expired_resume?(socket) do
-      {:noreply, socket}
+    actor = checkout_actor(socket)
+
+    billing = Map.take(params, ["billing_country_code", "billing_region_code"])
+
+    with {:ok, input} <- CheckoutFinalizeParams.input(billing),
+         {:ok, checkout} <- Checkout.finalize_totals(actor, socket.assigns.checkout_key, input) do
+      {:noreply,
+       socket
+       |> assign(:checkout, checkout)
+       |> put_flash(:info, "Totals finalized")}
     else
-      actor = checkout_actor(socket)
+      {:error, error} ->
+        {:noreply, put_flash(socket, :error, checkout_error_message(error, :finalize))}
 
-      billing = Map.take(params, ["billing_country_code", "billing_region_code"])
-
-      with {:ok, input} <- CheckoutFinalizeParams.input(billing),
-           {:ok, checkout} <- Checkout.finalize_totals(actor, socket.assigns.checkout_key, input) do
-        {:noreply,
-         socket
-         |> assign(:checkout, checkout)
-         |> put_flash(:info, "Totals finalized")}
-      else
-        {:error, error} ->
-          {:noreply, put_flash(socket, :error, checkout_error_message(error, :finalize))}
-
-        _ ->
-          {:noreply, put_flash(socket, :error, "Unable to finalize totals")}
-      end
+      _ ->
+        {:noreply, put_flash(socket, :error, "Unable to finalize totals")}
     end
   end
 
-  @impl true
   def handle_event("create_payment_intent", _params, socket) do
-    if return_mode?(socket) or expired_resume?(socket) do
-      {:noreply, socket}
-    else
-      actor = checkout_actor(socket)
+    actor = checkout_actor(socket)
 
-      with provider when not is_nil(provider) <-
-             PaymentsFacade.purchase_provider_for_public(),
-           {:ok, input} <- CreateIntentForOrderParams.input(%{provider: provider}),
-           {:ok, intent} <-
-             Payments.create_intent_for_order(actor, socket.assigns.checkout_key, input),
-           {:ok, checkout} <- Checkout.get_checkout_for_user(actor, socket.assigns.checkout_key) do
-        socket =
-          socket
-          |> assign(:payment_intent, intent)
-          |> assign(:checkout, checkout)
+    with provider when not is_nil(provider) <-
+           PaymentsFacade.purchase_provider_for_public(),
+         {:ok, input} <- CreateIntentForOrderParams.input(%{provider: provider}),
+         {:ok, intent} <-
+           Payments.create_intent_for_order(actor, socket.assigns.checkout_key, input),
+         {:ok, checkout} <- Checkout.get_checkout_for_user(actor, socket.assigns.checkout_key) do
+      socket =
+        socket
+        |> assign(:payment_intent, intent)
+        |> assign(:checkout, checkout)
+        |> refresh_status()
 
+      if editable?(socket.assigns.live_action, socket.assigns.resume_state) do
         {:noreply, maybe_redirect_to_payment(socket, intent)}
       else
-        nil ->
-          {:noreply,
-           socket
-           |> assign(:purchase_provider, nil)
-           |> put_flash(:error, "Payment is currently unavailable.")}
-
-        {:error, error} ->
-          {:noreply, put_flash(socket, :error, checkout_error_message(error, :payment_intent))}
-
-        _ ->
-          {:noreply, put_flash(socket, :error, "Unable to create payment intent")}
+        {:noreply, socket}
       end
+    else
+      nil ->
+        {:noreply,
+         socket
+         |> assign(:purchase_provider, nil)
+         |> put_flash(:error, "Payment is currently unavailable.")}
+
+      {:error, error} ->
+        {:noreply,
+         socket
+         |> put_flash(:error, checkout_error_message(error, :payment_intent))
+         |> refresh_status()}
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Unable to create payment intent")}
     end
   end
 
@@ -180,8 +194,8 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
               socket
               |> assign(:checkout, checkout)
               |> assign(:hydrating?, false)
-              |> assign(:resume_state, resume_state_for_checkout(checkout))
-              |> subscribe_order_topic(checkout.order_id)
+              |> OrderUpdates.subscribe(checkout.order_id)
+              |> refresh_status()
 
             {socket, :ok}
 
@@ -201,42 +215,19 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
   end
 
   def handle_info(
-        {:order_state_changed, order_id, :paid, _reason, _occurred_at},
-        %{assigns: %{checkout: %{order_id: order_id, checkout_key: checkout_key}}} = socket
+        {:order_state_changed, order_id, _, _, _},
+        %{assigns: %{checkout: %{order_id: order_id, checkout_key: key}}} = socket
       ) do
-    {:noreply,
-     socket
-     |> assign(:resume_state, :ready)
-     |> put_flash(:info, "Payment completed. Showing the latest order state.")
-     |> push_navigate(to: ~p"/checkout/return?checkout_key=#{checkout_key}")}
-  end
+    socket = refresh_status(socket)
 
-  def handle_info(
-        {:order_state_changed, order_id, :pending_provider_setup, _reason, _occurred_at},
-        %{assigns: %{checkout: %{order_id: order_id}}} = socket
-      ) do
-    {:noreply, assign(socket, :resume_state, :pending_provider_setup)}
-  end
-
-  def handle_info(
-        {:order_state_changed, order_id, :pending_payment, _reason, _occurred_at},
-        %{assigns: %{checkout: %{order_id: order_id}}} = socket
-      ) do
-    {:noreply, assign(socket, :resume_state, :ready)}
-  end
-
-  def handle_info(
-        {:order_state_changed, order_id, :cancelled, :pending_provider_setup_expired,
-         _occurred_at},
-        %{assigns: %{checkout: %{order_id: order_id}}} = socket
-      ) do
-    {:noreply,
-     socket
-     |> assign(:resume_state, :expired_restart_required)
-     |> put_flash(
-       :error,
-       "This checkout expired while waiting for payment setup. Please restart checkout."
-     )}
+    if socket.assigns.resume_state == :paid and socket.assigns.live_action == :index do
+      {:noreply,
+       socket
+       |> put_flash(:info, "Payment completed. Showing the latest order state.")
+       |> push_navigate(to: ~p"/checkout/return?checkout_key=#{key}")}
+    else
+      {:noreply, socket}
+    end
   end
 
   def handle_info(_message, socket), do: {:noreply, socket}
@@ -248,33 +239,35 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
       <section id="checkout-live" class="space-y-6">
         <header class="space-y-2">
           <h1 class="text-2xl font-semibold">Checkout</h1>
-          <p :if={@checkout && @checkout.shipping_required?} class="text-sm text-base-content/70">
+          <p
+            :if={@checkout && @checkout.shipping_required? && editable?(@live_action, @resume_state)}
+            class="text-sm text-base-content/70"
+          >
             Review shipping, finalize totals, then continue to payment.
           </p>
         </header>
 
         <div
-          :if={@live_action in [:return, :cancel]}
+          :if={
+            @live_action in [:return, :cancel] && @payment_status && is_nil(@payment_status.notice)
+          }
           class="rounded-xl border border-base-300 bg-base-200/50 p-4 text-sm"
         >
           <p :if={@live_action == :return} class="font-semibold">
             Payment return received. This page is read-only and reflects the latest order state.
           </p>
           <p :if={@live_action == :cancel} class="font-semibold">
-            Payment was canceled. This page is read-only and no payment state was applied from URL params.
+            You returned from payment. This page is read-only.
           </p>
         </div>
 
-        <div
-          :if={@resume_state == :expired_restart_required}
-          class="rounded-xl border border-warning bg-warning/10 p-4 text-sm"
-        >
-          <p class="font-semibold">
-            This checkout expired before payment setup completed.
-          </p>
+        <PaymentNotice.notice :if={@payment_status} status={@payment_status} />
+
+        <div :if={@resume_state == :expired and @live_action == :index} class="space-y-2 text-sm">
+          <p>Only restart if you know you were not charged.</p>
           <.link
             navigate={~p"/cart"}
-            class="mt-3 inline-flex rounded-lg border border-base-content/30 px-3 py-2 text-sm font-medium hover:bg-base-300"
+            class="inline-flex min-h-11 items-center rounded-lg border border-base-content/30 px-3 py-2 font-medium hover:bg-base-300 focus-visible:outline-2 active:opacity-80"
           >
             Restart Checkout
           </.link>
@@ -301,7 +294,11 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
           >
             <h2 class="text-base font-semibold">Shipping</h2>
 
-            <form :if={@live_action == :index} phx-submit="set_shipping" class="grid gap-3">
+            <form
+              :if={editable?(@live_action, @resume_state)}
+              phx-submit="set_shipping"
+              class="grid gap-3"
+            >
               <input
                 name="recipient_name"
                 value={@checkout.shipping_recipient_name || ""}
@@ -405,7 +402,7 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
               <.button id="save-shipping" type="submit">Save Shipping</.button>
             </form>
 
-            <div :if={@live_action != :index} class="space-y-1 text-sm">
+            <div :if={!editable?(@live_action, @resume_state)} class="space-y-1 text-sm">
               <p>{@checkout.shipping_recipient_name || "Recipient pending"}</p>
               <p>{@checkout.shipping_address_line1 || "Address pending"}</p>
               <p>{@checkout.shipping_city || "City pending"}</p>
@@ -418,7 +415,7 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
           >
             <h2 class="text-base font-semibold">Billing location</h2>
             <form
-              :if={@live_action == :index && !@checkout.totals_finalized?}
+              :if={editable?(@live_action, @resume_state) && !@checkout.totals_finalized?}
               id="digital-billing"
               phx-submit="finalize_totals"
               class="grid gap-3"
@@ -497,7 +494,7 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
               </div>
             </div>
 
-            <div :if={@live_action == :index} class="space-y-2">
+            <div :if={editable?(@live_action, @resume_state)} class="space-y-2">
               <.button
                 :if={@checkout.shipping_required?}
                 id="finalize-totals"
@@ -511,10 +508,7 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
                 id="pay-now"
                 phx-click="create_payment_intent"
                 class="w-full"
-                disabled={
-                  is_nil(@purchase_provider) or !@checkout.totals_finalized? or
-                    @resume_state == :expired_restart_required
-                }
+                disabled={is_nil(@purchase_provider) or !@checkout.totals_finalized?}
               >
                 {payment_button_label(@resume_state)}
               </.button>
@@ -529,7 +523,10 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
             </div>
 
             <.link
-              :if={@live_action in [:return, :cancel]}
+              :if={
+                @live_action in [:return, :cancel] && @payment_status &&
+                  is_nil(@payment_status.notice)
+              }
               navigate={~p"/checkout?checkout_key=#{@checkout.checkout_key}"}
               class="inline-flex rounded-lg border border-base-content/30 px-3 py-2 text-sm font-medium hover:bg-base-300"
             >
@@ -573,27 +570,25 @@ defmodule StoreWeb.CheckoutLive.Placeholder do
     end
   end
 
-  defp return_mode?(socket) do
-    socket.assigns.live_action in [:return, :cancel]
-  end
+  # PubSub is an invalidation hint. Never let a delayed message authorize payment.
+  defp refresh_status(socket) do
+    case Checkout.get_payment_status_for_user(checkout_actor(socket), socket.assigns.checkout_key) do
+      {:ok, status} ->
+        socket =
+          assign(socket, payment_status: status, resume_state: status.notice || status.state)
 
-  defp expired_resume?(socket), do: socket.assigns.resume_state == :expired_restart_required
+        if status.notice do
+          socket |> clear_flash() |> assign(:payment_intent, nil)
+        else
+          socket
+        end
 
-  defp resume_state_for_checkout(%{state: :pending_provider_setup}), do: :pending_provider_setup
-  defp resume_state_for_checkout(%{state: :cancelled}), do: :expired_restart_required
-  defp resume_state_for_checkout(_checkout), do: :ready
-
-  defp subscribe_order_topic(socket, order_id) when is_binary(order_id) do
-    topic = Orders.order_topic(order_id)
-
-    if connected?(socket) and socket.assigns.order_topic != topic do
-      Phoenix.PubSub.subscribe(Store.PubSub, topic)
+      {:error, _} ->
+        socket
+        |> assign(checkout: nil, resume_state: :loading, payment_status: nil)
+        |> not_found_socket()
     end
-
-    assign(socket, :order_topic, topic)
   end
-
-  defp subscribe_order_topic(socket, _order_id), do: socket
 
   defp payment_button_label(:pending_provider_setup), do: "Resume Payment"
   defp payment_button_label(_resume_state), do: "Continue To Payment"

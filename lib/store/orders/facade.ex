@@ -8,7 +8,7 @@ defmodule Store.Orders.Facade do
 
   alias Store.Fulfillment.Facade, as: FulfillmentFacade
   alias Store.Orders.Order
-  alias Store.Orders.{OrderAdjustment, OrderLineItem}
+  alias Store.Orders.{OrderAdjustment, OrderLineItem, PaymentStatus}
   alias Store.Orders.Queries.{OrderIndexQuery, OrderShowQuery}
   alias Store.Support.Errors.Error
   alias Store.Support.Errors.Normalize
@@ -48,6 +48,14 @@ defmodule Store.Orders.Facade do
     case Ash.read_one(ash_query, domain: Store.Orders, actor: actor) do
       {:ok, order} -> {:ok, order}
       {:error, error} -> {:error, Normalize.normalize(error)}
+    end
+  end
+
+  @spec get_payment_status_for_user(map(), OrderShowQuery.t()) ::
+          {:ok, PaymentStatus.t() | nil} | {:error, term()}
+  def get_payment_status_for_user(actor, %OrderShowQuery{} = query) do
+    with {:ok, %Order{} = order} <- get_order_for_user(actor, query) do
+      {:ok, PaymentStatus.from_order(order)}
     end
   end
 

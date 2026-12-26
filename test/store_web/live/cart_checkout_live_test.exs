@@ -11,9 +11,12 @@ defmodule StoreWeb.CartCheckoutLiveTest do
   alias Store.Carts.Queries.CartLoadQuery
   alias Store.Catalog.InventoryItem
   alias Store.Checkout
-  alias Store.Checkout.Inputs.{CheckoutShippingInput, CheckoutStartInput}
+  alias Store.Checkout.Inputs.{CheckoutFinalizeInput, CheckoutShippingInput, CheckoutStartInput}
   alias Store.Orders
   alias Store.Orders.Order
+  alias Store.Payments
+  alias Store.Payments.Facade, as: PaymentsFacade
+  alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
   alias Store.Payments.PaymentIntent
   alias Store.Pricing.TaxRate
   alias Store.Repo
@@ -357,12 +360,12 @@ defmodule StoreWeb.CartCheckoutLiveTest do
       assert is_integer(measurements.query_count)
       assert metadata.result == :ok
 
-      Phoenix.PubSub.broadcast(
-        Store.PubSub,
-        Orders.order_topic(order.id),
-        {:order_state_changed, order.id, :cancelled, :pending_provider_setup_expired,
-         DateTime.utc_now() |> DateTime.truncate(:microsecond)}
-      )
+      assert {:ok, %{swept_count: 1, order_ids: [id]}} =
+               Orders.sweep_stale_pending_provider_setup(DateTime.add(DateTime.utc_now(), 61),
+                 ttl_seconds: 60
+               )
+
+      assert id == order.id
 
       assert render_until(view, "This checkout expired before payment setup completed.") =~
                "This checkout expired before payment setup completed."
@@ -371,6 +374,232 @@ defmodule StoreWeb.CartCheckoutLiveTest do
     after
       :telemetry.detach(handler)
     end
+  end
+
+  test "ordinary cancellation offers help without claiming payment or expiry", %{conn: conn} do
+    {buyer, checkout, _} = interrupted_payment!()
+
+    Repo.get!(Order, checkout.order_id)
+    |> Ash.Changeset.for_update(:cancel, %{}, context: %{system?: true})
+    |> Ash.update!(domain: Orders, authorize?: false, context: %{system?: true})
+
+    session = conn |> with_cart_token(checkout.token) |> Helpers.store_in_session(buyer)
+
+    for path <- [
+          "/checkout/cancel?checkout_key=#{checkout.checkout_key}&status=success",
+          "/account/orders/#{checkout.order_ref}"
+        ] do
+      {:ok, page, _} = live(session, path)
+      html = render_until(page, "This order was cancelled")
+      assert html =~ "This order was cancelled"
+      assert html =~ "If you were charged"
+      assert html =~ checkout.order_ref
+      refute html =~ "Payment under review"
+      refute html =~ "We received your payment"
+      refute html =~ "expired"
+      refute has_element?(page, "#pay-now")
+    end
+  end
+
+  test "a verified charge after cancellation updates both open views and survives stale events",
+       %{conn: conn} do
+    {buyer, checkout, intent} = interrupted_payment!()
+    session = conn |> with_cart_token(checkout.token) |> Helpers.store_in_session(buyer)
+    path = "/checkout?checkout_key=#{checkout.checkout_key}"
+    order_path = "/account/orders/#{checkout.order_ref}"
+    {:ok, view, _} = live(session, path)
+    {:ok, detail, _} = live(session, order_path)
+    assert render_until(view, "Resume Payment") =~ "Resume Payment"
+
+    assert {:ok, %{swept_count: 1}} =
+             Orders.sweep_stale_pending_provider_setup(DateTime.add(DateTime.utc_now(), 61),
+               ttl_seconds: 60
+             )
+
+    for page <- [view, detail] do
+      html = render_until(page, "If you were charged")
+      assert html =~ "If you were charged"
+      refute html =~ "We received your payment"
+    end
+
+    verify_late!(intent)
+
+    for page <- [view, detail] do
+      assert_review(page, checkout, intent)
+
+      for state <- [:pending_payment, :pending_provider_setup, :cancelled] do
+        send(
+          page.pid,
+          {:order_state_changed, checkout.order_id, state, :pending_provider_setup_expired,
+           DateTime.utc_now()}
+        )
+      end
+
+      assert_review(page, checkout, intent)
+    end
+
+    {:ok, reloaded, html} = live(session, order_path)
+    assert html =~ "Payment under review"
+    assert_review(reloaded, checkout, intent)
+    stranger = TestFixtures.register_user!(email: TestFixtures.unique_email("other_buyer"))
+
+    assert {:ok, nil} =
+             Orders.Facade.get_payment_status_for_user(stranger, %Orders.Queries.OrderShowQuery{
+               id: checkout.order_id
+             })
+
+    assert {:error, _} = Checkout.get_payment_status_for_user(stranger, checkout.checkout_key)
+
+    assert {:error, {:live_redirect, %{to: "/account"}}} =
+             live(
+               conn |> init_test_session(%{}) |> Helpers.store_in_session(stranger),
+               order_path
+             )
+  end
+
+  test "held payments block checkout actions on mount and return and cancel stay read-only", %{
+    conn: conn
+  } do
+    {buyer, checkout, intent} = interrupted_payment!()
+    session = conn |> with_cart_token(checkout.token) |> Helpers.store_in_session(buyer)
+    {:ok, open, _} = live(session, "/checkout?checkout_key=#{checkout.checkout_key}")
+    assert render_until(open, "Resume Payment") =~ "Resume Payment"
+    verify_late!(intent)
+    assert_review(open, checkout, intent)
+
+    for path <- [
+          "/checkout",
+          "/checkout/return",
+          "/checkout/cancel",
+          "/account/orders/#{checkout.order_ref}"
+        ] do
+      {:ok, page, _} =
+        live(session, path <> "?checkout_key=#{checkout.checkout_key}&status=failed")
+
+      assert_review(page, checkout, intent)
+
+      if String.starts_with?(path, "/checkout") do
+        assert render_click(page, "create_payment_intent", %{}) =~ "Payment under review"
+      end
+    end
+
+    assert Repo.get!(Order, checkout.order_id).state == :pending_provider_setup
+    refute_received :initialized
+  end
+
+  test "staff filter and page separate verified charges without displaying payment identifiers",
+       %{conn: conn} do
+    {_, checkout, intent} = interrupted_payment!()
+    for _ <- 1..26, do: verify_late!(intent)
+    staff = TestFixtures.register_user!(email: TestFixtures.unique_email("queue_support"))
+    TestFixtures.assign_role!(staff, :support)
+    conn = conn |> init_test_session(%{}) |> Helpers.store_in_session(staff)
+    {:ok, view, _} = live(conn, "/admin/late-checkouts?order_ref=unrelated")
+    assert has_element?(view, "#late-checkout-empty")
+    html = render_patch(view, "/admin/late-checkouts?order_ref=#{checkout.order_ref}")
+    assert has_element?(view, "#late-checkout-list tbody tr:nth-child(25)")
+    refute has_element?(view, "#late-checkout-list tbody tr:nth-child(26)")
+    assert html =~ "Setup deadline reached"
+    assert html =~ "ZAR "
+    refute html =~ intent.provider_request_reference
+    refute html =~ "812345601"
+    assert has_element?(view, "#late-checkout-next[href*='order_ref=#{checkout.order_ref}']")
+    view |> element("#late-checkout-next") |> render_click()
+    assert has_element?(view, "#late-checkout-list tbody tr", checkout.order_ref)
+    refute has_element?(view, "#late-checkout-list tbody tr:nth-child(2)")
+    refute has_element?(view, "#late-checkout-next")
+  end
+
+  defp assert_review(page, checkout, intent) do
+    html = render_until(page, "Payment under review")
+    assert html =~ "Our team is reviewing it"
+    assert html =~ "Do not pay again"
+    assert html =~ checkout.order_ref
+
+    assert has_element?(
+             page,
+             "#order-payment-notice a[href='mailto:#{Store.Comms.support_email()}']"
+           )
+
+    refute html =~ "Restart Checkout"
+    refute html =~ "Please restart"
+    refute html =~ intent.provider_request_reference
+    refute html =~ "812345601"
+    refute html =~ "AUTH_private"
+    refute has_element?(page, "#pay-now")
+  end
+
+  defp interrupted_payment! do
+    buyer = TestFixtures.register_user!(email: TestFixtures.unique_email("late_buyer"))
+    fixture = setup_checkout_with_shipping!(buyer, {"ZA", "WC", "8001", "ZAR"})
+
+    {:ok, checkout} =
+      Checkout.finalize_totals(buyer, fixture.checkout_key, %CheckoutFinalizeInput{})
+
+    parent = self()
+    ids = :atomics.new(1, [])
+
+    plug = fn
+      %{method: "POST"} = conn ->
+        send(parent, :initialized)
+
+        Plug.Conn.send_resp(
+          Plug.Conn.put_resp_content_type(conn, "application/json"),
+          408,
+          Jason.encode!(%{status: false, code: "request_timeout"})
+        )
+
+      %{method: "GET", request_path: "/transaction/verify/" <> reference} = conn ->
+        data = %{
+          id: 812_345_600 + :atomics.add_get(ids, 1, 1),
+          reference: reference,
+          domain: "test",
+          amount: checkout.grand_total_minor,
+          currency: "ZAR",
+          status: "success",
+          authorization: %{authorization_code: "AUTH_private"}
+        }
+
+        Plug.Conn.send_resp(
+          Plug.Conn.put_resp_content_type(conn, "application/json"),
+          200,
+          Jason.encode!(%{status: true, data: data})
+        )
+    end
+
+    configure_purchase_provider!(:paystack, [:paystack],
+      paystack: [restricted_key: "rk_test_fixture", request_options: [plug: plug]]
+    )
+
+    {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Payments.create_intent_for_order(buyer, checkout.checkout_key, input)
+
+    assert_received :initialized
+    order = Repo.get!(Order, checkout.order_id)
+
+    started =
+      DateTime.add(DateTime.utc_now(), -Orders.pending_provider_setup_ttl_seconds(), :second)
+
+    order
+    |> Ash.Changeset.for_update(:refresh_provider_setup, %{provider_setup_started_at: started},
+      context: %{system?: true}
+    )
+    |> Ash.update!(domain: Orders, authorize?: false, context: %{system?: true})
+
+    {buyer, Map.put(fixture, :order_ref, order.order_ref),
+     Repo.get_by!(PaymentIntent, order_id: order.id)}
+  end
+
+  defp verify_late!(intent) do
+    {:ok, success} =
+      PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+        payment_intent_id: intent.id
+      })
+
+    assert {:error, %{meta: %{late_checkout_review: true}}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(success)
   end
 
   defp with_cart_token(conn, token) do

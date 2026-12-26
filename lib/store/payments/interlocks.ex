@@ -719,10 +719,17 @@ defmodule Store.Payments.Interlocks do
            :ok <- maybe_enqueue_subscriptions(result, renewal_attempt_lookup) do
         {:ok, result}
       else
-        {:ok, :late_checkout_review, notifications} ->
+        {:ok, {:late_checkout_review, state}, notifications} ->
           :ok =
             AshNotifications.notify_post_commit(notifications,
               context: %{flow: :late_checkout_review, payment_intent_id: payment_intent.id}
+            )
+
+          :ok =
+            Store.Orders.notify_order_state_change(
+              payment_intent.order_id,
+              state,
+              :payment_under_review
             )
 
           {:error,
@@ -1984,9 +1991,14 @@ defmodule Store.Payments.Interlocks do
            Map.get(settlement_result, :inventory_variant_ids_to_invalidate, [])
        }, notifications}
     else
-      :late_checkout_review -> {:ok, :late_checkout_review, certification_notifications}
-      {:error, %Error{} = error} -> Repo.rollback(error)
-      {:error, other} -> Repo.rollback(other)
+      {:late_checkout_review, state} ->
+        {:ok, {:late_checkout_review, state}, certification_notifications}
+
+      {:error, %Error{} = error} ->
+        Repo.rollback(error)
+
+      {:error, other} ->
+        Repo.rollback(other)
     end
   end
 

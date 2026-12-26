@@ -57,7 +57,7 @@ defmodule Store.Payments.LateCheckouts do
       when is_binary(attempt_id) do
     cond do
       order.state == :cancelled or held?(order.id) ->
-        confirm_review(intent.id, attempt_id)
+        confirm_review(intent.id, attempt_id, order.state)
 
       order.state == :pending_provider_setup and
           is_struct(order.provider_setup_started_at, DateTime) ->
@@ -72,7 +72,7 @@ defmodule Store.Payments.LateCheckouts do
           :ok
         else
           hold(order.id, attempt_id, deadline)
-          confirm_review(intent.id, attempt_id)
+          confirm_review(intent.id, attempt_id, order.state)
         end
 
       true ->
@@ -88,7 +88,7 @@ defmodule Store.Payments.LateCheckouts do
 
   def check_application(_, _, _, _, _), do: :ok
 
-  defp confirm_review(intent_id, attempt_id) do
+  defp confirm_review(intent_id, attempt_id, state) do
     case Repo.query!(
            """
            SELECT 1 FROM paystack_late_checkouts r
@@ -99,7 +99,7 @@ defmodule Store.Payments.LateCheckouts do
            [intent_id, attempt_id]
          ).rows do
       [[1]] ->
-        :late_checkout_review
+        {:late_checkout_review, state}
 
       _ ->
         {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "late checkout evidence does not match")}

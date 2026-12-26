@@ -202,7 +202,11 @@ activation or receipt email after payment separately under JC-365.
 
 ### Late Paystack checkout review
 
-Use an authorized Store console and the authenticated staff actor. Support, admin and super admin access is checked against current role assignments. No provider access is needed. There is no staff screen yet.
+Open **Late Payment Review** from Account or go to `/admin/late-checkouts`. Admins and super admins can also use the Admin Console. Support can open the queue without gaining access to the console. Each read checks current roles. Filter by the original order reference and use **Next page** for older records. Each page lists up to 25 charges with the amount, UTC observation time and reason. Refresh or clear the filter to return to the newest entries.
+
+Before deployment, set `STORE_COMMS_SUPPORT_EMAIL` to a monitored support mailbox and verify the contact link. The local and example defaults are placeholders. Checkout and order detail show the original reference and support address. A verified charge prompts the customer to avoid paying again. A cancellation alone prompts them to contact support if charged or unsure.
+
+For exact transaction identification use the authorized Store console with the authenticated staff actor. No provider access is needed.
 
 ```elixir
 alias Store.Payments.{Facade, Queries.LateCheckoutQuery}

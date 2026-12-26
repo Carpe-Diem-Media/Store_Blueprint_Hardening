@@ -6,10 +6,13 @@ defmodule StoreWeb.Orders.ShowLive do
   use StoreWeb, :live_view
 
   alias Store.Orders.Facade, as: OrdersFacade
+  alias Store.Orders.Queries.OrderShowQuery
+  alias StoreWeb.Live.OrderUpdates
+  alias StoreWeb.PaymentNotice
 
   @impl true
   def mount(_params, _session, socket) do
-    {:ok, assign(socket, :order_detail, nil)}
+    {:ok, assign(socket, order_detail: nil, payment_status: nil)}
   end
 
   @impl true
@@ -24,13 +27,41 @@ defmodule StoreWeb.Orders.ShowLive do
          |> push_navigate(to: ~p"/account")}
 
       {:ok, detail} ->
-        {:noreply, assign(socket, :order_detail, detail)}
+        socket =
+          socket |> assign(:order_detail, detail) |> OrderUpdates.subscribe(detail.order.id)
+
+        {:noreply, refresh_status(socket)}
 
       {:error, _error} ->
         {:noreply,
          socket
          |> put_flash(:error, "Unable to load order")
          |> push_navigate(to: ~p"/account")}
+    end
+  end
+
+  @impl true
+  def handle_info(
+        {:order_state_changed, id, _, _, _},
+        %{assigns: %{order_detail: %{order: %{id: id}}}} = socket
+      ) do
+    {:noreply, refresh_status(socket)}
+  end
+
+  def handle_info(_message, socket), do: {:noreply, socket}
+
+  defp refresh_status(socket) do
+    query = %OrderShowQuery{id: socket.assigns.order_detail.order.id}
+
+    case OrdersFacade.get_payment_status_for_user(socket.assigns.current_user, query) do
+      {:ok, %{} = status} ->
+        assign(socket, :payment_status, status)
+
+      _ ->
+        socket
+        |> assign(:order_detail, nil)
+        |> put_flash(:error, "Order not found")
+        |> push_navigate(to: ~p"/account")
     end
   end
 
@@ -45,8 +76,10 @@ defmodule StoreWeb.Orders.ShowLive do
       >
         <div class="space-y-1">
           <h1 class="text-2xl font-semibold">Order {@order_detail.order.order_ref}</h1>
-          <p class="text-sm text-base-content/70">State: {@order_detail.order.state}</p>
+          <p class="text-sm text-base-content/70">State: {@payment_status.state}</p>
         </div>
+
+        <PaymentNotice.notice status={@payment_status} />
 
         <section class="space-y-2">
           <h2 class="text-lg font-semibold">Items</h2>
