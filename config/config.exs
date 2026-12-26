@@ -202,6 +202,7 @@ config :store, Oban,
   ],
   queues: [
     webhooks: 10,
+    paystack_checkout_recovery: 2,
     inventory: 10,
     refunds: 10,
     comms: 10,
