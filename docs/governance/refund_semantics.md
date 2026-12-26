@@ -25,10 +25,20 @@ A refund is allowed only when:
 - the refund amount does not exceed refundable amount
 
 Forbidden:
-- refunds on pending/failed/cancelled payment intents
+- refunds based on a pending, failed or cancelled intent alone
+
+### 3.3 Paid physical replacement
+
+The only cross-order exception is the [linked physical replacement](checkout_interlocks.md#44-linked-physical-replacement). Its paid application and full allocation of a certified Test Mode charge establish payment. The intent stays on the cancelled original and does not transition. Require current stepped-up admin or super admin authority under the intent lock, even for local recording. System requests and refund-reservation-only proof cannot use this exception.
+
+Match the original setup expiry, cancellation, owner, exact successful certification, transaction, reference, ZAR amount and intent to the allocation and the replacement's canonical application, owner and finalized total. Reject missing or conflicting evidence. Use the replacement's existing refundable base and reservation rules. An additional charge on the same reference remains independent.
+
+The ordinary default-off Test Mode dispatch freezes the allocated transaction. Verify that identity on claim and receipt recovery. Apply a successful adjustment only to the replacement. Serialize the final balance check on that order and commit its full-refund transition with the refund and adjustment. Never release the allocation into the late-charge balance.
 
 ## 4) Refundable amount definition (MUST)
-Phase-12 refundable base is computed from immutable evidence and captured amount:
+For finalized orders, including physical replacements, use the lesser of the captured amount and the finalized grand total. Requested, submitted and successful refunds reserve against that base. Only successful refunds count toward the final order transition.
+
+For orders without finalized totals, the Phase-12 fallback uses immutable snapshot evidence:
 - `snapshot_total_minor_excl_tax_shipping = sum(order_line_items.net_line_total_minor) + sum(order_adjustments.amount_minor)`
 - `refundable_base_minor = min(payment_intent.amount_received_minor, snapshot_total_minor_excl_tax_shipping)`
 - `refundable_remaining_minor = refundable_base_minor - sum(successful_refunds_minor)`
@@ -131,6 +141,7 @@ If refund is line-item scoped:
 7) A Paystack subscription purchase refund persists with zero dispatch rows. A system request and replay cannot initiate dispatch.
 8) Cancellation before claim suppresses the POST. A stale cancellation after claim fails. Lost responses, empty lookups and missing events permit no second POST.
 9) Exact lookup can settle full and partial refunds once without a receipt. A mismatched integration cannot settle. Exhaustion stops polling and preserves the reservation.
+10) Replacement requests reject missing or mismatched allocations and scoped proof. Partial and full settlement, retry, receipt replay and additional charges preserve the cancelled original and one adjustment per success.
 
 ### 11.1) Verified late Paystack Test Mode checkout charges
 

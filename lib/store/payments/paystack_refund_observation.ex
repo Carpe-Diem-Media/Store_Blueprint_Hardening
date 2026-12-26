@@ -5,7 +5,7 @@ defmodule Store.Payments.PaystackRefundObservation do
   """
   alias Store.Payments.Providers.Paystack
   alias Store.Payments.Providers.Paystack.RefundRequest
-  alias Store.Payments.{Refund, WebhookReceipt}
+  alias Store.Payments.{Refund, ReplacementRefund, WebhookReceipt}
   alias Store.Repo
   alias Store.Support.Errors.Error
   alias Store.Support.ID.UUIDv7
@@ -33,9 +33,11 @@ defmodule Store.Payments.PaystackRefundObservation do
          } = refund
          when state in [:submitted, :succeeded, :failed] <-
            Repo.get(Refund, UUIDv7.encode!(raw_id)),
-         {:ok, transaction_id} <- purchase_transaction(refund, data["transaction_reference"]),
+         {:ok, route} <- ReplacementRefund.route(refund),
+         {:ok, transaction_id} <-
+           purchase_transaction(refund, data["transaction_reference"], route),
          {:ok, bound_id} <- numeric_id(refund.provider_refund_id),
-         true <- matches_dispatch?(refund.id, transaction_id, data["integration"]),
+         true <- matches_dispatch?(refund.id, transaction_id, data["integration"], route),
          request = %RefundRequest{
            refund_id: refund.id,
            amount_minor: amount,
@@ -57,12 +59,12 @@ defmodule Store.Payments.PaystackRefundObservation do
 
   # Manually submitted refunds predate the dispatch table. For a Store
   # dispatch the notification must agree with the frozen purchase and account.
-  defp matches_dispatch?(id, transaction, integration) do
+  defp matches_dispatch?(id, transaction, integration, route) do
     case Repo.query!(
            "SELECT transaction_id, integration_id FROM paystack_refund_dispatches WHERE refund_id=$1::text::uuid",
            [id]
          ).rows do
-      [] -> true
+      [] -> route == :ordinary
       [[^transaction, ^integration]] -> true
       _ -> false
     end
@@ -81,9 +83,24 @@ defmodule Store.Payments.PaystackRefundObservation do
 
   defp numeric_id(_), do: unresolved()
 
+  def purchase_transaction(refund, reference) do
+    with {:ok, route} <- ReplacementRefund.route(refund) do
+      purchase_transaction(refund, reference, route)
+    end
+  end
+
+  defp purchase_transaction(refund, reference, %{
+         reference: reference,
+         transaction_id: id,
+         gross: gross
+       })
+       when refund.requested_amount_minor <= gross, do: {:ok, id}
+
+  defp purchase_transaction(_, _, %{}), do: unresolved()
+
   # An application binds the order and intent. Repeated verification is safe
   # only when the successful evidence agrees on the original transaction.
-  def purchase_transaction(refund, reference) do
+  defp purchase_transaction(refund, reference, :ordinary) do
     result =
       Repo.query!(
         """

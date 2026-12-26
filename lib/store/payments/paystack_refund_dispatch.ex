@@ -4,7 +4,7 @@ defmodule Store.Payments.PaystackRefundDispatch do
   POST. Every later attempt reads the same reference, even after a crash.
   """
   require Ash.Query
-  alias Store.Payments.{PaystackRefundObservation, Providers, Refund, Refunds}
+  alias Store.Payments.{PaystackRefundObservation, Providers, Refund, Refunds, ReplacementRefund}
   alias Store.Payments.Providers.Paystack
   alias Store.Payments.Providers.Paystack.RefundRequest
   alias Store.Repo
@@ -121,7 +121,16 @@ defmodule Store.Payments.PaystackRefundDispatch do
           currency: "ZAR"
         }
 
-        prepare(refund, request, attempt)
+        case ReplacementRefund.route(refund) do
+          {:ok, :ordinary} ->
+            prepare(refund, request, attempt)
+
+          {:ok, %{transaction_id: ^transaction, gross: gross}} when amount <= gross ->
+            prepare(refund, request, attempt)
+
+          _ ->
+            :skip
+        end
     end
   end
 
