@@ -3,6 +3,7 @@ defmodule Store.Payments.LateRefundDispatch do
   One explicit Test Mode submission per late reservation. A lost claim or
   ambiguous response leaves only reference lookup authority.
   """
+  alias Store.Orders
   alias Store.Payments.{LateRefundReservations, Providers}
   alias Store.Payments.Providers.Paystack
   alias Store.Payments.Providers.Paystack.RefundRequest
@@ -94,10 +95,14 @@ defmodule Store.Payments.LateRefundDispatch do
   defp submit_once(_, _), do: :ok
 
   defp apply_observation(request, observation) do
-    with {:ok, notifications} <- Repo.transaction(fn -> reconcile(request, observation) end) do
-      AshNotifications.notify_post_commit(notifications,
-        context: %{flow: :late_refund, reservation_id: request.refund_id}
-      )
+    with {:ok, {notifications, order_id}} <-
+           Repo.transaction(fn -> reconcile(request, observation) end),
+         :ok <-
+           AshNotifications.notify_post_commit(notifications,
+             context: %{flow: :late_refund, reservation_id: request.refund_id}
+           ) do
+      if order_id,
+        do: Orders.notify_order_state_change(order_id, :cancelled, :late_refund_settled)
     end
   rescue
     # A provider ID already bound to a different reservation cannot settle this one.
@@ -110,9 +115,9 @@ defmodule Store.Payments.LateRefundDispatch do
   defp reconcile(request, observation) do
     id = request.refund_id
 
-    [[attempt_id]] =
+    [[attempt_id, order_id]] =
       Repo.query!(
-        "SELECT payment_attempt_id::text FROM late_refund_reservations WHERE id=$1::text::uuid",
+        "SELECT payment_attempt_id::text, order_id::text FROM late_refund_reservations WHERE id=$1::text::uuid",
         [id]
       ).rows
 
@@ -133,13 +138,13 @@ defmodule Store.Payments.LateRefundDispatch do
 
     case {result.num_rows, observation.status} do
       {1, "processed"} ->
-        finish(request, "processed", -request.amount_minor, "LATE_REFUND_SETTLED")
+        {finish(request, "processed", -request.amount_minor, "LATE_REFUND_SETTLED"), order_id}
 
       {1, "failed"} ->
-        finish(request, "failed", 0, "LATE_REFUND_RELEASED")
+        {finish(request, "failed", 0, "LATE_REFUND_RELEASED"), nil}
 
       _ ->
-        []
+        {[], nil}
     end
   end
 

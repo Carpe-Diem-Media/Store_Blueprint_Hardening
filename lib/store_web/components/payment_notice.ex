@@ -19,14 +19,22 @@ defmodule StoreWeb.PaymentNotice do
       class="space-y-2 rounded-xl border border-base-content/20 bg-base-200 p-4 text-sm text-base-content shadow-sm"
     >
       <h2 class="text-base font-semibold">
-        {if @status.notice == :review, do: "Payment under review", else: "Checkout closed"}
+        {heading(@status.notice)}
       </h2>
       <p :if={@status.notice == :review}>
         We received your payment. Our team is reviewing it. <strong>Do not pay again.</strong>
       </p>
+      <p :if={@status.notice == :late_partial_refund}>
+        We’ve refunded part of the amount paid for this order. Our team is reviewing the remaining balance.
+        <strong>Do not pay again.</strong>
+      </p>
+      <p :if={@status.notice == :late_full_refund}>
+        We’ve refunded all verified payments for this cancelled order.
+        <strong>Do not pay again.</strong>
+      </p>
       <p :if={@status.notice == :expired}>This checkout expired before payment setup completed.</p>
       <p :if={@status.notice == :cancelled}>This order was cancelled.</p>
-      <p :if={@status.notice != :review}>
+      <p :if={@status.notice in [:expired, :cancelled]}>
         If you were charged or are unsure, contact support before paying again.
       </p>
       <p>
@@ -42,4 +50,9 @@ defmodule StoreWeb.PaymentNotice do
     </section>
     """
   end
+
+  defp heading(:review), do: "Payment under review"
+  defp heading(:late_partial_refund), do: "Partial refund processed"
+  defp heading(:late_full_refund), do: "Refunded in full"
+  defp heading(_), do: "Checkout closed"
 end
