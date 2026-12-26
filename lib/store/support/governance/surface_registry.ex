@@ -21,6 +21,7 @@ defmodule Store.Support.Governance.SurfaceRegistry do
       exports: [
         {:purchase_provider_for_public, 0},
         {:list_payment_intents_for_admin, 2},
+        {:list_late_paystack_checkouts_for_admin, 2},
         {:get_payment_intent_for_admin, 2},
         {:observe_payment_intent_for_system, 1},
         {:apply_observed_payment_outcome_for_system, 1},

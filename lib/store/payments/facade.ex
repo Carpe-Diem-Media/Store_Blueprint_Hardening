@@ -19,6 +19,11 @@ defmodule Store.Payments.Facade do
   alias Store.Payments.Refunds
   alias Store.Support.Errors.{Error, Normalize}
 
+  @doc "Lists verified, unapplied Paystack late checkout transactions for authorized staff."
+  defdelegate list_late_paystack_checkouts_for_admin(actor, query),
+    to: Store.Payments.LateCheckouts,
+    as: :list_for_staff
+
   @doc "Returns the enabled gateway that the storefront may explicitly select for a purchase."
   @spec purchase_provider_for_public() :: Providers.known_provider() | nil
   defdelegate purchase_provider_for_public(), to: Providers, as: :default_purchase_provider_for_ui
@@ -177,6 +182,8 @@ defmodule Store.Payments.Facade do
           )
         end
 
+        result = receipt_result(result)
+
         case mark_terminal_status(processing_receipt, result) do
           :ok ->
             emit_webhook_processed_telemetry(
@@ -318,6 +325,10 @@ defmodule Store.Payments.Facade do
   end
 
   defp processed_on_stale(result, _id), do: result
+
+  # The charge is durably flagged, but no paid outcome was applied.
+  defp receipt_result({:error, %Error{meta: %{late_checkout_review: true}}}), do: :ok
+  defp receipt_result(result), do: result
 
   defp mark_terminal_status(receipt, :ok), do: mark_processed(receipt)
   defp mark_terminal_status(receipt, {:discard, _reason}), do: mark_processed(receipt)

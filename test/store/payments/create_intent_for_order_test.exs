@@ -25,6 +25,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Payments.Interlocks
   alias Store.Payments.PaymentIntent
   alias Store.Payments.PaystackCredential
+  alias Store.Payments.Queries.LateCheckoutQuery
   alias Store.Pricing.TaxRate
   alias Store.Repo
   alias Store.Shipping.Facade, as: ShippingFacade
@@ -44,6 +45,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     cond do
       context[:jc284_refund_race] -> setup_disposable_database!("refund")
       context[:jc284_checkout_race] -> setup_disposable_database!("checkout")
+      context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
       true -> Store.DataCase.setup_sandbox(context)
     end
 
@@ -1174,7 +1176,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   test "a verified lookup cannot apply after the pending setup window changes during GET" do
-    {_, checkout, _, job} = interrupted_checkout!()
+    {user, checkout, input, job} = interrupted_checkout!()
     configure_paystack!(checkout.grand_total_minor, {:pause, self(), "success"})
     poll = Task.async(fn -> RecoverPaystackCheckoutWorker.perform(job) end)
     assert_receive {:paused_verify, verifier}, 5_000
@@ -1194,6 +1196,47 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     send(verifier, :resume_verify)
     assert :ok = Task.await(poll)
     assert fetch_order!(checkout.order_id).state == :pending_provider_setup
+    assert payment_application_count(checkout.order_id) == 0
+    staff = review_staff!()
+
+    assert [%{"provenance" => "deadline_reached", "deadline_at" => %NaiveDateTime{}}] =
+             reviews(staff, checkout)
+
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+    # An in-flight initialization may still persist its URL after the hold.
+    Repo.update_all(from(i in PaymentIntent, where: i.order_id == ^checkout.order_id),
+      set: [provider_checkout_url: "https://checkout.paystack.com/test-session"]
+    )
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+    refute_received {:paystack_initialized, _}
+
+    assert {:ok, %{recovered_count: 0, swept_count: 1}} =
+             ExpirePendingProviderSetupOrdersWorker.sweep()
+
+    assert [%{"provenance" => "setup_expired"}] = reviews(staff, checkout)
+  end
+
+  test "the expiry sweep can win while a successful verification is in flight" do
+    {_, checkout, _, job} = interrupted_checkout!()
+    configure_paystack!(checkout.grand_total_minor, {:pause, self(), "success"})
+    poll = Task.async(fn -> RecoverPaystackCheckoutWorker.perform(job) end)
+    assert_receive {:paused_verify, verifier}, 5_000
+    future = DateTime.add(DateTime.utc_now(), 61, :second)
+
+    assert {:ok, %{swept_count: 1}} =
+             ExpirePendingProviderSetupOrdersWorker.sweep(future, ttl_seconds: 60)
+
+    send(verifier, :resume_verify)
+    assert :ok = Task.await(poll)
+    assert [%{"provenance" => "setup_expired"}] = reviews(review_staff!(), checkout)
+    assert fetch_order!(checkout.order_id).state == :cancelled
     assert payment_application_count(checkout.order_id) == 0
   end
 
@@ -1326,6 +1369,60 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert fetch_order!(checkout.order_id).state == :pending_provider_setup
     assert Repo.get!(PaymentIntent, intent.id).state == :created
     assert payment_application_count(checkout.order_id) == 0
+    assert [%{"provenance" => "deadline_reached"}] = reviews(review_staff!(), checkout)
+    refute_received {:paystack_initialized, _}
+  end
+
+  @tag real_connections: true, jc284_refresh_race: true
+  test "a refresh waiting behind a review hold cannot extend setup or initialize again" do
+    {user, checkout, input, job} = interrupted_checkout!()
+    configure_paystack!(checkout.grand_total_minor, "success")
+    verification = %ObservePaymentIntentInput{payment_intent_id: job.args["payment_intent_id"]}
+    assert {:ok, success} = PaymentsFacade.observe_payment_intent_for_system(verification)
+
+    started_at =
+      DateTime.add(
+        DateTime.utc_now(),
+        -Store.Orders.pending_provider_setup_ttl_seconds(),
+        :second
+      )
+
+    {1, _} =
+      Repo.update_all(from(o in Order, where: o.id == ^checkout.order_id),
+        set: [provider_setup_started_at: started_at]
+      )
+
+    parent = self()
+
+    {:ok, {worker, monitor}} =
+      Repo.transaction(fn ->
+        assert {:error, %{meta: %{late_checkout_review: true}}} =
+                 PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+        [[holder]] = Repo.query!("SELECT pg_backend_pid()").rows
+
+        {worker, monitor} =
+          spawn_monitor(fn ->
+            Repo.checkout(fn ->
+              [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+              send(parent, {:refresh_backend, self(), backend})
+
+              send(
+                parent,
+                {:refresh_result,
+                 Payments.create_intent_for_order(user, checkout.checkout_key, input)}
+              )
+            end)
+          end)
+
+        assert_receive {:refresh_backend, ^worker, backend}, 5000
+        await_payment_lock(holder, backend, 300)
+        {worker, monitor}
+      end)
+
+    assert_receive {:refresh_result, {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}}}, 5000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 5000
+    assert fetch_order!(checkout.order_id).provider_setup_started_at == started_at
     refute_received {:paystack_initialized, _}
   end
 
@@ -1373,6 +1470,132 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert Store.Repo.get!(PaymentIntent, intent.id).state == :created
     assert payment_application_count(order.id) == 0
     assert_single_paystack_intent!(order.id, intent.id, request["reference"])
+    staff = review_staff!()
+
+    assert [
+             %{
+               "provenance" => "setup_expired",
+               "provider_transaction_id" => "123456789",
+               "amount_minor" => ^amount,
+               "expired_at" => %NaiveDateTime{}
+             }
+           ] = reviews(staff, checkout)
+  end
+
+  test "unproven cancellation keeps separate exact charges and acknowledges only verified receipts" do
+    {user, checkout, _, job} = interrupted_checkout!()
+    intent = Repo.get!(PaymentIntent, job.args["payment_intent_id"])
+    order = fetch_order!(checkout.order_id)
+
+    order
+    |> Ash.Changeset.for_update(:cancel, %{}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Orders, authorize?: false, context: %{system?: true})
+
+    staff = review_staff!()
+    q = %LateCheckoutQuery{order_ref: order.order_ref}
+
+    assert {:error, %{code: "FORBIDDEN"}} =
+             PaymentsFacade.list_late_paystack_checkouts_for_admin(
+               Map.put(user, :role, :admin),
+               q
+             )
+
+    assert {:error, %{code: "VALIDATION_ERROR"}} =
+             PaymentsFacade.list_late_paystack_checkouts_for_admin(staff, %{q | limit: 51})
+
+    amount = checkout.grand_total_minor
+    receipt = checkout_receipt_job!(intent.provider_request_reference, amount, 123_456_789)
+    configure_paystack!(amount + 1, "success")
+    assert {:error, _} = ProcessWebhookReceiptWorker.perform(receipt)
+    assert [] = reviews(staff, checkout)
+    configure_paystack!(amount, "success")
+    assert :ok = ProcessWebhookReceiptWorker.perform(receipt)
+
+    assert Repo.get!(Payments.WebhookReceipt, receipt.args["webhook_receipt_id"]).processing_status ==
+             "processed"
+
+    assert :ok = ProcessWebhookReceiptWorker.perform(receipt)
+
+    assert [%{"provenance" => "cancellation_unconfirmed", "expired_at" => nil} = first] =
+             reviews(staff, checkout)
+
+    verification = %ObservePaymentIntentInput{payment_intent_id: intent.id}
+    assert {:ok, success} = PaymentsFacade.observe_payment_intent_for_system(verification)
+
+    assert {:error, %{meta: %{late_checkout_review: true}}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+    assert [^first] = reviews(staff, checkout)
+
+    configure_paystack!(amount, {:card, 123_456_790, "AUTH_fixture"})
+
+    assert :ok =
+             ProcessWebhookReceiptWorker.perform(
+               checkout_receipt_job!(intent.provider_request_reference, amount, 123_456_790)
+             )
+
+    assert {:ok, [%{"provider_transaction_id" => "123456790"} = second]} =
+             PaymentsFacade.list_late_paystack_checkouts_for_admin(staff, %{q | limit: 1})
+
+    assert {:ok, [^first]} =
+             PaymentsFacade.list_late_paystack_checkouts_for_admin(staff, %{
+               q
+               | before_id: second["payment_attempt_id"]
+             })
+
+    assert payment_application_count(order.id) == 0
+    assert fetch_order!(order.id).state == :cancelled
+
+    for worker <- [
+          IssueGrantsForPaidOrderWorker,
+          EnsureFulfillmentForPaidOrderWorker,
+          EnsureSubscriptionsForPaidOrderWorker
+        ] do
+      refute_enqueued(worker: worker, args: %{"order_id" => order.id})
+    end
+  end
+
+  defp review_staff! do
+    staff = TestFixtures.register_user!(email: TestFixtures.unique_email("late_review"))
+    TestFixtures.assign_role!(staff, :support)
+    staff
+  end
+
+  defp reviews(staff, checkout) do
+    q = %LateCheckoutQuery{order_ref: fetch_order!(checkout.order_id).order_ref}
+    assert {:ok, rows} = PaymentsFacade.list_late_paystack_checkouts_for_admin(staff, q)
+    rows
+  end
+
+  defp checkout_receipt_job!(reference, amount, id) do
+    raw_body =
+      Jason.encode!(%{
+        event: "charge.success",
+        data: %{
+          id: id,
+          status: "success",
+          reference: reference,
+          domain: "test",
+          amount: amount,
+          currency: "ZAR"
+        }
+      })
+
+    {:ok, input} =
+      WebhookReceiptIngestInput.new(%{
+        provider: :paystack,
+        idempotency_key: "paystack:charge.success:#{id}",
+        provider_event_id: "charge.success:#{id}",
+        event_type: "charge.success",
+        verification_status: "verified",
+        raw_body: raw_body,
+        headers: %{}
+      })
+
+    assert {:ok, %{receipt: receipt}} =
+             PaymentsFacade.ingest_webhook_receipt_for_system(input)
+
+    %Oban.Job{args: %{"webhook_receipt_id" => receipt.id}}
   end
 
   test "a refresh after a lost redirect obtains the stored Paystack URL without dispatching again" do
@@ -1433,34 +1656,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     intent = Store.Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
     verify_input = %ObservePaymentIntentInput{payment_intent_id: intent.id}
 
-    raw_body =
-      Jason.encode!(%{
-        event: "charge.success",
-        data: %{
-          id: 123_456_789,
-          status: "success",
-          reference: reference,
-          domain: "test",
-          amount: amount,
-          currency: "ZAR"
-        }
-      })
-
-    {:ok, input} =
-      WebhookReceiptIngestInput.new(%{
-        provider: :paystack,
-        idempotency_key: "paystack:charge.success:123456789",
-        provider_event_id: "charge.success:123456789",
-        event_type: "charge.success",
-        verification_status: "verified",
-        raw_body: raw_body,
-        headers: %{}
-      })
-
-    assert {:ok, %{receipt: receipt}} =
-             PaymentsFacade.ingest_webhook_receipt_for_system(input)
-
-    job = %Oban.Job{args: %{"webhook_receipt_id" => receipt.id}}
+    job = checkout_receipt_job!(reference, amount, 123_456_789)
 
     assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
              ProcessWebhookReceiptWorker.perform(job)

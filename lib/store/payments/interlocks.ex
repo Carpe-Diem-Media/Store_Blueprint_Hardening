@@ -12,6 +12,7 @@ defmodule Store.Payments.Interlocks do
   alias Store.Orders.Order
 
   alias Store.Payments.{
+    LateCheckouts,
     ObservationEvidence,
     ObservationReconciliation,
     PaidHandoffs,
@@ -695,6 +696,12 @@ defmodule Store.Payments.Interlocks do
            :ok <- maybe_enqueue_subscriptions(result, renewal_attempt_lookup) do
         {:ok, result}
       else
+        {:ok, :late_checkout_review, []} ->
+          {:error,
+           Error.new("PAYMENT_EVENT_UNVERIFIED", "order is not in a payable state", %{
+             late_checkout_review: true
+           })}
+
         false ->
           {:error,
            Error.new("PAYMENT_EVENT_UNVERIFIED", "payment intent is not attached to an order")}
@@ -1883,7 +1890,17 @@ defmodule Store.Payments.Interlocks do
              payment_attempt_id,
              :verified_success
            ),
-         :ok <- check_recovery_window(source, existing_application, current_intent, current_order),
+         window =
+           check_recovery_window(source, existing_application, current_intent, current_order),
+         :ok <-
+           LateCheckouts.check_application(
+             current_order,
+             current_intent,
+             existing_application,
+             verified_correction?,
+             payment_attempt_id
+           ),
+         :ok <- window,
          {:ok, status} <-
            insert_payment_application(
              current_order.id,
@@ -1914,6 +1931,7 @@ defmodule Store.Payments.Interlocks do
            Map.get(settlement_result, :inventory_variant_ids_to_invalidate, [])
        }, notifications}
     else
+      :late_checkout_review -> {:ok, :late_checkout_review, []}
       {:error, %Error{} = error} -> Repo.rollback(error)
       {:error, other} -> Repo.rollback(other)
     end

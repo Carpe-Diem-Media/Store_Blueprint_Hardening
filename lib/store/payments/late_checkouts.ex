@@ -1,0 +1,129 @@
+defmodule Store.Payments.LateCheckouts do
+  @moduledoc "Review-only evidence for verified, unapplied Paystack checkout charges."
+  import Ecto.Query, only: [from: 2]
+  alias Store.Admin.Authorization
+  alias Store.Payments.Queries.LateCheckoutQuery
+  alias Store.Repo
+  alias Store.Support.Errors.Error
+
+  def list_for_staff(actor, %LateCheckoutQuery{} = query) do
+    if Authorization.has_any_role?(actor, [:admin, :super_admin, :support]) do
+      page(query)
+    else
+      {:error, Error.new("FORBIDDEN", "staff access required")}
+    end
+  end
+
+  defp page(%{order_ref: ref, before_id: before_id, limit: limit})
+       when limit in 1..50 and (is_nil(ref) or is_binary(ref)) do
+    if is_nil(before_id) or
+         (is_binary(before_id) and match?({:ok, ^before_id}, Ecto.UUID.cast(before_id))) do
+      result =
+        Repo.query!(
+          """
+          SELECT order_ref, order_id::text, payment_intent_id::text, payment_attempt_id::text,
+                 provider_reference, provider_transaction_id, amount_minor, currency, observed_at,
+                 provenance, setup_started_at, expired_at, released_count, deadline_at
+          FROM paystack_late_checkouts
+          WHERE ($1::text IS NULL OR order_ref = $1)
+            AND ($2::text IS NULL OR payment_attempt_id < $2::text::uuid)
+          ORDER BY payment_attempt_id DESC LIMIT $3
+          """,
+          [ref, before_id, limit]
+        )
+
+      {:ok, Enum.map(result.rows, &Map.new(Enum.zip(result.columns, &1)))}
+    else
+      invalid_query()
+    end
+  end
+
+  defp page(_), do: invalid_query()
+  defp invalid_query, do: {:error, Error.new("VALIDATION_ERROR", "invalid late checkout page")}
+
+  # Only the verified observation path supplies a certified attempt here.
+  # Commit the hold without entering the paid handoff or its post-commit work.
+  def check_application(
+        order,
+        %{
+          provider: :paystack,
+          purpose: :order_checkout,
+          provider_request_reference: "checkout-" <> _
+        } = intent,
+        nil,
+        true,
+        attempt_id
+      )
+      when is_binary(attempt_id) do
+    cond do
+      order.state == :cancelled or held?(order.id) ->
+        confirm_review(intent.id, attempt_id)
+
+      order.state == :pending_provider_setup and
+          is_struct(order.provider_setup_started_at, DateTime) ->
+        deadline =
+          DateTime.add(
+            order.provider_setup_started_at,
+            Store.Orders.pending_provider_setup_ttl_seconds(),
+            :second
+          )
+
+        if DateTime.before?(DateTime.utc_now(), deadline) do
+          :ok
+        else
+          hold(order.id, attempt_id, deadline)
+          confirm_review(intent.id, attempt_id)
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  def check_application(%{state: :pending_provider_setup, id: id}, _, nil, _, _) do
+    if held?(id),
+      do: {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "payment requires staff review")},
+      else: :ok
+  end
+
+  def check_application(_, _, _, _, _), do: :ok
+
+  defp confirm_review(intent_id, attempt_id) do
+    case Repo.query!(
+           """
+           SELECT 1 FROM paystack_late_checkouts r
+           JOIN payment_attempts a ON a.payment_intent_id = r.payment_intent_id
+             AND a.provider_transaction_id = r.provider_transaction_id
+           WHERE r.payment_intent_id = $1::text::uuid AND a.id = $2::text::uuid
+           """,
+           [intent_id, attempt_id]
+         ).rows do
+      [[1]] ->
+        :late_checkout_review
+
+      _ ->
+        {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "late checkout evidence does not match")}
+    end
+  end
+
+  # The caller holds the order and intent locks. A refresh cannot erase an
+  # already observed cutoff, even if cancellation has not yet run.
+  def held?(order_id) do
+    Repo.exists?(
+      from(h in "paystack_checkout_review_holds", where: h.order_id == type(^order_id, Ecto.UUID))
+    )
+  end
+
+  defp hold(order_id, attempt_id, deadline) do
+    Repo.query!(
+      """
+      INSERT INTO paystack_checkout_review_holds (order_id, payment_attempt_id, deadline_at)
+      VALUES ($1::text::uuid, $2::text::uuid, $3)
+      ON CONFLICT (order_id) DO NOTHING
+      """,
+      [order_id, attempt_id, DateTime.to_naive(deadline)]
+    )
+
+    :ok
+  end
+end
