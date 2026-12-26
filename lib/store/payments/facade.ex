@@ -20,6 +20,11 @@ defmodule Store.Payments.Facade do
   alias Store.Payments.Refunds
   alias Store.Support.Errors.{Error, Normalize}
 
+  @doc "Sweep due Test Mode dispatches for explicitly approved late refunds."
+  defdelegate reconcile_late_refunds_for_system(),
+    to: Store.Payments.LateRefundDispatch,
+    as: :run_for_system
+
   @doc "Checks current refund approval access with trusted session context."
   defdelegate late_refund_access_for_admin(actor, context),
     to: LateRefundReservations,

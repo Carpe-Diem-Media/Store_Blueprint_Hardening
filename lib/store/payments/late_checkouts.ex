@@ -2,6 +2,7 @@ defmodule Store.Payments.LateCheckouts do
   @moduledoc "Review-only evidence for verified, unapplied Paystack checkout charges."
   import Ecto.Query, only: [from: 2]
   alias Store.Admin.Authorization
+  alias Store.Payments.LateRefundDispatch
   alias Store.Payments.Queries.LateCheckoutQuery
   alias Store.Repo
   alias Store.Support.Errors.Error
@@ -21,8 +22,9 @@ defmodule Store.Payments.LateCheckouts do
       result =
         Repo.query!(
           """
-          SELECT page.*, amount_minor AS outstanding_minor, reserved_minor,
-                 amount_minor - reserved_minor AS available_minor
+          SELECT page.*, amount_minor - settled_minor AS outstanding_minor,
+                 reserved_minor, settled_minor, manual_review, local_minor, failed_minor,
+                 amount_minor - settled_minor - reserved_minor AS available_minor
           FROM (
           SELECT order_ref, order_id::text, payment_intent_id::text, payment_attempt_id::text,
                  provider_reference, provider_transaction_id, amount_minor, currency, observed_at,
@@ -33,8 +35,13 @@ defmodule Store.Payments.LateCheckouts do
           ORDER BY paystack_late_checkouts.payment_attempt_id DESC LIMIT $3
           ) page
           CROSS JOIN LATERAL (
-            SELECT COALESCE(SUM(r.amount_minor), 0)::bigint AS reserved_minor
+            SELECT COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status IS NULL OR d.status = 'pending'), 0)::bigint AS reserved_minor,
+                   COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status IS NULL), 0)::bigint AS local_minor,
+                   COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status = 'processed'), 0)::bigint AS settled_minor,
+                   COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status = 'failed'), 0)::bigint AS failed_minor,
+                   COALESCE(bool_or(d.status = 'pending' AND d.attempts >= 10), false) AS manual_review
             FROM late_refund_reservations r
+            LEFT JOIN late_refund_dispatches d ON d.reservation_id = r.id
             WHERE r.payment_intent_id = page.payment_intent_id::uuid
               AND r.provider_transaction_id = page.provider_transaction_id
           ) balance
@@ -43,7 +50,15 @@ defmodule Store.Payments.LateCheckouts do
           [ref, before_id, limit]
         )
 
-      {:ok, Enum.map(result.rows, &Map.new(Enum.zip(result.columns, &1)))}
+      integration = LateRefundDispatch.integration()
+
+      {:ok,
+       Enum.map(result.rows, fn values ->
+         result.columns
+         |> Enum.zip(values)
+         |> Map.new()
+         |> Map.put("submission_integration_id", integration)
+       end)}
     else
       invalid_query()
     end

@@ -609,6 +609,74 @@ defmodule StoreWeb.CartCheckoutLiveTest do
     refute_received :initialized
   end
 
+  test "an open local form never escalates and submission needs separate staff approval", %{
+    conn: conn
+  } do
+    {_, checkout, intent} = interrupted_payment!()
+    verify_late!(intent)
+
+    assert {:ok, %{swept_count: 1}} =
+             Orders.sweep_stale_pending_provider_setup(DateTime.add(DateTime.utc_now(), 61),
+               ttl_seconds: 60
+             )
+
+    admin = TestFixtures.register_user!()
+    TestFixtures.assign_role!(admin, :admin)
+
+    session =
+      conn
+      |> init_test_session(%{})
+      |> Helpers.store_in_session(admin)
+      |> post("/admin/late-checkouts/step-up", %{"password" => "Password123!"})
+      |> recycle()
+
+    path = "/admin/late-checkouts?order_ref=#{checkout.order_ref}"
+    {:ok, local, _} = live(session, path)
+    selector = "form[phx-submit=reserve_refund]"
+    assert has_element?(local, selector, "Local only")
+
+    params = %{
+      "amount_minor" => "100",
+      "reservation_reason" => "Partial refund requested",
+      "customer_confirmed" => "true",
+      "confirmed" => "true"
+    }
+
+    for {key, value} <- [
+          paystack_refund_test_mode: true,
+          paystack_late_refund_test_mode: true,
+          paystack_refund_integration_id: 42
+        ] do
+      previous = Application.fetch_env(:store, key)
+      Application.put_env(:store, key, value)
+
+      on_exit(fn ->
+        case previous do
+          :error -> Application.delete_env(:store, key)
+          {:ok, old} -> Application.put_env(:store, key, old)
+        end
+      end)
+    end
+
+    assert local |> form(selector, params) |> render_submit() =~ "No funds have been sent"
+    assert has_element?(local, selector, "Approve Test Mode submission")
+    assert local |> form(selector, params) |> render_submit() =~ "Check the amount"
+    approval = Map.put(params, "submit_refund", "true")
+    assert local |> form(selector, approval) |> render_submit() =~ "approved for submission"
+    assert has_element?(local, "td", "Local only: ZAR 1.00")
+    assert has_element?(local, "td", "Test Mode settlement pending")
+
+    assert [[2, 1, 42]] =
+             Repo.query!(
+               """
+               SELECT count(*), count(d.reservation_id), max(d.integration_id)
+               FROM late_refund_reservations r LEFT JOIN late_refund_dispatches d ON r.id=d.reservation_id
+               WHERE r.order_id=$1::text::uuid
+               """,
+               [checkout.order_id]
+             ).rows
+  end
+
   test "staff filter and page separate verified charges without displaying payment identifiers",
        %{conn: conn} do
     {_, checkout, intent} = interrupted_payment!()

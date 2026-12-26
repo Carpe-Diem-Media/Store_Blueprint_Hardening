@@ -11,7 +11,9 @@ defmodule Store.Payments.Inputs.ReserveLateRefundInput do
     :expected_available_minor,
     :reason,
     :customer_confirmed?,
-    :confirmed?
+    :confirmed?,
+    :submission_integration_id,
+    submit?: false
   ]
 
   @type t :: %__MODULE__{
@@ -22,7 +24,9 @@ defmodule Store.Payments.Inputs.ReserveLateRefundInput do
           expected_available_minor: pos_integer(),
           reason: String.t(),
           customer_confirmed?: boolean(),
-          confirmed?: boolean()
+          confirmed?: boolean(),
+          submit?: boolean(),
+          submission_integration_id: pos_integer() | nil
         }
 
   def validate(
@@ -39,7 +43,8 @@ defmodule Store.Payments.Inputs.ReserveLateRefundInput do
       )
       when is_integer(amount) and amount > 0 and is_integer(available) and available > 0 and
              is_binary(reason) and byte_size(reason) <= 2000 do
-    with {:ok, ^attempt} <- Ecto.UUID.cast(attempt),
+    with true <- valid_submission?(input),
+         {:ok, ^attempt} <- Ecto.UUID.cast(attempt),
          {:ok, ^request} <- Ecto.UUID.cast(request),
          true <- String.valid?(reason) and not String.contains?(reason, <<0>>),
          trimmed = String.trim(reason),
@@ -51,6 +56,13 @@ defmodule Store.Payments.Inputs.ReserveLateRefundInput do
   end
 
   def validate(_), do: invalid()
+
+  defp valid_submission?(%{submit?: false, submission_integration_id: nil}), do: true
+
+  defp valid_submission?(%{submit?: true, submission_integration_id: id}),
+    do: is_integer(id) and id > 0
+
+  defp valid_submission?(_), do: false
 
   defp invalid,
     do:
