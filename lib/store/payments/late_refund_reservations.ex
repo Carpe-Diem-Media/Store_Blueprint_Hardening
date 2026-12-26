@@ -1,12 +1,17 @@
 defmodule Store.Payments.LateRefundReservations do
   @moduledoc "Local approvals against verified, unapplied charges. No refund dispatch or settlement."
 
+  alias Store.Accounts.LateRefundStepUp
   alias Store.Admin.{AuditLog, Authorization}
   alias Store.Payments.Inputs.ReserveLateRefundInput
   alias Store.Repo
   alias Store.Support.AshNotifications
   alias Store.Support.Errors.Error
   alias Store.Support.Governance.Checks.StepUpRecent
+
+  def authorize(actor, %{late_refund_step_up: proof}) do
+    authorize(actor, LateRefundStepUp.context(actor, proof))
+  end
 
   def authorize(actor, context) do
     cond do
