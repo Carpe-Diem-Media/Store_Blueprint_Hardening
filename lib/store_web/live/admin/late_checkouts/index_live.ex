@@ -55,7 +55,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     visible =
       Map.take(
         row,
-        ~w(order_ref payment_attempt_id outstanding_minor reserved_minor available_minor currency observed_at provenance)
+        ~w(order_ref payment_attempt_id outstanding_minor reserved_minor available_minor settled_minor local_minor failed_minor manual_review submission_integration_id currency observed_at provenance)
       )
 
     if access == :ok and row["provenance"] == "setup_expired" and row["available_minor"] > 0 do
@@ -74,8 +74,13 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
          {:ok, input} <- LateCheckoutParams.reservation(params, row),
          {:ok, _} <-
            Facade.reserve_late_refund_for_admin(socket.assigns.current_user, input, proof(socket)) do
+      message =
+        if input.submit?,
+          do: "Test Mode refund approved for submission. Check the settlement status below.",
+          else: "Refund reserved. No funds have been sent."
+
       socket
-      |> put_flash(:info, "Refund reserved. No funds have been sent.")
+      |> put_flash(:info, message)
       |> load_page(socket.assigns.query)
     else
       {:error, %{code: code}}
@@ -116,7 +121,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         <h1 class="text-2xl font-semibold text-neutral-100">Late payment review</h1>
         <p class="mt-2 text-sm text-neutral-300">Verified checkout payments awaiting staff review.</p>
         <p class="mt-2 text-sm text-neutral-300">
-          Reservations are pending. The outstanding balance changes only after settlement.
+          Reserved amounts remain outstanding until Paystack verifies settlement. A verified failure makes the amount available again.
         </p>
         <form
           :if={@needs_proof}
@@ -199,6 +204,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
                 <th scope="col" class="p-2">Outstanding</th>
                 <th scope="col" class="p-2">Reserved</th>
                 <th scope="col" class="p-2">Available</th>
+                <th scope="col" class="p-2">Settled</th>
                 <th scope="col" class="p-2">Observed (UTC)</th>
                 <th scope="col" class="p-2">Review reason</th>
               </tr>
@@ -216,10 +222,21 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
                   {amount(row["available_minor"], row["currency"])}
                 </td>
                 <td class="whitespace-nowrap p-2">
+                  {amount(row["settled_minor"], row["currency"])}
+                </td>
+                <td class="whitespace-nowrap p-2">
                   {Calendar.strftime(row["observed_at"], "%Y-%m-%d %H:%M:%S.%f")}
                 </td>
                 <td class="p-2">
                   {reason(row["provenance"])}
+                  <p :if={row["local_minor"] > 0}>
+                    Local only: {amount(row["local_minor"], row["currency"])}
+                  </p>
+                  <p :if={row["reserved_minor"] > row["local_minor"]}>Test Mode settlement pending</p>
+                  <p :if={row["failed_minor"] > 0}>Failed refunds released</p>
+                  <p :if={row["manual_review"]} class="text-amber-200">
+                    Manual review required. Do not resubmit.
+                  </p>
                   <.approval :if={row["request_id"]} row={row} />
                 </td>
               </tr>
@@ -276,13 +293,23 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         </label>
         <label>
           <input type="checkbox" required name="confirmed" value="true" />
-          I approve reserving this amount for this charge. No funds will be sent.
+          I approve reserving this amount for this charge.
+          <span :if={!@row["submission_integration_id"]}>Local only. No funds will be sent.</span>
+        </label>
+        <label
+          :if={@row["submission_integration_id"]}
+          class="rounded border border-amber-400 p-3 text-amber-100"
+        >
+          <input type="checkbox" required name="submit_refund" value="true" />
+          I authorize Store to submit this refund to Paystack Test Mode and verify settlement.
         </label>
         <button
           type="submit"
           phx-disable-with="Reserving…"
           class="min-h-11 rounded bg-neutral-100 p-2 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
-        >Confirm reservation</button>
+        >{if @row["submission_integration_id"],
+          do: "Approve Test Mode submission",
+          else: "Confirm reservation"}</button>
       </form>
     </details>
     """

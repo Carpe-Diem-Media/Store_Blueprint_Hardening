@@ -21,6 +21,8 @@ defmodule StoreWeb.Params.Admin.LateCheckoutParams do
           currency: row["currency"],
           amount_minor: amount,
           reason: params["reservation_reason"],
+          submit?: params["submit_refund"] == "true",
+          submission_integration_id: row["submission_integration_id"],
           customer_confirmed?: params["customer_confirmed"] == "true",
           confirmed?: params["confirmed"] == "true"
         })

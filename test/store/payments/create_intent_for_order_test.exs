@@ -39,6 +39,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Workers.ProcessRefundWebhookReceiptWorker
   alias Store.Workers.ProcessSubscriptionRenewalWorker
   alias Store.Workers.ProcessWebhookReceiptWorker
+  alias Store.Workers.ReconcileLateRefundsWorker
   alias Store.Workers.RecoverPaystackCheckoutWorker
 
   setup context do
@@ -48,6 +49,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
+      context[:jc284_late_dispatch_race] -> setup_disposable_database!("late_dispatch")
       true -> Store.DataCase.setup_sandbox(context)
     end
 
@@ -720,7 +722,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
-  defp start_blocked_claim(id, blocker) do
+  defp start_blocked_claim(id, blocker, dispatch \\ Payments.PaystackRefundDispatch) do
     parent = self()
 
     {pid, monitor} =
@@ -728,7 +730,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         Repo.checkout(fn ->
           [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
           send(parent, {:claim_backend, self(), backend})
-          :ok = Payments.PaystackRefundDispatch.run_for_system(id)
+          :ok = dispatch.run_for_system(id)
         end)
       end)
 
@@ -809,23 +811,26 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     plug = fn
       %{method: "POST", request_path: "/refund"} = conn ->
+        refute Repo.in_transaction?()
         {:ok, raw, conn} = Plug.Conn.read_body(conn)
         send(owner, {:refund_post, Jason.decode!(raw)})
         if status == :interrupt, do: Process.exit(self(), :kill)
+
         Plug.Conn.send_resp(conn, 504, "")
 
       %{method: "GET", request_path: "/refund"} = conn ->
+        refute Repo.in_transaction?()
         send(owner, :refund_lookup)
         assert URI.decode_query(conn.query_string) == %{"reference" => data.refund_reference}
 
         row = %{
           transaction: 123_456_789,
-          integration: 42,
-          id: 123,
+          integration: Map.get(data, :integration, 42),
+          id: Map.get(data, :provider_refund_id, 123),
           reference: data.refund_reference,
-          currency: "ZAR",
+          currency: Map.get(data, :currency, "ZAR"),
           amount: String.to_integer(data.amount),
-          domain: "test",
+          domain: Map.get(data, :domain, "test"),
           status: status
         }
 
@@ -1848,6 +1853,367 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     assert [%{"reserved_minor" => ^reserved, "available_minor" => ^available}] =
              reviews(review_staff!(), checkout)
+  end
+
+  describe "late refund Test Mode dispatch" do
+    setup do
+      for {key, value} <- [
+            paystack_late_refund_test_mode: true,
+            paystack_refund_test_mode: true,
+            paystack_refund_integration_id: 42
+          ] do
+        previous = Application.fetch_env(:store, key)
+        Application.put_env(:store, key, value)
+
+        on_exit(fn ->
+          case previous do
+            :error -> Application.delete_env(:store, key)
+            {:ok, old} -> Application.put_env(:store, key, old)
+          end
+        end)
+      end
+
+      :ok
+    end
+
+    test "local reservations never acquire dispatch on replay and submission changes the key" do
+      {checkout, attempt_id} = cancelled_late_checkout!()
+      admin = reservation_staff!(:admin)
+      amount = checkout.grand_total_minor
+      input = late_refund_input(attempt_id, div(amount, 2), amount)
+      Application.put_env(:store, :paystack_late_refund_test_mode, false)
+
+      assert {:ok, %{id: id}} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      Application.put_env(:store, :paystack_late_refund_test_mode, true)
+
+      assert {:ok, %{id: ^id, replayed?: true}} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 submit_late_refund(input),
+                 recent_step_up()
+               )
+
+      assert [] == late_dispatch(id)
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      refute_received {:refund_post, _}
+
+      remaining = amount - div(amount, 2)
+
+      explicit_local =
+        Map.put(late_refund_input(attempt_id, remaining, remaining), :submit?, false)
+
+      assert {:ok, %{id: local_id}} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 explicit_local,
+                 recent_step_up()
+               )
+
+      assert [] == late_dispatch(local_id)
+    end
+
+    test "explicit submission requires enabled matching approval" do
+      {checkout, attempt_id} = cancelled_late_checkout!()
+      admin = reservation_staff!(:admin)
+
+      input =
+        submit_late_refund(
+          late_refund_input(attempt_id, checkout.grand_total_minor, checkout.grand_total_minor)
+        )
+
+      Application.put_env(:store, :paystack_late_refund_test_mode, false)
+
+      assert {:error, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      Application.put_env(:store, :paystack_late_refund_test_mode, true)
+
+      assert {:error, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 Map.put(input, :submission_integration_id, 43),
+                 recent_step_up()
+               )
+
+      Application.put_env(:store, :paystack_refund_test_mode, false)
+
+      assert {:error, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      Application.put_env(:store, :paystack_refund_test_mode, true)
+      config = Application.fetch_env!(:store, :payments)
+      Application.put_env(:store, :payments, Keyword.put(config, :enabled_providers, []))
+
+      assert {:error, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      assert [] ==
+               Repo.query!(
+                 """
+                 SELECT d.reservation_id FROM late_refund_dispatches d JOIN late_refund_reservations r
+                   ON r.id=d.reservation_id WHERE r.order_id=$1::text::uuid
+                 """,
+                 [checkout.order_id]
+               ).rows
+    end
+
+    test "a partial settlement reduces outstanding once and preserves the unreserved remainder" do
+      {checkout, attempt_id} = cancelled_late_checkout!()
+      admin = reservation_staff!(:admin)
+      gross = checkout.grand_total_minor
+      amount = div(gross, 2)
+      remaining = gross - amount
+      input = submit_late_refund(late_refund_input(attempt_id, amount, gross))
+
+      assert {:ok, %{id: id}} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      data = late_refund_data(id, amount)
+      stub_refund_lookup(data, "processed")
+      Application.put_env(:store, :paystack_late_refund_test_mode, false)
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      Application.put_env(:store, :paystack_late_refund_test_mode, true)
+      Application.put_env(:store, :paystack_refund_integration_id, 43)
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert [[0, 42, "pending", nil]] = late_dispatch(id)
+      refute_received {:refund_post, _}
+      refute_received :refund_lookup
+      Application.put_env(:store, :paystack_refund_integration_id, 42)
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+
+      assert_received {:refund_post,
+                       %{"transaction" => 123_456_789, "amount" => ^amount, "currency" => "ZAR"}}
+
+      assert_received :refund_lookup
+
+      assert {:ok, %{id: ^id, replayed?: true}} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+      assert [
+               %{
+                 "reserved_minor" => 0,
+                 "available_minor" => ^remaining,
+                 "settled_minor" => ^amount,
+                 "outstanding_minor" => ^remaining
+               }
+             ] = reviews(review_staff!(), checkout)
+
+      assert [[adjustment, %NaiveDateTime{}]] =
+               Repo.query!(
+                 "SELECT adjustment_minor, completed_at FROM late_refund_dispatches WHERE reservation_id=$1::text::uuid",
+                 [id]
+               ).rows
+
+      assert adjustment == -amount
+
+      assert {:error, %{code: "REFUND_EXCEEDS_REFUNDABLE"}} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 late_refund_input(attempt_id, gross, remaining),
+                 recent_step_up()
+               )
+
+      second = submit_late_refund(late_refund_input(attempt_id, remaining, remaining))
+
+      assert {:ok, %{id: other}} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, second, recent_step_up())
+
+      stub_refund_lookup(late_refund_data(other, remaining), "processed")
+      assert :ok = Payments.LateRefundDispatch.run_for_system(other)
+      assert [[1, 42, "pending", nil]] = late_dispatch(other)
+      assert late_audit_count(other, "LATE_REFUND_SETTLED") == 0
+    end
+
+    test "pending lookup pins the provider ID and processed lookup settles exactly once" do
+      {checkout, id, amount} = submitted_late_refund!()
+      data = late_refund_data(id, amount)
+      stub_refund_lookup(data, "pending")
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert_receive {:refund_post, %{"reference" => reference, "amount" => ^amount}}
+      assert reference == data.refund_reference
+      assert_received :refund_lookup
+      assert [[1, 42, "pending", "123"]] = late_dispatch(id)
+
+      assert [%{"reserved_minor" => ^amount, "settled_minor" => 0}] =
+               reviews(review_staff!(), checkout)
+
+      make_late_refund_due!(id)
+      stub_refund_lookup(data, "processed")
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert [[2, 42, "processed", "123"]] = late_dispatch(id)
+
+      assert [
+               %{
+                 "outstanding_minor" => 0,
+                 "reserved_minor" => 0,
+                 "settled_minor" => ^amount,
+                 "available_minor" => 0
+               }
+             ] = reviews(review_staff!(), checkout)
+
+      assert late_audit_count(id, "LATE_REFUND_SETTLED") == 1
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert late_audit_count(id, "LATE_REFUND_SETTLED") == 1
+      assert fetch_order!(checkout.order_id).state == :cancelled
+      assert payment_application_count(checkout.order_id) == 0
+    end
+
+    test "mismatched provider identity does not settle; failure releases once" do
+      {checkout, id, amount} = submitted_late_refund!()
+      data = late_refund_data(id, amount)
+      stub_refund_lookup(data, "pending")
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert_received {:refund_post, _}
+      assert_received :refund_lookup
+      make_late_refund_due!(id)
+      stub_refund_lookup(Map.put(data, :provider_refund_id, 456), "processed")
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert_received :refund_lookup
+
+      assert [%{"reserved_minor" => ^amount, "settled_minor" => 0}] =
+               reviews(review_staff!(), checkout)
+
+      assert late_audit_count(id, "LATE_REFUND_SETTLED") == 0
+      make_late_refund_due!(id)
+      stub_refund_lookup(data, "failed")
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert [[_, 42, "failed", "123"]] = late_dispatch(id)
+
+      assert [%{"reserved_minor" => 0, "available_minor" => ^amount, "settled_minor" => 0}] =
+               reviews(review_staff!(), checkout)
+
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert late_audit_count(id, "LATE_REFUND_RELEASED") == 1
+      assert [%{"payment_attempt_id" => attempt_id}] = reviews(review_staff!(), checkout)
+
+      assert {:ok, %{replayed?: false}} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 reservation_staff!(:admin),
+                 late_refund_input(attempt_id, amount, amount),
+                 recent_step_up()
+               )
+
+      assert fetch_order!(checkout.order_id).state == :cancelled
+      assert payment_application_count(checkout.order_id) == 0
+    end
+
+    test "exhausted pending dispatch remains reserved for manual review" do
+      {checkout, id, amount} = submitted_late_refund!()
+      stub_refund_lookup(late_refund_data(id, amount), "pending")
+
+      for _ <- 1..10 do
+        make_late_refund_due!(id)
+        assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      end
+
+      assert [[10, 42, "pending", "123"]] = late_dispatch(id)
+      make_late_refund_due!(id)
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert [[10, 42, "pending", "123"]] = late_dispatch(id)
+      assert_received {:refund_post, _}
+      refute_received {:refund_post, _}
+
+      assert [%{"reserved_minor" => ^amount, "manual_review" => true}] =
+               reviews(review_staff!(), checkout)
+
+      assert late_audit_count(id, "LATE_REFUND_RELEASED") == 0
+      assert late_audit_count(id, "LATE_REFUND_SETTLED") == 0
+    end
+
+    @tag real_connections: true, jc284_late_dispatch_race: true
+    test "a crashed first claimant is recovered by lookup without a second POST" do
+      {checkout, id, amount} = submitted_late_refund!()
+      data = late_refund_data(id, amount)
+      stub_refund_lookup(data, :interrupt)
+
+      {:ok, {{winner, first_monitor}, {loser, second_monitor}}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM late_refund_dispatches WHERE reservation_id=$1::text::uuid FOR UPDATE",
+              [id]
+            ).rows
+
+          # Both workers select the due row before either can commit the claim.
+          {first, blocker} = start_blocked_claim(id, holder, Payments.LateRefundDispatch)
+          {second, _} = start_blocked_claim(id, blocker, Payments.LateRefundDispatch)
+          {first, second}
+        end)
+
+      assert_receive {:refund_post, %{"reference" => reference}}, 5000
+      assert reference == data.refund_reference
+      assert_receive {:DOWN, ^first_monitor, :process, ^winner, :killed}, 5000
+      assert_receive {:DOWN, ^second_monitor, :process, ^loser, :normal}, 5000
+      refute_received {:refund_post, _}
+      refute_received :refund_lookup
+      assert [[1, 42, "pending", nil]] = late_dispatch(id)
+      make_late_refund_due!(id)
+      stub_refund_lookup(data, "processed")
+      assert :ok = ReconcileLateRefundsWorker.perform(%Oban.Job{})
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert [[2, 42, "processed", "123"]] = late_dispatch(id)
+      assert [%{"settled_minor" => ^amount}] = reviews(review_staff!(), checkout)
+      assert late_audit_count(id, "LATE_REFUND_SETTLED") == 1
+      assert fetch_order!(checkout.order_id).state == :cancelled
+    end
+  end
+
+  defp submit_late_refund(input),
+    do: input |> Map.put(:submit?, true) |> Map.put(:submission_integration_id, 42)
+
+  defp submitted_late_refund! do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    amount = checkout.grand_total_minor
+    input = submit_late_refund(late_refund_input(attempt_id, amount, amount))
+
+    assert {:ok, %{id: id}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               reservation_staff!(:admin),
+               input,
+               recent_step_up()
+             )
+
+    {checkout, id, amount}
+  end
+
+  defp late_refund_data(id, amount),
+    do: %{
+      refund_reference: "refund-" <> String.replace(id, "-", ""),
+      amount: Integer.to_string(amount)
+    }
+
+  defp late_dispatch(id) do
+    Repo.query!(
+      "SELECT attempts, integration_id, status, provider_refund_id FROM late_refund_dispatches WHERE reservation_id=$1::text::uuid",
+      [id]
+    ).rows
+  end
+
+  defp make_late_refund_due!(id) do
+    Repo.query!(
+      "UPDATE late_refund_dispatches SET next_attempt_at=timezone('utc',now()) WHERE reservation_id=$1::text::uuid",
+      [id]
+    )
+  end
+
+  defp late_audit_count(id, action) do
+    [[count]] =
+      Repo.query!(
+        "SELECT count(*) FROM audit_logs WHERE record_id=$1::text::uuid AND action=$2",
+        [id, action]
+      ).rows
+
+    count
   end
 
   defp cancelled_late_checkout! do

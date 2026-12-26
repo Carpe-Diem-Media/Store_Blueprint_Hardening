@@ -218,7 +218,7 @@ For a single customer case, set `order_ref` to the original Store order referenc
 
 1. Match the order, intent, reference, transaction ID, ZAR minor units and observation time. Check each distinct transaction separately. Repeated verification of one transaction is one case. Keep identifiers in the authorized case record.
 2. `deadline_reached` means payment verification crossed the setup window. Leave cancellation and reservation release to the sweep. `setup_expired` confirms that the sweep committed cancellation. `cancellation_unconfirmed` includes ordinary cancellations and older orders without provenance. Investigate the cause separately and never assume expiry. Missing or mismatched evidence is not proof of payment or nonpayment.
-3. Tell the customer the payment is under review and they should not pay again. Confirm their wishes and stock availability. Escalate to the payments owner with the original order and exact charge. Do not revive the order, dispatch goods, grant access, start a subscription or refund from this register. Follow the [approved resolution boundaries](../payments/paystack-integration.md#late-checkout-decisions-jc-284-oq-004-item-10). The only approval available is a local reservation.
+3. Tell the customer the payment is under review and they should not pay again. Confirm their wishes and stock availability. Escalate to the payments owner with the original order and exact charge. Do not revive the order, dispatch goods, grant access, start a subscription or refund from this register. Follow the [approved resolution boundaries](../payments/paystack-integration.md#late-checkout-decisions-jc-284-oq-004-item-10). Only the explicitly approved Test Mode flow below can submit a late refund.
 
 **Reserve a refund.** An admin or super admin can enter their current account password under **Confirm your password** in Late Payment Review. Confirmation returns to the queue and enables reservation forms for 15 minutes. Reapply the original reference filter and check the charge again. Confirmation alone does not reserve or send money.
 
@@ -226,7 +226,25 @@ If the account has no password, refer the case to another authorized administrat
 
 Use **Reserve refund** only on a confirmed expired checkout. Support stays read-only. Match the exact charge by original reference and UTC observation time against the authorized case record. If ambiguous, stop and escalate. Enter the full available balance or a smaller positive amount in ZAR cents. Give a reason without personal or card details. Confirm customer contact, their refund request and the exact amount before submitting. If access or the balance changes, reload and review the case again.
 
-**Reserved** means approved and pending. **Outstanding** stays at the original charge until confirmed settlement. **Available** excludes reservations. After an interrupted submission check these balances before taking further action. Do not report a completed refund, dispatch a refund, combine charges or use a reserved charge for a replacement. This queue cannot settle or release reservations.
+**Local only** creates a reservation without provider work. It can never be promoted, including by replay or by later enabling dispatch. When the queue offers **Approve Test Mode submission**, check the exact charge again and explicitly authorize Store to submit and verify the amount. A new submission requires the separate `:paystack_late_refund_test_mode` application flag, the existing `:paystack_refund_test_mode` adapter flag, the matching positive `:paystack_refund_integration_id`, enabled Paystack and restricted Test Mode credentials. The late flag defaults off. This procedure authorizes no change to those controls and no provider operation.
+
+Refresh the queue after submission. **Settled** counts only verified processed amounts. **Outstanding** is the original charge less settled amounts. **Reserved** includes local and pending approvals. **Available** excludes reservations. Verified failure releases its reservation once. Never combine charges, use a reserved or partially refunded charge for a full replacement, or report a pending amount as refunded.
+
+The separate late refund sweep checks up to ten due approvals per minute. One committed claim allows one POST. Every later claim looks up the same reference even if Store stopped before sending the POST. After ten claims, unresolved amounts remain reserved for **Manual review**. A gate change or integration mismatch pauses work. To investigate a specific original order, use the authorized read-only database console with its reference as `$1`.
+
+```sql
+SELECT r.id, r.amount_minor, d.status, d.attempts, d.next_attempt_at,
+       d.integration_id, d.transaction_id, d.provider_refund_id,
+       'refund-' || replace(r.id::text, '-', '') AS reference,
+       d.adjustment_minor, d.completed_at
+FROM late_refund_reservations r
+JOIN late_refund_dispatches d ON d.reservation_id = r.id
+JOIN orders o ON o.id = r.order_id
+WHERE o.order_ref = $1
+ORDER BY r.id DESC LIMIT 50;
+```
+
+Escalate exhausted, delayed or conflicting cases to the payments owner with the original order and reservation references. Keep provider identifiers in the authorized record. Never reset attempts, manually release funds or submit again to resolve uncertainty. The cancelled order remains final. The following paid-order procedure does not apply to late charges.
 
 ### Paystack Test Mode refund recovery
 

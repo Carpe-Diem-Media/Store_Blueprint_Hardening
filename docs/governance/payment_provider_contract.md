@@ -110,7 +110,7 @@ This struct must be **the only input** to state transition orchestration.
 
 An immutable provider observation is evidence about one event or provider read. It is not itself a terminal Commerce result. The adapter classifies finality for the exact provider transaction as authoritative success, terminal non-success, non-terminal, or unknown. Payments resolves that classification with exact target eligibility and any existing `PaymentApplication` before applying a commercial consequence.
 
-A [late checkout refund reservation](refund_semantics.md#111-verified-late-paystack-test-mode-checkout-charges) is local approval only. It grants no provider dispatch authority and supplies no evidence of settlement.
+A [late checkout refund reservation](refund_semantics.md#111-verified-late-paystack-test-mode-checkout-charges) stays local unless staff explicitly approve Test Mode submission when creating it. The first committed claim authorizes one POST. Only exact GET evidence can settle or release the reservation. The ordinary paid-order refund path remains separate.
 
 Unknown provider finality fails closed. A failure observation from a retry-capable or uncertified state must not mark the PaymentIntent terminal or release irreversible renewal authority. An applied success remains monotonic against late failure or provider noise. Arrival time and webhook order do not establish precedence.
 

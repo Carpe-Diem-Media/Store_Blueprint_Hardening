@@ -1,9 +1,10 @@
 defmodule Store.Payments.LateRefundReservations do
-  @moduledoc "Local approvals against verified, unapplied charges. No refund dispatch or settlement."
+  @moduledoc "Staff approvals against verified, unapplied charges. Only explicit new submissions create work."
 
   alias Store.Accounts.LateRefundStepUp
   alias Store.Admin.{AuditLog, Authorization}
   alias Store.Payments.Inputs.ReserveLateRefundInput
+  alias Store.Payments.LateRefundDispatch
   alias Store.Repo
   alias Store.Support.AshNotifications
   alias Store.Support.Errors.Error
@@ -61,7 +62,8 @@ defmodule Store.Payments.LateRefundReservations do
     end
   end
 
-  defp lock_charge(attempt_id) do
+  @doc false
+  def lock_charge(attempt_id) do
     result =
       Repo.query!(
         """
@@ -96,7 +98,8 @@ defmodule Store.Payments.LateRefundReservations do
         SELECT v.order_id::text, v.provider_transaction_id, v.amount_minor,
                v.amount_minor - COALESCE((
                  SELECT SUM(r.amount_minor)::bigint FROM late_refund_reservations r
-                 WHERE r.payment_intent_id = v.payment_intent_id
+                 LEFT JOIN late_refund_dispatches d ON d.reservation_id = r.id
+                 WHERE d.status IS DISTINCT FROM 'failed' AND r.payment_intent_id = v.payment_intent_id
                    AND r.provider_transaction_id = v.provider_transaction_id
                ), 0)
         FROM paystack_late_checkouts v
@@ -144,8 +147,9 @@ defmodule Store.Payments.LateRefundReservations do
       Repo.query!(
         """
         SELECT id::text, actor_id::text, payment_intent_id::text, provider_transaction_id,
-               amount_minor, available_before_minor, reason
-        FROM late_refund_reservations WHERE request_id = $1::text::uuid
+               amount_minor, available_before_minor, reason,
+               (SELECT d.integration_id FROM late_refund_dispatches d WHERE d.reservation_id = r.id)
+        FROM late_refund_reservations r WHERE request_id = $1::text::uuid
         """,
         [input.request_id]
       )
@@ -156,7 +160,8 @@ defmodule Store.Payments.LateRefundReservations do
       charge.transaction,
       input.amount_minor,
       input.expected_available_minor,
-      input.reason
+      input.reason,
+      input.submission_integration_id
     ]
 
     case result.rows do
@@ -173,6 +178,11 @@ defmodule Store.Payments.LateRefundReservations do
 
   defp approve(input, actor_id, charge) do
     cond do
+      input.submit? and LateRefundDispatch.integration() != input.submission_integration_id ->
+        Repo.rollback(
+          Error.new("REFUND_NOT_ALLOWED", "Test Mode submission is unavailable or changed")
+        )
+
       input.expected_available_minor != charge.available ->
         Repo.rollback(Error.new("STALE_RECORD", "The available balance changed"))
 
@@ -213,19 +223,40 @@ defmodule Store.Payments.LateRefundReservations do
       )
 
     case result.rows do
-      [[id]] -> audit(id, actor_id, input)
-      [] -> replay(input, actor_id, charge)
+      [[id]] ->
+        if input.submit? do
+          :ok =
+            LateRefundDispatch.record(
+              id,
+              input.submission_integration_id,
+              charge,
+              input.amount_minor
+            )
+        end
+
+        notifications =
+          audit!(id, actor_id, "LATE_REFUND_RESERVED", input.request_id, %{
+            amount_minor: input.amount_minor,
+            currency: input.currency,
+            submission_approved: input.submit?
+          })
+
+        {%{id: id, replayed?: false}, notifications}
+
+      [] ->
+        replay(input, actor_id, charge)
     end
   end
 
-  defp audit(id, actor_id, input) do
+  @doc false
+  def audit!(id, actor_id, action, request_id, meta) do
     attrs = %{
-      action: "LATE_REFUND_RESERVED",
+      action: action,
       actor_id: actor_id,
       record_id: id,
       resource: "late_refund_reservations",
-      request_id: input.request_id,
-      meta: %{amount_minor: input.amount_minor, currency: input.currency}
+      request_id: request_id,
+      meta: meta
     }
 
     AuditLog
@@ -237,7 +268,7 @@ defmodule Store.Payments.LateRefundReservations do
       context: %{system?: true}
     )
     |> case do
-      {:ok, _, notifications} -> {%{id: id, replayed?: false}, notifications}
+      {:ok, _, notifications} -> notifications
       {:error, _} -> Repo.rollback(Error.new("INTERNAL_ERROR", "Unable to audit reservation"))
     end
   end
