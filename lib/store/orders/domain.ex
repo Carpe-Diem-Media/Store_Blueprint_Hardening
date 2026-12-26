@@ -337,7 +337,7 @@ defmodule Store.Orders do
     stale_pending_provider_setup_orders(cutoff, batch_size)
     |> Enum.reduce_while(
       {:ok, %{swept_count: 0, released_count: 0, order_ids: [], notifications: []}},
-      &sweep_pending_provider_setup_order(&1, &2, now)
+      &sweep_pending_provider_setup_order(&1, &2, now, cutoff)
     )
     |> finalize_pending_provider_setup_sweep_notifications()
   end
@@ -673,9 +673,10 @@ defmodule Store.Orders do
   defp sweep_pending_provider_setup_order(
          %Order{id: order_id} = order,
          {:ok, acc},
-         now
+         now,
+         cutoff
        ) do
-    case cancel_stale_pending_provider_setup(order, now) do
+    case cancel_stale_pending_provider_setup(order, now, cutoff) do
       {:ok, %{released_count: released_count, notifications: notifications}} ->
         {:cont,
          {:ok,
@@ -694,8 +695,11 @@ defmodule Store.Orders do
     end
   end
 
-  defp cancel_stale_pending_provider_setup(%Order{id: order_id}, now) do
-    cancel_stale_pending_provider_setup_transaction(order_id, now)
+  defp cancel_stale_pending_provider_setup(%Order{id: order_id}, now, cutoff) do
+    case cancel_stale_pending_provider_setup_transaction(order_id, now, cutoff) do
+      {:error, :skip} -> {:skip, :no_longer_stale}
+      result -> result
+    end
   end
 
   @doc "Shared deadline policy for checkout verification and stale setup cancellation."
@@ -791,14 +795,14 @@ defmodule Store.Orders do
     end
   end
 
-  defp cancel_stale_pending_provider_setup_transaction(order_id, now) do
+  defp cancel_stale_pending_provider_setup_transaction(order_id, now, cutoff) do
     Repo.transaction(fn ->
       case locked_pending_provider_setup_order(order_id) do
         nil ->
           Repo.rollback(:skip)
 
         %Order{} = locked_order ->
-          maybe_cancel_locked_pending_provider_setup(locked_order, now)
+          maybe_cancel_locked_pending_provider_setup(locked_order, now, cutoff)
       end
     end)
   end
@@ -812,11 +816,29 @@ defmodule Store.Orders do
     )
   end
 
-  defp maybe_cancel_locked_pending_provider_setup(%Order{} = locked_order, now) do
+  defp maybe_cancel_locked_pending_provider_setup(%Order{} = locked_order, now, cutoff) do
+    if is_nil(locked_order.provider_setup_started_at) or
+         DateTime.compare(locked_order.provider_setup_started_at, cutoff) == :gt do
+      Repo.rollback(:skip)
+    end
+
     with {:ok, release_result} <-
            InventoryReservations.release_reservations_for_order(locked_order.id, now: now),
          {:ok, _cancelled_order, notifications} <-
            cancel_pending_provider_setup_order(locked_order) do
+      Repo.query!(
+        """
+        INSERT INTO provider_setup_expiries (order_id, setup_started_at, expired_at, released_count)
+        VALUES ($1::text::uuid, $2, $3, $4)
+        """,
+        [
+          locked_order.id,
+          DateTime.to_naive(locked_order.provider_setup_started_at),
+          now |> DateTime.truncate(:microsecond) |> DateTime.to_naive(),
+          release_result.released_count
+        ]
+      )
+
       %{released_count: release_result.released_count, notifications: notifications}
     else
       {:error, reason} -> Repo.rollback(reason)

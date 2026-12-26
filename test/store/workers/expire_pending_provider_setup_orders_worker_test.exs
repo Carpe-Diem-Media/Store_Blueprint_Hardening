@@ -34,7 +34,20 @@ defmodule Store.Workers.ExpirePendingProviderSetupOrdersWorkerTest do
 
     assert pending_order.state == :pending_provider_setup
 
+    expired_at = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    assert {:ok, %{swept_count: 1, released_count: 1}} =
+             ExpirePendingProviderSetupOrdersWorker.sweep(expired_at, source: :test)
+
+    assert expiry_rows(order.id) == [
+             [DateTime.to_naive(stale_started_at), DateTime.to_naive(expired_at), 1]
+           ]
+
     assert :ok = perform_job(ExpirePendingProviderSetupOrdersWorker, %{})
+
+    assert expiry_rows(order.id) == [
+             [DateTime.to_naive(stale_started_at), DateTime.to_naive(expired_at), 1]
+           ]
 
     swept_order = fetch_order!(order.id)
     assert swept_order.state == :cancelled
@@ -68,6 +81,7 @@ defmodule Store.Workers.ExpirePendingProviderSetupOrdersWorkerTest do
     fresh_order = fetch_order!(order.id)
     assert fresh_order.state == :pending_provider_setup
     assert %DateTime{} = fresh_order.provider_setup_started_at
+    assert expiry_rows(order.id) == []
   end
 
   test "sweep is a no-op for an empty backlog" do
@@ -122,6 +136,14 @@ defmodule Store.Workers.ExpirePendingProviderSetupOrdersWorkerTest do
     assert recovered_order.state == :pending_payment
     assert is_nil(recovered_order.provider_setup_started_at)
     assert recovered_payment_intent.state == :submitted
+    assert expiry_rows(order.id) == []
+  end
+
+  defp expiry_rows(order_id) do
+    Repo.query!(
+      "SELECT setup_started_at, expired_at, released_count FROM provider_setup_expiries WHERE order_id = $1::text::uuid",
+      [order_id]
+    ).rows
   end
 
   defp fetch_order!(order_id) do

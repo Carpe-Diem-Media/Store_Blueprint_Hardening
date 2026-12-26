@@ -81,6 +81,12 @@ Order transitions to paid only when:
 - Duplicate redirect/callback: enqueue-only and NOOP if already processed
 - Duplicate begin_checkout: returns existing pending_payment order
 
+### 4.3 Late Paystack Test Mode checkout success
+
+Check the current setup window under the order and intent locks. A certified late success on a pending setup places a review hold. A held order cannot accept another payment, resume a redirect or complete local setup. The stale setup sweep rechecks the locked cutoff and commits expiry provenance with reservation release and cancellation. Cancellation stays final even if verification completes later.
+
+The [review register](../operations/production_runbook.md#late-paystack-checkout-review) requires exact verified evidence. Acknowledging a captured receipt must not create a payment application or dispatch paid effects. Count each intent and provider transaction once. Cancellation without an expiry record does not establish the cause. The original linking and refund rules remain in force.
+
 ## 5) Side effects exactly-once (MUST)
 All “paid” side effects must be guarded by a durable idempotency record:
 - inventory reservation consume

@@ -12,6 +12,7 @@ defmodule Store.Payments.Interlocks do
   alias Store.Orders.Order
 
   alias Store.Payments.{
+    LateCheckouts,
     ObservationEvidence,
     ObservationReconciliation,
     PaidHandoffs,
@@ -417,28 +418,49 @@ defmodule Store.Payments.Interlocks do
     case {collection_financial_outcome(outcome),
           observation_certifies_collection_outcome?(payment_intent, observation, outcome)} do
       {financial_outcome, true} when is_atom(financial_outcome) ->
-        with :ok <- validate_persisted_evidence(payment_intent, observation, evidence),
-             {:ok, _certification} <-
-               PaymentOutcomeCertification
-               |> Ash.Changeset.for_create(
-                 :record,
-                 %{
-                   payment_intent_id: payment_intent.id,
-                   payment_attempt_id: evidence.id,
-                   financial_outcome: Atom.to_string(financial_outcome)
-                 },
-                 context: %{system?: true}
-               )
-               |> Ash.create(
-                 domain: Store.Payments,
-                 authorize?: false,
-                 context: %{system?: true}
-               ) do
-          {:ok, evidence.id}
+        with :ok <- validate_persisted_evidence(payment_intent, observation, evidence) do
+          changeset =
+            Ash.Changeset.for_create(
+              PaymentOutcomeCertification,
+              :record,
+              %{
+                payment_intent_id: payment_intent.id,
+                payment_attempt_id: evidence.id,
+                financial_outcome: Atom.to_string(financial_outcome)
+              },
+              context: %{system?: true}
+            )
+
+          certify_outcome(payment_intent, outcome, evidence.id, changeset)
         end
 
       _ ->
         {:ok, nil}
+    end
+  end
+
+  # Defer new checkout success until the same locks protect certification,
+  # the setup deadline decision and either the hold or the paid application.
+  defp certify_outcome(
+         %PaymentIntent{
+           provider: :paystack,
+           purpose: :order_checkout,
+           provider_request_reference: "checkout-" <> _
+         },
+         :authoritative_success,
+         id,
+         changeset
+       ),
+       do: {:ok, {:pending_checkout, id, changeset}}
+
+  defp certify_outcome(_, _, id, changeset) do
+    with {:ok, _} <-
+           Ash.create(changeset,
+             domain: Store.Payments,
+             authorize?: false,
+             context: %{system?: true}
+           ) do
+      {:ok, id}
     end
   end
 
@@ -642,7 +664,8 @@ defmodule Store.Payments.Interlocks do
          %PaymentIntent{} = payment_intent,
          verified_correction?,
          payment_attempt_id,
-         source \\ :standard
+         source \\ :standard,
+         checkout_certification \\ nil
        ) do
     started_at = System.monotonic_time()
 
@@ -661,7 +684,8 @@ defmodule Store.Payments.Interlocks do
                  order,
                  verified_correction?,
                  payment_attempt_id,
-                 source
+                 source,
+                 checkout_certification
                )
              end)
              |> normalize_transaction_result(),
@@ -695,6 +719,17 @@ defmodule Store.Payments.Interlocks do
            :ok <- maybe_enqueue_subscriptions(result, renewal_attempt_lookup) do
         {:ok, result}
       else
+        {:ok, :late_checkout_review, notifications} ->
+          :ok =
+            AshNotifications.notify_post_commit(notifications,
+              context: %{flow: :late_checkout_review, payment_intent_id: payment_intent.id}
+            )
+
+          {:error,
+           Error.new("PAYMENT_EVENT_UNVERIFIED", "order is not in a payable state", %{
+             late_checkout_review: true
+           })}
+
         false ->
           {:error,
            Error.new("PAYMENT_EVENT_UNVERIFIED", "payment intent is not attached to an order")}
@@ -1282,6 +1317,15 @@ defmodule Store.Payments.Interlocks do
   end
 
   defp apply_resolved_outcome(
+         intent,
+         :authoritative_success,
+         source,
+         {:pending_checkout, id, changeset}
+       ) do
+    apply_payment_success_once_internal(intent, true, id, source, changeset)
+  end
+
+  defp apply_resolved_outcome(
          payment_intent,
          :authoritative_success,
          source,
@@ -1860,15 +1904,31 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
+  defp certify_locked_checkout!(nil), do: []
+
+  defp certify_locked_checkout!(changeset) do
+    case Ash.create(changeset,
+           domain: Store.Payments,
+           authorize?: false,
+           context: %{system?: true},
+           return_notifications?: true
+         ) do
+      {:ok, _, notifications} -> notifications
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
   defp run_apply_payment_success_once(
          payment_intent,
          order,
          verified_correction?,
          payment_attempt_id,
-         source
+         source,
+         checkout_certification
        ) do
     lock_order!(order.id)
     lock_payment_intent!(payment_intent.id)
+    certification_notifications = certify_locked_checkout!(checkout_certification)
 
     with {:ok, current_intent} <- fetch_payment_intent(payment_intent.id),
          {:ok, current_order} <- fetch_order(order.id),
@@ -1883,7 +1943,17 @@ defmodule Store.Payments.Interlocks do
              payment_attempt_id,
              :verified_success
            ),
-         :ok <- check_recovery_window(source, existing_application, current_intent, current_order),
+         window =
+           check_recovery_window(source, existing_application, current_intent, current_order),
+         :ok <-
+           LateCheckouts.check_application(
+             current_order,
+             current_intent,
+             existing_application,
+             verified_correction?,
+             payment_attempt_id
+           ),
+         :ok <- window,
          {:ok, status} <-
            insert_payment_application(
              current_order.id,
@@ -1904,7 +1974,7 @@ defmodule Store.Payments.Interlocks do
          result = apply_once_result(status, updated_order, updated_intent),
          :ok <- maybe_enqueue_digital_grants(result, renewal_attempt_lookup),
          :ok <- PaidHandoffs.record_for_system(result, renewal_attempt_lookup) do
-      notifications = intent_notifications ++ order_notifications
+      notifications = certification_notifications ++ intent_notifications ++ order_notifications
 
       {:ok,
        %{
@@ -1914,6 +1984,7 @@ defmodule Store.Payments.Interlocks do
            Map.get(settlement_result, :inventory_variant_ids_to_invalidate, [])
        }, notifications}
     else
+      :late_checkout_review -> {:ok, :late_checkout_review, certification_notifications}
       {:error, %Error{} = error} -> Repo.rollback(error)
       {:error, other} -> Repo.rollback(other)
     end

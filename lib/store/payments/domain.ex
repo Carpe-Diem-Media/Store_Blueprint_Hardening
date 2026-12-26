@@ -19,6 +19,7 @@ defmodule Store.Payments do
 
   alias Store.Payments.{
     Interlocks,
+    LateCheckouts,
     ObservationEvidence,
     PaymentIntent,
     PaystackPurchaseBinding,
@@ -29,6 +30,7 @@ defmodule Store.Payments do
 
   alias Store.Payments.Types.ProviderObservation
   alias Store.Repo
+  alias Store.Support.AshNotifications
   alias Store.Support.Errors.{Error, Normalize}
   alias Store.Support.Telemetry.RepoStats
   alias Store.Workers.RecoverPaystackCheckoutWorker
@@ -112,6 +114,7 @@ defmodule Store.Payments do
              :ok <- ensure_totals_finalized(checkout),
              {:ok, checkout} <- ensure_order_payable(checkout),
              :ok <- ensure_payable_total(checkout),
+             :ok <- ensure_checkout_not_held(checkout.order_id),
              :ok <- Providers.ensure_enabled_provider(input.provider),
              {:ok, has_subscription_lines?} <- order_has_subscription_lines(checkout.order_id),
              {:ok, provider_context} <-
@@ -206,6 +209,7 @@ defmodule Store.Payments do
       ) do
     with :ok <- Providers.ensure_enabled_provider(:paystack),
          false <- provider_reference_present?(intent),
+         false <- LateCheckouts.held?(id),
          true <- intent.provider_request_reference == checkout_request_reference(:paystack, id),
          {:ok, subscription?} <- order_has_subscription_lines(id),
          true <-
@@ -229,12 +233,12 @@ defmodule Store.Payments do
           %{eligibility: :eligible, observation: %{normalized_outcome: :authoritative_success}} =
             result} <-
            Store.Payments.Facade.observe_payment_intent_for_system(input),
-         true <- DateTime.before?(DateTime.utc_now(), deadline),
          {:ok, %{outcome: outcome}}
          when outcome in [:authoritative_success, :already_applied_success] <-
            Interlocks.apply_observed_payment_outcome(result, :paystack_checkout_recovery) do
       :ok
     else
+      {:error, %{meta: %{late_checkout_review: true}}} -> :ok
       {:error, :checkout_recovery_closed} -> :ok
       _ -> {:unresolved, deadline}
     end
@@ -482,7 +486,8 @@ defmodule Store.Payments do
          provider_context
        ) do
     with {:ok, updated_checkout} <- mark_provider_setup_pending(checkout),
-         :ok <- schedule_checkout_recovery(payment_intent) do
+         :ok <- schedule_checkout_recovery(payment_intent),
+         :ok <- ensure_checkout_not_held(payment_intent.order_id) do
       payment_intent
       |> request_provider_reference_phase(
         updated_checkout,
@@ -492,6 +497,12 @@ defmodule Store.Payments do
       )
       |> finalize_provider_request(updated_checkout, payment_intent)
     end
+  end
+
+  defp ensure_checkout_not_held(id) do
+    if LateCheckouts.held?(id),
+      do: {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "payment requires staff review")},
+      else: :ok
   end
 
   # Persist the lookup before the POST, even if the caller dies during initialize.
@@ -571,7 +582,8 @@ defmodule Store.Payments do
 
     emit_pending_provider_setup_state(checkout, payment_intent, :before_local_finalize, source)
 
-    with {:ok, payment_intent} <- maybe_submit_payment_intent(payment_intent),
+    with :ok <- ensure_checkout_not_held(checkout.order_id),
+         {:ok, payment_intent} <- maybe_submit_payment_intent(payment_intent),
          {:ok, checkout} <- maybe_mark_provider_setup_ready(checkout) do
       emit_pending_provider_setup_state(checkout, payment_intent, :after_local_finalize, source)
 
@@ -586,8 +598,7 @@ defmodule Store.Payments do
   defp maybe_mark_provider_setup_ready(
          %{order_id: order_id, state: :pending_provider_setup} = checkout
        ) do
-    with {:ok, order} <- fetch_order(order_id),
-         {:ok, updated_order} <- provider_setup_ready(order) do
+    with {:ok, updated_order} <- update_setup(order_id, :ready) do
       {:ok, Map.put(checkout, :state, updated_order.state)}
     end
   end
@@ -790,83 +801,75 @@ defmodule Store.Payments do
   defp provider_to_string(_provider), do: "unknown"
 
   defp mark_provider_setup_pending(%{order_id: order_id} = checkout) do
-    started_at = DateTime.utc_now() |> DateTime.truncate(:microsecond)
-
-    with {:ok, order} <- fetch_order(order_id),
-         {:ok, updated_order} <- begin_provider_setup(order, started_at) do
+    with {:ok, updated_order} <- update_setup(order_id, :start) do
       {:ok, Map.put(checkout, :state, updated_order.state)}
     end
   end
 
-  defp begin_provider_setup(%Order{state: :pending_provider_setup} = order, started_at) do
+  # Serialize refresh and stored URL recovery with the late-payment hold.
+  # Provider requests and notifications stay outside the transaction.
+  defp update_setup(order_id, phase) do
+    result =
+      Repo.transaction(fn ->
+        order = Repo.one(from o in Order, where: o.id == ^order_id, lock: "FOR UPDATE")
+
+        with :ok <- ensure_checkout_not_held(order_id),
+             {:ok, current} <- ensure_order_payable(order) do
+          persist_setup(current, phase)
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    with {:ok, {updated, notifications, event}} <- result,
+         :ok <-
+           AshNotifications.notify_post_commit(notifications,
+             context: %{flow: :provider_setup, order_id: order_id}
+           ) do
+      if event, do: Store.Orders.notify_order_state_change(updated.id, updated.state, event)
+      {:ok, updated}
+    end
+  end
+
+  defp persist_setup(%Order{state: :pending_payment} = order, :ready), do: {order, [], nil}
+
+  defp persist_setup(order, phase) do
+    {action, event, attrs} =
+      case {phase, order.state} do
+        {:ready, _} ->
+          {:provider_setup_ready, :provider_setup_ready, %{}}
+
+        {:start, :pending_provider_setup} ->
+          {:refresh_provider_setup, :provider_setup_refreshed,
+           %{provider_setup_started_at: DateTime.utc_now()}}
+
+        {:start, _} ->
+          {:begin_provider_setup, :provider_setup_started,
+           %{provider_setup_started_at: DateTime.utc_now()}}
+      end
+
     order
-    |> Ash.Changeset.for_update(
-      :refresh_provider_setup,
-      %{provider_setup_started_at: started_at},
-      context: %{system?: true}
+    |> Ash.Changeset.for_update(action, attrs, context: %{system?: true})
+    |> Ash.update(
+      domain: Store.Orders,
+      authorize?: false,
+      context: %{system?: true},
+      return_notifications?: true
     )
-    |> Ash.update(domain: Store.Orders, authorize?: false, context: %{system?: true})
-    |> tap(fn
-      {:ok, updated_order} ->
-        _ =
-          Store.Orders.notify_order_state_change(
-            updated_order.id,
-            updated_order.state,
-            :provider_setup_refreshed
-          )
-
-      _ ->
-        :ok
-    end)
+    |> case do
+      {:ok, updated, notifications} -> {updated, notifications, event}
+      {:error, reason} -> Repo.rollback(reason)
+    end
   end
-
-  defp begin_provider_setup(%Order{} = order, started_at) do
-    order
-    |> Ash.Changeset.for_update(
-      :begin_provider_setup,
-      %{provider_setup_started_at: started_at},
-      context: %{system?: true}
-    )
-    |> Ash.update(domain: Store.Orders, authorize?: false, context: %{system?: true})
-    |> tap(fn
-      {:ok, updated_order} ->
-        _ =
-          Store.Orders.notify_order_state_change(
-            updated_order.id,
-            updated_order.state,
-            :provider_setup_started
-          )
-
-      _ ->
-        :ok
-    end)
-  end
-
-  defp provider_setup_ready(%Order{state: :pending_provider_setup} = order) do
-    order
-    |> Ash.Changeset.for_update(:provider_setup_ready, %{}, context: %{system?: true})
-    |> Ash.update(domain: Store.Orders, authorize?: false, context: %{system?: true})
-    |> tap(fn
-      {:ok, updated_order} ->
-        _ =
-          Store.Orders.notify_order_state_change(
-            updated_order.id,
-            updated_order.state,
-            :provider_setup_ready
-          )
-
-      _ ->
-        :ok
-    end)
-  end
-
-  defp provider_setup_ready(%Order{} = order), do: {:ok, order}
 
   defp recoverable_pending_provider_setup_candidates(limit) do
     Repo.all(
       from(payment_intent in PaymentIntent,
         join: order in Order,
         on: order.id == payment_intent.order_id,
+        left_join: hold in "paystack_checkout_review_holds",
+        on: hold.order_id == order.id,
+        where: is_nil(hold.id),
         where: ^recoverable_pending_provider_setup_dynamic(),
         order_by: [asc: order.provider_setup_started_at, asc: order.id],
         limit: ^limit,
@@ -935,25 +938,15 @@ defmodule Store.Payments do
     end
   end
 
-  defp fetch_order(order_id) when is_binary(order_id) do
-    query =
-      Order
-      |> Ash.Query.filter(expr(id == ^order_id))
-      |> Ash.Query.select([:id, :state, :version, :provider_setup_started_at, :checkout_key])
-
-    case Ash.read(query, domain: Store.Orders, authorize?: false, context: %{system?: true}) do
-      {:ok, [order | _]} -> {:ok, order}
-      {:ok, []} -> {:error, Error.new("ORDER_NOT_FOUND", "order not found")}
-      {:error, error} -> {:error, error}
-    end
-  end
-
   defp recover_pending_provider_setup_candidate({payment_intent, checkout}, {:ok, acc}, source) do
     case time_provider_setup_phase(:local_finalize, payment_intent.provider, fn ->
            reconcile_local_provider_setup(payment_intent, checkout, source: source)
          end) do
       {:ok, _payment_intent, updated_checkout} ->
         {:cont, {:ok, accumulate_recovered_checkout(acc, checkout, updated_checkout)}}
+
+      {:error, %Error{code: "PAYMENT_OUTCOME_UNRESOLVED"}} ->
+        {:cont, {:ok, acc}}
 
       {:error, reason} ->
         {:halt, {:error, reason}}
