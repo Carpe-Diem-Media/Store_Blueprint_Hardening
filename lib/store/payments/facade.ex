@@ -30,6 +30,11 @@ defmodule Store.Payments.Facade do
     to: LateRefundReservations,
     as: :authorize
 
+  @doc "Applies an intact late charge to a new physical order under the original terms."
+  defdelegate replace_late_checkout_for_admin(actor, input, context),
+    to: Store.Payments.LateCheckoutReplacement,
+    as: :replace
+
   @doc "Reserves a local amount for a late checkout refund without contacting the provider."
   defdelegate reserve_late_refund_for_admin(actor, input, context),
     to: LateRefundReservations,

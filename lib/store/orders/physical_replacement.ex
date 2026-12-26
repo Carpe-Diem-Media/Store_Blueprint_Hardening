@@ -1,0 +1,96 @@
+defmodule Store.Orders.PhysicalReplacement do
+  @moduledoc "Copies finalized physical terms inside the locked late checkout transaction."
+
+  alias Store.Repo
+  alias Store.Support.Errors.Error
+  alias Store.Support.ID.OrderRef
+
+  # Copy commercial evidence verbatim. Identity, lifecycle, checkout and stock
+  # belong to the new order. Never rerun pricing against today's catalog.
+  @terms """
+  user_id, shipping_rate_id, shipping_rate_code, shipping_quote_hash,
+  shipping_quote_currency_code, shipping_quote_amount_minor, shipping_weight_grams,
+  shipping_method_code, shipping_rule_id, shipping_zone_id, shipping_effective_from,
+  shipping_effective_to, currency_code, items_subtotal_minor, shipping_total_minor,
+  grand_total_minor, totals_finalized_at, shipping_cost_minor_original,
+  shipping_cost_minor_effective, free_shipping_applied, free_shipping_reason,
+  shipping_tax_minor, tax_total_minor, billing_country_code, billing_region_code,
+  shipping_country_code, shipping_region_code, shipping_postal_code, shipping_recipient_name,
+  shipping_address_line1, shipping_address_line2, shipping_city, shipping_phone, tax_as_of
+  """
+  @lines """
+  line_no, currency, quantity, unit_price_minor, line_total_minor, sku_snapshot,
+  product_title_snapshot, variant_title_snapshot, digital_only_snapshot, variant_id_snapshot,
+  discount_allocated_minor, net_line_total_minor, tax_category_snapshot, tax_rate_id_snapshot,
+  tax_rate_code_snapshot, tax_rate_bps_snapshot, tax_minor
+  """
+  @adjustments """
+  sequence_no, currency, kind, amount_minor, reason, source_kind, source_code, source_id, precedence_rank
+  """
+
+  @doc false
+  def copy_locked!(original_id) do
+    result =
+      Repo.query!(
+        """
+        INSERT INTO orders (id, order_ref, state, version, inserted_at, updated_at, #{@terms})
+        SELECT uuid_generate_v7(), $2, 'pending_payment', 1, timezone('utc',now()), timezone('utc',now()), #{@terms}
+        FROM orders WHERE id=$1::text::uuid AND state='cancelled'
+          AND user_id IS NOT NULL AND totals_finalized_at IS NOT NULL
+          AND billing_country_code IS NULL AND shipping_country_code IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM order_line_items WHERE order_id=$1::text::uuid AND
+              (digital_only_snapshot OR variant_id_snapshot IS NULL OR quantity <= 0
+               OR subscription_plan_id_snapshot IS NOT NULL OR subscription_plan_revision_id_snapshot IS NOT NULL
+               OR subscription_plan_key_snapshot IS NOT NULL OR subscription_interval_unit_snapshot IS NOT NULL
+               OR subscription_interval_count_snapshot IS NOT NULL OR membership_occurrence_key_snapshot IS NOT NULL
+               OR membership_offer_revision_id_snapshot IS NOT NULL)
+          )
+        RETURNING id::text
+        """,
+        [original_id, OrderRef.generate()]
+      )
+
+    case result.rows do
+      [[id]] -> copy_items!(original_id, id)
+      [] -> unsupported!()
+    end
+  end
+
+  defp copy_items!(original_id, id) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        INSERT INTO order_line_items (id, order_id, inserted_at, updated_at, #{@lines})
+        SELECT uuid_generate_v7(), $2::text::uuid, timezone('utc',now()), timezone('utc',now()), #{@lines}
+        FROM order_line_items WHERE order_id=$1::text::uuid
+        RETURNING variant_id_snapshot::text, quantity
+        """,
+        [original_id, id]
+      )
+
+    if rows == [], do: unsupported!()
+
+    %{num_rows: _} =
+      Repo.query!(
+        """
+        INSERT INTO order_adjustments (id, order_id, inserted_at, updated_at, #{@adjustments})
+        SELECT uuid_generate_v7(), $2::text::uuid, timezone('utc',now()), timezone('utc',now()), #{@adjustments}
+        FROM order_adjustments WHERE order_id=$1::text::uuid
+        """,
+        [original_id, id]
+      )
+
+    items = for [variant, quantity] <- rows, do: %{variant_id: variant, quantity: quantity}
+    {id, items}
+  end
+
+  defp unsupported! do
+    Repo.rollback(
+      Error.new(
+        "VALIDATION_ERROR",
+        "A finalized physical order without subscriptions is required"
+      )
+    )
+  end
+end

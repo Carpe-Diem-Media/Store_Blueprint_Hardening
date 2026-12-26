@@ -50,6 +50,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
+      context[:jc284_replacement_race] -> setup_disposable_database!("replacement")
       context[:jc284_late_dispatch_race] -> setup_disposable_database!("late_dispatch")
       true -> Store.DataCase.setup_sandbox(context)
     end
@@ -1264,8 +1265,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert_recovered_checkout!(checkout, restarted)
   end
 
-  defp interrupted_checkout! do
-    {user, checkout} = finalized_paystack_checkout!()
+  defp interrupted_checkout!, do: interrupted_checkout!(finalized_paystack_checkout!())
+
+  defp interrupted_checkout!({user, checkout}) do
     {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
     configure_paystack!(checkout.grand_total_minor, "ongoing", &initialize_timeout/2)
 
@@ -1627,6 +1629,342 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         ] do
       refute_enqueued(worker: worker, args: %{"order_id" => order.id})
     end
+  end
+
+  test "late replacement requires an admin, recent step-up and both confirmations" do
+    {_checkout, attempt_id} = cancelled_late_checkout!()
+    admin = reservation_staff!(:admin)
+    input = replacement_input(attempt_id)
+
+    assert {:error, _} = replace_late(review_staff!(), input)
+    scoped = struct(Store.Accounts.LateRefundStepUp, recent_step_up())
+
+    for proof <- [
+          %{},
+          scoped,
+          %{late_refund_step_up: scoped},
+          Map.put(recent_step_up(), :late_refund_step_up, scoped)
+        ] do
+      assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+               PaymentsFacade.replace_late_checkout_for_admin(admin, input, proof)
+    end
+
+    assert {:error, _} =
+             PaymentsFacade.replace_late_checkout_for_admin(admin, input, %{
+               step_up_at_mono_usec: Store.Support.Time.now_mono_usec() - 86_400_000_000
+             })
+
+    for field <- [:customer_confirmed?, :availability_confirmed?] do
+      assert {:error, _} = replace_late(admin, Map.put(input, field, false))
+    end
+  end
+
+  test "late replacement copies immutable terms, consumes stock and applies the original payment once" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    admin = reservation_staff!(:admin)
+    original = fetch_order!(checkout.order_id)
+    intent = Repo.get_by!(PaymentIntent, order_id: original.id)
+    lines = replacement_lines(original.id)
+    [[variant_id, quantity | _]] = lines
+    stock = replacement_stock(variant_id)
+    input = replacement_input(attempt_id)
+
+    assert {:ok, %{order_id: replacement_id, replayed?: false}} = replace_late(admin, input)
+    assert {:ok, %{order_id: ^replacement_id, replayed?: true}} = replace_late(admin, input)
+    assert {:error, _} = replace_late(reservation_staff!(:super_admin), input)
+    assert {:error, _} = replace_late(admin, replacement_input(attempt_id))
+    assert fetch_order!(original.id) == original
+    replacement = fetch_order!(replacement_id)
+    assert replacement.state == :paid
+    assert replacement.user_id == original.user_id
+    assert replacement.order_ref != original.order_ref
+    assert is_nil(replacement.checkout_key)
+    assert Repo.get!(PaymentIntent, intent.id) == intent
+
+    assert [[allocation_id]] =
+             Repo.query!(
+               "SELECT id::text FROM late_checkout_allocations WHERE replacement_order_id=$1::text::uuid AND actor_id=$2::text::uuid",
+               [replacement_id, admin.id]
+             ).rows
+
+    assert late_audit_count(allocation_id, "LATE_CHECKOUT_ALLOCATED") == 1
+
+    verification = %ObservePaymentIntentInput{payment_intent_id: intent.id}
+    assert {:ok, success} = PaymentsFacade.observe_payment_intent_for_system(verification)
+
+    assert {:error, %{meta: %{late_checkout_review: true}}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+    assert {:ok, %{order_id: ^replacement_id, replayed?: true}} =
+             replace_late(admin, %{input | payment_attempt_id: success.evidence.id})
+
+    assert fetch_order!(original.id) == original
+
+    for field <- [
+          :currency_code,
+          :items_subtotal_minor,
+          :shipping_total_minor,
+          :tax_total_minor,
+          :grand_total_minor,
+          :shipping_recipient_name,
+          :shipping_address_line1,
+          :shipping_city,
+          :shipping_country_code,
+          :shipping_postal_code
+        ] do
+      assert Map.fetch!(replacement, field) == Map.fetch!(original, field)
+    end
+
+    assert replacement_lines(replacement_id) == lines
+    assert replacement_stock(variant_id) == stock - quantity
+    assert payment_application_count(original.id) == 0
+
+    assert [%PaymentApplication{payment_intent_id: intent_id}] =
+             Repo.all(
+               from application in PaymentApplication,
+                 where: application.order_id == ^replacement_id
+             )
+
+    assert intent_id == intent.id
+
+    assert [
+             %{
+               "allocated_minor" => allocated,
+               "available_minor" => 0,
+               "outstanding_minor" => 0,
+               "settled_minor" => 0
+             }
+           ] =
+             reviews(review_staff!(), checkout)
+
+    assert allocated == checkout.grand_total_minor
+    assert {:error, _} = replace_late(admin, %{input | availability_confirmed?: false})
+
+    assert {:error, _} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(
+                 attempt_id,
+                 checkout.grand_total_minor,
+                 checkout.grand_total_minor
+               ),
+               recent_step_up()
+             )
+
+    assert [["fulfillment"], ["receipt"]] =
+             Repo.query!(
+               """
+               SELECT h.kind FROM paid_handoffs h
+               JOIN payment_applications a ON a.id = h.payment_application_id
+               WHERE a.order_id = $1::text::uuid ORDER BY h.kind
+               """,
+               [replacement_id]
+             ).rows
+
+    Oban.Testing.assert_enqueued(Repo,
+      worker: EnsureFulfillmentForPaidOrderWorker,
+      args: %{"order_id" => replacement_id}
+    )
+  end
+
+  test "a subscription charge cannot fund a physical replacement" do
+    {user, checkout, _plan} = subscription_checkout!()
+    Application.put_env(:store, :paystack_subscription_test_mode, true)
+    Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
+    interrupted = interrupted_checkout!({user, checkout})
+
+    {_, attempt_id} =
+      cancelled_late_checkout!(interrupted, {:subscription, to_string(user.email)}, 831_763)
+
+    assert {:error, %{code: "VALIDATION_ERROR"}} =
+             replace_late(reservation_staff!(:admin), replacement_input(attempt_id))
+
+    assert [%{"allocated_minor" => 0}] = reviews(review_staff!(), checkout)
+  end
+
+  test "a physical line with digital access cannot use the physical-only replacement" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    [[variant_id | _]] = replacement_lines(checkout.order_id)
+    create_digital_link_for_variant!(variant_id)
+
+    assert {:error, %{code: "VALIDATION_ERROR"}} =
+             replace_late(reservation_staff!(:admin), replacement_input(attempt_id))
+
+    assert [%{"allocated_minor" => 0}] = reviews(review_staff!(), checkout)
+  end
+
+  test "insufficient stock rolls back replacement and leaves the charge refundable" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    [[variant_id | _]] = replacement_lines(checkout.order_id)
+
+    Repo.query!(
+      "UPDATE inventory_items SET stock_on_hand = 0 WHERE variant_id = $1::text::uuid",
+      [variant_id]
+    )
+
+    admin = reservation_staff!(:admin)
+    original = fetch_order!(checkout.order_id)
+
+    before_count =
+      Repo.aggregate(from(order in Order, where: order.user_id == ^original.user_id), :count)
+
+    assert {:error, _} = replace_late(admin, replacement_input(attempt_id))
+
+    assert Repo.aggregate(from(order in Order, where: order.user_id == ^original.user_id), :count) ==
+             before_count
+
+    assert fetch_order!(checkout.order_id).state == :cancelled
+    assert payment_application_count(checkout.order_id) == 0
+    assert [%{"allocated_minor" => 0}] = reviews(review_staff!(), checkout)
+
+    assert {:ok, _} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(
+                 attempt_id,
+                 checkout.grand_total_minor,
+                 checkout.grand_total_minor
+               ),
+               recent_step_up()
+             )
+  end
+
+  test "a partial refund reservation prevents replacement at the original price" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    admin = reservation_staff!(:admin)
+    amount = checkout.grand_total_minor
+
+    assert {:ok, _} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(attempt_id, div(amount, 2), amount),
+               recent_step_up()
+             )
+
+    assert {:error, _} = replace_late(admin, replacement_input(attempt_id))
+  end
+
+  test "a second charge cannot replace an already replaced order but remains refundable" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    admin = reservation_staff!(:admin)
+    amount = checkout.grand_total_minor
+    assert {:ok, _} = replace_late(admin, replacement_input(attempt_id))
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    configure_paystack!(amount, {:card, 123_456_790, "AUTH_fixture"})
+
+    assert :ok =
+             ProcessWebhookReceiptWorker.perform(
+               checkout_receipt_job!(intent.provider_request_reference, amount, 123_456_790)
+             )
+
+    second =
+      Enum.find(
+        reviews(review_staff!(), checkout),
+        &(&1["provider_transaction_id"] == "123456790")
+      )
+
+    assert second["allocated_minor"] == 0
+    assert second["available_minor"] == amount
+    assert {:error, _} = replace_late(admin, replacement_input(second["payment_attempt_id"]))
+
+    assert {:ok, _} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(second["payment_attempt_id"], amount, amount),
+               recent_step_up()
+             )
+  end
+
+  @tag real_connections: true, jc284_replacement_race: true
+  test "replacement serializes with refund reservation and competing replacement" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    admin = reservation_staff!(:admin)
+    input = replacement_input(attempt_id)
+    amount = checkout.grand_total_minor
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    configure_paystack!(amount, {:card, 123_456_790, "AUTH_fixture"})
+
+    assert :ok =
+             ProcessWebhookReceiptWorker.perform(
+               checkout_receipt_job!(intent.provider_request_reference, amount, 123_456_790)
+             )
+
+    second =
+      Enum.find(
+        reviews(review_staff!(), checkout),
+        &(&1["provider_transaction_id"] == "123456790")
+      )
+
+    # Hold only the intent. The first approval owns the order while waiting for it.
+    {:ok, {winner, refund, replacement}} =
+      Repo.transaction(fn ->
+        [[holder]] =
+          Repo.query!(
+            "SELECT pg_backend_pid() FROM payment_intents WHERE id=$1::text::uuid FOR UPDATE",
+            [intent.id]
+          ).rows
+
+        {winner, owner} = start_blocked_checkout(holder, fn -> replace_late(admin, input) end)
+
+        {refund, waiter} =
+          start_blocked_checkout(owner, fn ->
+            PaymentsFacade.reserve_late_refund_for_admin(
+              admin,
+              late_refund_input(attempt_id, amount, amount),
+              recent_step_up()
+            )
+          end)
+
+        # PostgreSQL queues the next tuple lock behind the first waiter.
+        {replacement, _} =
+          start_blocked_checkout(waiter, fn ->
+            replace_late(admin, replacement_input(second["payment_attempt_id"]))
+          end)
+
+        {winner, refund, replacement}
+      end)
+
+    assert {:ok, %{order_id: id}} = checkout_result(winner)
+    assert fetch_order!(id).state == :paid
+    assert {:error, %{code: "STALE_RECORD"}} = checkout_result(refund)
+    assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} = checkout_result(replacement)
+
+    assert Enum.sum(Enum.map(reviews(review_staff!(), checkout), & &1["allocated_minor"])) ==
+             amount
+  end
+
+  defp replacement_input(attempt_id) do
+    struct(Store.Payments.Inputs.ReplaceLateCheckoutInput,
+      payment_attempt_id: attempt_id,
+      request_id: Ash.UUIDv7.generate(),
+      customer_confirmed?: true,
+      availability_confirmed?: true
+    )
+  end
+
+  defp replace_late(actor, input),
+    do: PaymentsFacade.replace_late_checkout_for_admin(actor, input, recent_step_up())
+
+  defp replacement_lines(order_id) do
+    Repo.query!(
+      """
+      SELECT variant_id_snapshot::text, quantity, currency, unit_price_minor, line_total_minor,
+             sku_snapshot, product_title_snapshot, variant_title_snapshot, discount_allocated_minor,
+             net_line_total_minor, tax_category_snapshot, tax_rate_id_snapshot::text,
+             tax_rate_code_snapshot, tax_rate_bps_snapshot, tax_minor
+      FROM order_line_items WHERE order_id = $1::text::uuid ORDER BY line_no
+      """,
+      [order_id]
+    ).rows
+  end
+
+  defp replacement_stock(variant_id) do
+    [[stock]] =
+      Repo.query!("SELECT stock_on_hand FROM inventory_items WHERE variant_id = $1::text::uuid", [
+        variant_id
+      ]).rows
+
+    stock
   end
 
   test "late refund reservations enforce authorization, confirmation and available balance" do
@@ -2013,6 +2351,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
       assert adjustment == -amount
 
+      assert {:error, %{code: "STALE_RECORD"}} =
+               replace_late(admin, replacement_input(attempt_id))
+
       assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice ==
                :late_partial_refund
 
@@ -2225,8 +2566,10 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     count
   end
 
-  defp cancelled_late_checkout! do
-    {_, checkout, _, job} = interrupted_checkout!()
+  defp cancelled_late_checkout!,
+    do: cancelled_late_checkout!(interrupted_checkout!(), "success", 123_456_789)
+
+  defp cancelled_late_checkout!({_, checkout, _, job}, response, transaction_id) do
     order = fetch_order!(checkout.order_id)
     future = DateTime.add(order.provider_setup_started_at, 61, :second)
 
@@ -2234,14 +2577,14 @@ defmodule Store.Payments.CreateIntentForOrderTest do
              ExpirePendingProviderSetupOrdersWorker.sweep(future, ttl_seconds: 60)
 
     intent = Repo.get!(PaymentIntent, job.args["payment_intent_id"])
-    configure_paystack!(checkout.grand_total_minor, "success")
+    configure_paystack!(checkout.grand_total_minor, response)
 
     assert :ok =
              ProcessWebhookReceiptWorker.perform(
                checkout_receipt_job!(
                  intent.provider_request_reference,
                  checkout.grand_total_minor,
-                 123_456_789
+                 transaction_id
                )
              )
 
