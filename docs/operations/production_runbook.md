@@ -323,6 +323,7 @@ Subscription replacement remains internal to Test Mode. The minute worker claims
 - `period_elapsed` means the original paid window closed before activation. Escalate for an owner decision. Do not backdate access, change the start or collect a catch-up charge.
 - `evidence_unavailable` means the allocation, consent, terms or payment authority could not be verified. Escalate without selecting another card or clearing the marker.
 - If activation committed but access is missing, inspect ordinary access-effect recovery for the replacement line. Do not replay checkout. Access expires at the original period end. No renewal is scheduled for these subscriptions.
+- For a fixed term ending at or before the funded boundary, verify the scheduled cancellation time and the existing cancellation worker. The tier becomes available once the subscription closes. Do not bypass a duplicate membership error while another checkout, scheduled line or open subscription holds that tier.
 
 ## Paystack Test Mode renewal exceptions
 

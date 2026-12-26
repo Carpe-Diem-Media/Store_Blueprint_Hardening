@@ -2,6 +2,7 @@ defmodule Store.Subscriptions.ReplacementStarts do
   @moduledoc "Durable first-period activation for allocated late subscription lines."
   alias Store.Payments.{LateRefundReservations, LateSubscriptionBinding, PaymentIntent}
   alias Store.Repo
+  alias Store.Subscriptions.MembershipAdmission
 
   # An interrupted batch becomes eligible again. Moving its sort key also
   # prevents a repeatedly failing line from monopolizing the first page.
@@ -47,6 +48,7 @@ defmodule Store.Subscriptions.ReplacementStarts do
          {:ok, %{available: 0} = charge} <-
            LateRefundReservations.verified_charge(intent_id, attempt),
          [[order, line, owner, binding, start]] <- evidence(id, charge),
+         :ok <- MembershipAdmission.lock_owner(owner),
          {:ok, customer, method} <-
            LateSubscriptionBinding.activation_method_locked(owner, charge, binding),
          %PaymentIntent{} = intent <- Repo.get(PaymentIntent, intent_id) do
@@ -91,6 +93,19 @@ defmodule Store.Subscriptions.ReplacementStarts do
       [id, charge.order_id, charge.intent_id, charge.transaction, charge.gross]
     ).rows
   end
+
+  def fixed_end?(
+        %{cancel_at_period_end_at: boundary, source_order_line_item_id: line},
+        %{term_mode: :fixed_end_at, term_end_at: boundary}
+      )
+      when is_binary(line) do
+    Repo.query!(
+      "SELECT 1 FROM late_subscription_starts WHERE replacement_line_id=$1::text::uuid AND activated_at IS NOT NULL",
+      [line]
+    ).num_rows == 1
+  end
+
+  def fixed_end?(_, _), do: false
 
   def review(id, reason) do
     %{num_rows: 1} =

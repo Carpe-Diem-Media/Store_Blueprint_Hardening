@@ -519,6 +519,7 @@ defmodule Store.Subscriptions.Subscription do
         :billing_mode,
         :billing_status_reason,
         :cancel_at_period_end,
+        :cancel_at_period_end_at,
         :started_at,
         :current_period_start_at,
         :current_period_end_at,

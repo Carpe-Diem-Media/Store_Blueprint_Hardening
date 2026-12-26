@@ -15,6 +15,7 @@ defmodule Store.Payments.LateCheckoutReplacement do
   }
 
   alias Store.Repo
+  alias Store.Subscriptions.MembershipAdmission
   alias Store.Support.AshNotifications
   alias Store.Support.Errors.Error
 
@@ -105,8 +106,11 @@ defmodule Store.Payments.LateCheckoutReplacement do
     do: PhysicalReplacement.copy_locked!(charge.order_id)
 
   defp copy!(%ReplaceLateSubscriptionInput{} = input, charge) do
-    case LateSubscriptionBinding.verify_locked(input.binding_id, input.user_id, charge) do
-      {:ok, _} -> PhysicalReplacement.copy_subscription_locked!(charge.order_id)
+    with :ok <- MembershipAdmission.replacement(input.user_id, charge.order_id),
+         {:ok, _} <-
+           LateSubscriptionBinding.verify_locked(input.binding_id, input.user_id, charge) do
+      PhysicalReplacement.copy_subscription_locked!(charge.order_id)
+    else
       {:error, error} -> Repo.rollback(error)
     end
   end
