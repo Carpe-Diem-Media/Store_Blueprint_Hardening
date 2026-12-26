@@ -18,6 +18,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Digital.Workers.IssueGrantsForPaidOrderWorker
   alias Store.Orders.Order
   alias Store.Orders.PaymentApplication
+  alias Store.Orders.PaymentStatus
   alias Store.Payments
   alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
@@ -1915,6 +1916,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
                )
 
       assert [] == late_dispatch(local_id)
+      assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice == :review
     end
 
     test "explicit submission requires enabled matching approval" do
@@ -2011,6 +2013,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
       assert adjustment == -amount
 
+      assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice ==
+               :late_partial_refund
+
       assert {:error, %{code: "REFUND_EXCEEDS_REFUNDABLE"}} =
                PaymentsFacade.reserve_late_refund_for_admin(
                  admin,
@@ -2038,6 +2043,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert reference == data.refund_reference
       assert_received :refund_lookup
       assert [[1, 42, "pending", "123"]] = late_dispatch(id)
+      assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice == :review
 
       assert [%{"reserved_minor" => ^amount, "settled_minor" => 0}] =
                reviews(review_staff!(), checkout)
@@ -2048,6 +2054,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert_received :refund_lookup
       refute_received {:refund_post, _}
       assert [[2, 42, "processed", "123"]] = late_dispatch(id)
+      assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice == :late_full_refund
 
       assert [
                %{
@@ -2081,12 +2088,14 @@ defmodule Store.Payments.CreateIntentForOrderTest do
                reviews(review_staff!(), checkout)
 
       assert late_audit_count(id, "LATE_REFUND_SETTLED") == 0
+      assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice == :review
       make_late_refund_due!(id)
       stub_refund_lookup(data, "failed")
       assert :ok = Payments.LateRefundDispatch.run_for_system(id)
       assert_received :refund_lookup
       refute_received {:refund_post, _}
       assert [[_, 42, "failed", "123"]] = late_dispatch(id)
+      assert PaymentStatus.from_order(fetch_order!(checkout.order_id)).notice == :review
 
       assert [%{"reserved_minor" => 0, "available_minor" => ^amount, "settled_minor" => 0}] =
                reviews(review_staff!(), checkout)

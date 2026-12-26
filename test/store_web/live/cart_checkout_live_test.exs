@@ -17,7 +17,9 @@ defmodule StoreWeb.CartCheckoutLiveTest do
   alias Store.Payments
   alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
+  alias Store.Payments.Inputs.ReserveLateRefundInput
   alias Store.Payments.PaymentIntent
+  alias Store.Payments.Queries.LateCheckoutQuery
   alias Store.Pricing.TaxRate
   alias Store.Repo
   alias Store.Shipping.Facade, as: ShippingFacade
@@ -457,6 +459,108 @@ defmodule StoreWeb.CartCheckoutLiveTest do
              )
   end
 
+  test "open owner views follow exact late refunds, including another charge after full settlement",
+       %{conn: conn} do
+    {buyer, checkout, intent} = interrupted_payment!()
+
+    assert {:ok, %{swept_count: 1}} =
+             Orders.sweep_stale_pending_provider_setup(DateTime.add(DateTime.utc_now(), 61),
+               ttl_seconds: 60
+             )
+
+    verify_late!(intent)
+    enable_simulated_late_refunds()
+    admin = TestFixtures.register_user!()
+    TestFixtures.assign_role!(admin, :admin)
+    session = conn |> with_cart_token(checkout.token) |> Helpers.store_in_session(buyer)
+    order_path = "/account/orders/#{checkout.order_ref}"
+    checkout_path = "/checkout?checkout_key=#{checkout.checkout_key}"
+    {:ok, detail, _} = live(session, order_path)
+    {:ok, view, _} = live(session, checkout_path)
+    for page <- [detail, view], do: assert_review(page, checkout, intent)
+
+    gross = Repo.get!(Order, checkout.order_id).grand_total_minor
+    settle_late_charge!(admin, checkout, 100, 912_345_601)
+
+    for page <- [detail, view] do
+      assert render_until(page, "Partial refund processed") =~ "reviewing the remaining balance"
+      refute has_element?(page, "#pay-now")
+    end
+
+    settle_late_charge!(admin, checkout, gross - 100, 912_345_602)
+
+    for page <- [detail, view] do
+      assert render_until(page, "Refunded in full") =~ "all verified payments"
+      refute render(page) =~ "under review"
+    end
+
+    for path <- [
+          order_path,
+          checkout_path,
+          "/checkout/return?checkout_key=#{checkout.checkout_key}",
+          "/checkout/cancel?checkout_key=#{checkout.checkout_key}"
+        ] do
+      {:ok, page, _} = live(session, path)
+      html = render_until(page, "Refunded in full")
+      assert html =~ "Refunded in full"
+      assert html =~ checkout.order_ref
+      assert html =~ "Do not pay again"
+
+      assert has_element?(
+               page,
+               "#order-payment-notice a[href='mailto:#{Store.Comms.support_email()}']"
+             )
+
+      refute has_element?(page, "#pay-now")
+
+      for private <- [
+            "Private staff reason",
+            intent.provider_request_reference,
+            "812345601",
+            "912345601",
+            "AUTH_private",
+            "If you were charged",
+            "Restart Checkout"
+          ] do
+        refute html =~ private
+      end
+
+      if String.starts_with?(path, "/checkout") do
+        assert render_click(page, "create_payment_intent", %{}) =~ "Refunded in full"
+      end
+    end
+
+    stranger = TestFixtures.register_user!()
+
+    assert {:ok, nil} =
+             Orders.Facade.get_payment_status_for_user(stranger, %Orders.Queries.OrderShowQuery{
+               id: checkout.order_id
+             })
+
+    assert {:error, _} = Checkout.get_payment_status_for_user(stranger, checkout.checkout_key)
+
+    assert {:error, _} =
+             Checkout.get_payment_status_for_user(
+               %{cart_token: Ash.UUIDv7.generate()},
+               checkout.checkout_key
+             )
+
+    verify_late!(intent)
+
+    for page <- [detail, view] do
+      assert render_until(page, "Partial refund processed") =~ "reviewing the remaining balance"
+      refute render(page) =~ "Refunded in full"
+    end
+
+    settle_late_charge!(admin, checkout, gross, 912_345_603)
+
+    for page <- [detail, view],
+        do: assert(render_until(page, "Refunded in full") =~ "Refunded in full")
+
+    assert Repo.get!(Order, checkout.order_id).state == :cancelled
+    refute_received :initialized
+  end
+
   test "held payments block checkout actions on mount and return and cancel stay read-only", %{
     conn: conn
   } do
@@ -642,21 +746,7 @@ defmodule StoreWeb.CartCheckoutLiveTest do
       "confirmed" => "true"
     }
 
-    for {key, value} <- [
-          paystack_refund_test_mode: true,
-          paystack_late_refund_test_mode: true,
-          paystack_refund_integration_id: 42
-        ] do
-      previous = Application.fetch_env(:store, key)
-      Application.put_env(:store, key, value)
-
-      on_exit(fn ->
-        case previous do
-          :error -> Application.delete_env(:store, key)
-          {:ok, old} -> Application.put_env(:store, key, old)
-        end
-      end)
-    end
+    enable_simulated_late_refunds()
 
     assert local |> form(selector, params) |> render_submit() =~ "No funds have been sent"
     assert has_element?(local, selector, "Approve Test Mode submission")
@@ -698,6 +788,91 @@ defmodule StoreWeb.CartCheckoutLiveTest do
     assert has_element?(view, "#late-checkout-list tbody tr", checkout.order_ref)
     refute has_element?(view, "#late-checkout-list tbody tr:nth-child(2)")
     refute has_element?(view, "#late-checkout-next")
+  end
+
+  defp enable_simulated_late_refunds do
+    for {key, value} <- [
+          paystack_refund_test_mode: true,
+          paystack_late_refund_test_mode: true,
+          paystack_refund_integration_id: 42
+        ] do
+      previous = Application.fetch_env(:store, key)
+      Application.put_env(:store, key, value)
+
+      on_exit(fn -> restore_setting(key, previous) end)
+    end
+  end
+
+  defp restore_setting(key, :error), do: Application.delete_env(:store, key)
+  defp restore_setting(key, {:ok, value}), do: Application.put_env(:store, key, value)
+
+  defp settle_late_charge!(admin, checkout, amount, provider_id) do
+    assert {:ok, rows} =
+             PaymentsFacade.list_late_paystack_checkouts_for_admin(
+               admin,
+               %LateCheckoutQuery{order_ref: checkout.order_ref}
+             )
+
+    [charge] = Enum.filter(rows, &(&1["available_minor"] > 0))
+
+    input = %ReserveLateRefundInput{
+      payment_attempt_id: charge["payment_attempt_id"],
+      request_id: Ash.UUIDv7.generate(),
+      expected_available_minor: charge["available_minor"],
+      amount_minor: amount,
+      currency: "ZAR",
+      reason: "Private staff reason",
+      customer_confirmed?: true,
+      confirmed?: true,
+      submit?: true,
+      submission_integration_id: 42
+    }
+
+    assert {:ok, %{id: id}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, input, %{
+               step_up_at_mono_usec: Store.Support.Time.now_mono_usec()
+             })
+
+    reference = "refund-" <> String.replace(id, "-", "")
+
+    plug = fn
+      %{method: "POST", request_path: "/refund"} = conn ->
+        Plug.Conn.send_resp(conn, 504, "")
+
+      %{method: "GET", request_path: "/refund"} = conn ->
+        row = %{
+          id: provider_id,
+          amount: amount,
+          currency: "ZAR",
+          domain: "test",
+          integration: 42,
+          status: "processed",
+          reference: reference,
+          transaction: String.to_integer(charge["provider_transaction_id"])
+        }
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{status: true, data: [row], meta: %{total: 1}})
+        )
+    end
+
+    previous = Application.fetch_env!(:store, :payments)
+
+    try do
+      Application.put_env(
+        :store,
+        :payments,
+        put_in(previous, [:paystack, :request_options], plug: plug)
+      )
+
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+    after
+      Application.put_env(:store, :payments, previous)
+    end
   end
 
   defp assert_review(page, checkout, intent) do
