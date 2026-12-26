@@ -99,6 +99,7 @@ defmodule StoreWeb.Router do
     ash_authentication_live_session :authentication_required,
       on_mount: [{StoreWeb.LiveUserAuth, :live_admin_required}] do
       live("/", AdminLive, :index)
+      live("/late-checkouts", Admin.LateCheckouts.IndexLive, :index)
       live("/subscriptions", Admin.Subscriptions.IndexLive, :index)
       live("/subscriptions/:id", Admin.Subscriptions.ShowLive, :show)
       live("/products", Admin.Products.IndexLive, :index)

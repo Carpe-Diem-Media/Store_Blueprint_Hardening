@@ -17,7 +17,7 @@ defmodule Store.Checkout do
   alias Store.Catalog.{Product, ProductOption, Variant, VariantOptionSelection}
   alias Store.Checkout.CheckoutDraft
   alias Store.Checkout.Inputs.{CheckoutFinalizeInput, CheckoutShippingInput, CheckoutStartInput}
-  alias Store.Orders.{Order, OrderAdjustment, OrderLineItem}
+  alias Store.Orders.{Order, OrderAdjustment, OrderLineItem, PaymentStatus}
   alias Store.Pricing.{TaxRate, TaxShippingContract, TaxShippingEvaluator}
   alias Store.Shipping
   alias Store.Shipping.Inputs.QuoteRequest
@@ -181,6 +181,15 @@ defmodule Store.Checkout do
 
   def get_checkout_for_user(_actor, _checkout_key) do
     {:error, Error.new("VALIDATION_ERROR", "checkout_key must be a string")}
+  end
+
+  @spec get_payment_status_for_user(map() | nil, String.t()) ::
+          {:ok, PaymentStatus.t()} | {:error, Error.t()}
+  def get_payment_status_for_user(actor, checkout_key) when is_binary(checkout_key) do
+    with {:ok, %{order: order}} <- checkout_context_for_user(actor, checkout_key) do
+      {:ok, PaymentStatus.from_order(order)}
+    end
+    |> normalize_result()
   end
 
   @spec get_payment_context_for_user(map() | nil, String.t()) ::

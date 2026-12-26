@@ -764,7 +764,8 @@ defmodule Store.Comms do
     )
   end
 
-  defp support_email do
+  @doc "Public support address shared by customer notices and transactional email."
+  def support_email do
     Application.get_env(:store, :comms, [])
     |> Keyword.get(:support_email, "support@store.local")
   end

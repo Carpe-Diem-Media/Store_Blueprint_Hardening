@@ -4,12 +4,17 @@ defmodule StoreWeb.AccountLive do
   """
 
   use StoreWeb, :live_view
+  alias Store.Admin.Authorization
   alias StoreWeb.Live.EntitlementAware
 
   @impl true
   def mount(_params, _session, socket) do
     {:ok,
      socket
+     |> assign(
+       :payment_reviewer?,
+       Authorization.has_any_role?(socket.assigns.current_user, [:admin, :super_admin, :support])
+     )
      |> EntitlementAware.maybe_subscribe()
      |> EntitlementAware.assign_entitlement_set()}
   end
@@ -35,6 +40,14 @@ defmodule StoreWeb.AccountLive do
           Signed in as {@current_user.email}
         </h1>
         <div class="mt-4 flex flex-wrap gap-2">
+          <.link
+            :if={@payment_reviewer?}
+            id="account-link-late-checkouts"
+            navigate={~p"/admin/late-checkouts"}
+            class="inline-flex min-h-11 items-center rounded-lg border border-neutral-500 px-3 text-sm text-neutral-100 hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-700"
+          >
+            Late Payment Review
+          </.link>
           <.link navigate={~p"/account/downloads"} class="btn btn-sm">
             Downloads
           </.link>

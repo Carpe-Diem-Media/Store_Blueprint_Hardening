@@ -31,6 +31,13 @@ defmodule StoreWeb.AdminLive do
         </p>
 
         <div class="mt-6 flex flex-wrap gap-2">
+          <.button
+            id="admin-link-late-checkouts"
+            navigate={~p"/admin/late-checkouts"}
+            class="inline-flex min-h-11 items-center rounded-lg border border-neutral-500 px-3 text-sm text-neutral-100 hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-700"
+          >
+            Late Payment Review
+          </.button>
           <.button id="admin-link-products" patch={~p"/admin/products"}>
             Products
           </.button>
