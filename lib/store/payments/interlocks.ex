@@ -110,7 +110,7 @@ defmodule Store.Payments.Interlocks do
          {:ok, payload} <- decode_webhook_payload(receipt.raw_body),
          {:ok, canonical} <- normalize_canonical_receipt(receipt.provider, payload),
          {:ok, payment_intent} <- fetch_payment_intent_for_canonical(canonical),
-         {:ok, provider_event_key} <- ingest_provider_event(receipt, canonical),
+         {:ok, _event_key} <- ingest_provider_event(receipt, canonical),
          {:ok, %PaymentAttempt{} = evidence, observation} <-
            record_payment_attempt(payment_intent, receipt, canonical),
          :ok <- validate_canonical_receipt_target(payment_intent, canonical),
@@ -120,7 +120,7 @@ defmodule Store.Payments.Interlocks do
            apply_provider_observation(
              payment_intent,
              observation,
-             provider_event_key,
+             :standard,
              evidence
            ) do
       if outcome in [:unresolved, :reconciliation_required] and
@@ -365,21 +365,26 @@ defmodule Store.Payments.Interlocks do
     end
   end
 
-  def apply_observed_payment_outcome(%{
-        payment_intent: %PaymentIntent{} = payment_intent,
-        observation: %ProviderObservation{} = observation,
-        evidence: %PaymentAttempt{} = evidence
-      }) do
+  def apply_observed_payment_outcome(result, source \\ :standard)
+
+  def apply_observed_payment_outcome(
+        %{
+          payment_intent: %PaymentIntent{} = payment_intent,
+          observation: %ProviderObservation{} = observation,
+          evidence: %PaymentAttempt{} = evidence
+        },
+        source
+      ) do
     with {:ok, current_intent} <- fetch_payment_intent(payment_intent.id),
          {:ok, persisted_evidence} <- fetch_payment_attempt(evidence.id),
          :ok <- validate_persisted_evidence(current_intent, observation, persisted_evidence),
          {:ok, outcome} <-
-           apply_provider_observation(current_intent, observation, nil, persisted_evidence) do
+           apply_provider_observation(current_intent, observation, source, persisted_evidence) do
       {:ok, %{outcome: outcome, payment_intent: current_intent}}
     end
   end
 
-  def apply_observed_payment_outcome(_result),
+  def apply_observed_payment_outcome(_result, _source),
     do: {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "payment observation is invalid")}
 
   def validate_collection_outcome_certification(%ValidateRenewalCollectionOutcomeInput{} = input) do
@@ -636,7 +641,8 @@ defmodule Store.Payments.Interlocks do
   defp apply_payment_success_once_internal(
          %PaymentIntent{} = payment_intent,
          verified_correction?,
-         payment_attempt_id
+         payment_attempt_id,
+         source \\ :standard
        ) do
     started_at = System.monotonic_time()
 
@@ -654,7 +660,8 @@ defmodule Store.Payments.Interlocks do
                  payment_intent,
                  order,
                  verified_correction?,
-                 payment_attempt_id
+                 payment_attempt_id,
+                 source
                )
              end)
              |> normalize_transaction_result(),
@@ -1191,7 +1198,7 @@ defmodule Store.Payments.Interlocks do
   defp apply_provider_observation(
          payment_intent,
          observation,
-         provider_event_key,
+         source,
          %PaymentAttempt{} = evidence
        ) do
     with :ok <- validate_observation_identity(payment_intent, observation),
@@ -1221,7 +1228,7 @@ defmodule Store.Payments.Interlocks do
            apply_resolved_outcome(
              payment_intent,
              outcome,
-             provider_event_key,
+             source,
              certified_payment_attempt_id
            ),
          :ok <-
@@ -1277,7 +1284,7 @@ defmodule Store.Payments.Interlocks do
   defp apply_resolved_outcome(
          payment_intent,
          :authoritative_success,
-         _provider_event_key,
+         source,
          payment_attempt_id
        ) do
     if payment_intent.purpose == :subscription_payment_method_update do
@@ -1290,14 +1297,14 @@ defmodule Store.Payments.Interlocks do
         {:ok, :applied}
       end
     else
-      apply_payment_success_once_internal(payment_intent, true, payment_attempt_id)
+      apply_payment_success_once_internal(payment_intent, true, payment_attempt_id, source)
     end
   end
 
   defp apply_resolved_outcome(
          %PaymentIntent{order_id: order_id} = payment_intent,
          :already_applied_success,
-         _provider_event_key,
+         _source,
          payment_attempt_id
        )
        when is_binary(order_id) do
@@ -1319,7 +1326,7 @@ defmodule Store.Payments.Interlocks do
   defp apply_resolved_outcome(
          _payment_intent,
          :already_applied_success,
-         _provider_event_key,
+         _source,
          _payment_attempt_id
        ) do
     {:error, Error.new("PAYMENT_EVENT_UNVERIFIED", "applied payment has no Order identity")}
@@ -1328,7 +1335,7 @@ defmodule Store.Payments.Interlocks do
   defp apply_resolved_outcome(
          %PaymentIntent{purpose: :subscription_payment_method_update} = payment_intent,
          :verified_terminal_non_success,
-         _provider_event_key,
+         _source,
          _payment_attempt_id
        ),
        do: maybe_cancel_payment_intent(payment_intent)
@@ -1336,7 +1343,7 @@ defmodule Store.Payments.Interlocks do
   defp apply_resolved_outcome(
          payment_intent,
          :verified_terminal_non_success,
-         _provider_event_key,
+         _source,
          payment_attempt_id
        ),
        do: apply_terminal_non_success(payment_intent, payment_attempt_id)
@@ -1344,12 +1351,12 @@ defmodule Store.Payments.Interlocks do
   defp apply_resolved_outcome(
          payment_intent,
          :requires_action,
-         _provider_event_key,
+         _source,
          _payment_attempt_id
        ),
        do: maybe_mark_payment_intent_requires_action(payment_intent)
 
-  defp apply_resolved_outcome(_payment_intent, outcome, _provider_event_key, _payment_attempt_id),
+  defp apply_resolved_outcome(_payment_intent, outcome, _source, _payment_attempt_id),
     do: {:ok, outcome}
 
   defp maybe_record_renewal_collection_outcome(payment_intent, outcome, payment_attempt_id) do
@@ -1857,7 +1864,8 @@ defmodule Store.Payments.Interlocks do
          payment_intent,
          order,
          verified_correction?,
-         payment_attempt_id
+         payment_attempt_id,
+         source
        ) do
     lock_order!(order.id)
     lock_payment_intent!(payment_intent.id)
@@ -1875,6 +1883,7 @@ defmodule Store.Payments.Interlocks do
              payment_attempt_id,
              :verified_success
            ),
+         :ok <- check_recovery_window(source, existing_application, current_intent, current_order),
          {:ok, status} <-
            insert_payment_application(
              current_order.id,
@@ -1909,6 +1918,16 @@ defmodule Store.Payments.Interlocks do
       {:error, other} -> Repo.rollback(other)
     end
   end
+
+  defp check_recovery_window(:paystack_checkout_recovery, nil, intent, order) do
+    case Store.Payments.paystack_checkout_recovery_deadline(intent, order) do
+      {:ok, _deadline} -> :ok
+      :closed -> {:error, :checkout_recovery_closed}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp check_recovery_window(_, _, _, _), do: :ok
 
   defp ensure_payment_application_identity(nil, _payment_intent), do: :ok
 
