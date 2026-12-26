@@ -24,6 +24,12 @@ Sensitive operations must refuse unless within window:
   - required_window_minutes
   - step_up_last_at_utc (nullable, display only)
 
+## Late checkout physical replacements
+
+The queue uses a separate CSRF-protected password POST to `/admin/late-checkouts/replacement-step-up`. Both purposes share the admin request limit, account attempt budget, password verification, signed session and login checks below. A replacement confirmation stores only `late_replacement_step_up` for this purpose. Its distinct proof type carries the user, login token ID, application clock ID and monotonic confirmation time in microseconds. Neither proof unlocks the other action or sets a general timestamp.
+
+Bind the proof to the authenticated login on mount. Revalidate the live login, current admin or super admin role, clock and 15-minute window under the original order and intent locks. Only a separate [explicit replacement approval](checkout_interlocks.md#44-linked-physical-replacement) can allocate the charge.
+
 ## Late checkout refund approvals
 
 The signed browser session stores a scoped `late_refund_step_up` claim. It contains the authenticated user ID, login token ID, application clock ID and `step_up_at_mono_usec`. Only the late checkout reservation context consumes it. Keep the general session timestamp unchanged so this confirmation grants no authority over other operations.

@@ -639,6 +639,171 @@ defmodule StoreWeb.CartCheckoutLiveTest do
     end
   end
 
+  @replace_form "form[phx-submit=replace_checkout]"
+  @confirm_replacement %{"customer_confirmed" => "true", "availability_confirmed" => "true"}
+
+  test "replacement password unlocks only the exact physical command and stale tabs cannot spend twice",
+       %{conn: conn} do
+    {_, checkout, intent, admin, input} = replacement_case!()
+    path = "/admin/late-checkouts?order_ref=#{checkout.order_ref}"
+    session = conn |> init_test_session(%{}) |> Helpers.store_in_session(admin)
+    refund = post(session, "/admin/late-checkouts/step-up", %{"password" => "Password123!"})
+    {:ok, refund_view, _} = live(recycle(refund), path)
+    assert has_element?(refund_view, "form[phx-submit=reserve_refund]")
+    refute has_element?(refund_view, @replace_form)
+
+    assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+             PaymentsFacade.replace_late_checkout_for_admin(admin, input, %{
+               late_replacement_step_up: get_session(refund, :late_refund_step_up)
+             })
+
+    verified = replacement_session(conn, admin, path)
+    proof = get_session(verified, :late_replacement_step_up)
+    refute get_session(verified, :step_up_at_mono_usec)
+
+    for context <- [proof, %{late_refund_step_up: proof}, %{late_replacement_step_up: proof}] do
+      assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+               PaymentsFacade.late_refund_access_for_admin(admin, context)
+    end
+
+    for invalid <- [
+          %{proof | clock_id: "wrong"},
+          %{proof | confirmed_at: proof.confirmed_at - 960_000_000}
+        ] do
+      assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+               PaymentsFacade.replace_late_checkout_for_admin(admin, input, %{
+                 late_replacement_step_up: invalid
+               })
+    end
+
+    {:ok, first, html} = live(recycle(verified), path)
+    {:ok, competing, _} = live(recycle(verified), path)
+    refute html =~ input.payment_attempt_id
+    refute has_element?(first, "form[phx-submit=reserve_refund]")
+    assert has_element?(first, @replace_form, checkout.order_ref)
+
+    assert first |> form(@replace_form, %{"customer_confirmed" => "true"}) |> render_submit() =~
+             "both confirmations"
+
+    assert first
+           |> form(@replace_form, @confirm_replacement)
+           |> render_submit(%{"payment_attempt_id" => Ash.UUIDv7.generate()}) =~
+             "Replacement created"
+
+    refute has_element?(first, @replace_form)
+
+    assert competing |> form(@replace_form, @confirm_replacement) |> render_submit() =~
+             "Replacement unavailable"
+
+    assert Repo.get!(Order, checkout.order_id).state == :cancelled
+
+    assert [[ref, "paid"]] =
+             Repo.query!(
+               """
+               SELECT o.order_ref, o.state FROM late_checkout_allocations a
+               JOIN orders o ON a.replacement_order_id=o.id WHERE a.order_id=$1::text::uuid
+               """,
+               [checkout.order_id]
+             ).rows
+
+    assert render(first) =~ ref
+    verify_late!(intent)
+    {:ok, more, _} = live(recycle(verified), path)
+    refute has_element?(more, @replace_form)
+    {:ok, refunds, _} = live(recycle(refund), path)
+    assert has_element?(refunds, "form[phx-submit=reserve_refund]")
+    refute_received :initialized
+  end
+
+  test "replacement rejects support and a signed-out administrator's open tab", %{conn: conn} do
+    {_, checkout, _, admin, _} = replacement_case!()
+    path = "/admin/late-checkouts?order_ref=#{checkout.order_ref}"
+    support = TestFixtures.register_user!()
+    TestFixtures.assign_role!(support, :support)
+
+    denied =
+      conn
+      |> init_test_session(%{})
+      |> Helpers.store_in_session(support)
+      |> post("/admin/late-checkouts/replacement-step-up", %{"password" => "Password123!"})
+
+    refute get_session(denied, :late_replacement_step_up)
+    {:ok, reader, _} = live(recycle(denied), path)
+    refute has_element?(reader, "#replacement-step-up")
+    refute has_element?(reader, @replace_form)
+    verified = replacement_session(conn, admin, path)
+    {:ok, view, _} = live(recycle(verified), path)
+    assert redirected_to(delete(recycle(verified), "/sign-out")) == "/"
+
+    assert view |> form(@replace_form, @confirm_replacement) |> render_submit() =~
+             "Replacement unavailable"
+
+    refute has_element?(view, @replace_form)
+    assert has_element?(view, "#replacement-step-up")
+  end
+
+  test "fresh stock failure and competing refund leave the original cancelled", %{conn: conn} do
+    {_, checkout, _, admin, _} = replacement_case!()
+    path = "/admin/late-checkouts?order_ref=#{checkout.order_ref}"
+    verified = replacement_session(conn, admin, path)
+    {:ok, view, _} = live(recycle(verified), path)
+
+    Repo.query!("UPDATE inventory_items SET stock_on_hand=0 WHERE variant_id=$1::text::uuid", [
+      checkout.variant_id
+    ])
+
+    assert view |> form(@replace_form, @confirm_replacement) |> render_submit() =~
+             "Insufficient stock"
+
+    refund =
+      post(recycle(verified), "/admin/late-checkouts/step-up", %{"password" => "Password123!"})
+
+    {:ok, other, _} = live(recycle(refund), path)
+
+    assert other
+           |> form("form[phx-submit=reserve_refund]", %{
+             "amount_minor" => "100",
+             "reservation_reason" => "Customer requested partial refund",
+             "customer_confirmed" => "true",
+             "confirmed" => "true"
+           })
+           |> render_submit() =~ "Refund reserved"
+
+    assert view |> form(@replace_form, @confirm_replacement) |> render_submit() =~
+             "Replacement unavailable"
+
+    refute has_element?(view, @replace_form)
+    assert Repo.get!(Order, checkout.order_id).state == :cancelled
+
+    assert [] ==
+             Repo.query!(
+               "SELECT 1 FROM late_checkout_allocations WHERE order_id=$1::text::uuid",
+               [checkout.order_id]
+             ).rows
+  end
+
+  defp replacement_session(conn, admin, path) do
+    page = conn |> init_test_session(%{}) |> Helpers.store_in_session(admin) |> get(path)
+
+    [csrf] =
+      html_response(page, 200)
+      |> LazyHTML.from_document()
+      |> LazyHTML.query("#replacement-step-up input[name=_csrf_token]")
+      |> LazyHTML.attribute("value")
+
+    verified =
+      page
+      |> recycle()
+      |> put_private(:plug_skip_csrf_protection, false)
+      |> post("/admin/late-checkouts/replacement-step-up", %{
+        "password" => "Password123!",
+        "_csrf_token" => csrf
+      })
+
+    assert redirected_to(verified) == "/admin/late-checkouts"
+    verified
+  end
+
   defp replacement_case! do
     {buyer, checkout, intent} = interrupted_payment!()
 

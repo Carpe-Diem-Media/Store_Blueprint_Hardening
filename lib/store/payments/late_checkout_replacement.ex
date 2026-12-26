@@ -1,6 +1,7 @@
 defmodule Store.Payments.LateCheckoutReplacement do
   @moduledoc "Allocates one intact certified late charge to a physical replacement."
 
+  alias Store.Accounts.LateRefundStepUp
   alias Store.Digital.Facade, as: DigitalFacade
   alias Store.Orders
   alias Store.Orders.{Order, PaymentApplication, PhysicalReplacement}
@@ -12,12 +13,12 @@ defmodule Store.Payments.LateCheckoutReplacement do
 
   @system [domain: Orders, authorize?: false, context: %{system?: true}]
 
-  def replace(actor, %ReplaceLateCheckoutInput{} = input, context) do
-    if Repo.in_transaction?(), do: raise("replacement requires an independent commit")
-
-    # Refund-specific session proof does not grant replacement authority.
+  def authorize(actor, context) do
     proof =
       case context do
+        %{late_replacement_step_up: scoped} when not is_map_key(context, :late_refund_step_up) ->
+          LateRefundStepUp.replacement_context(actor, scoped)
+
         %{step_up_at_mono_usec: at}
         when not is_struct(context) and not is_map_key(context, :late_refund_step_up) and
                is_integer(at) ->
@@ -27,9 +28,15 @@ defmodule Store.Payments.LateCheckoutReplacement do
           %{}
       end
 
-    with :ok <- LateRefundReservations.authorize(actor, proof),
+    LateRefundReservations.authorize(actor, proof)
+  end
+
+  def replace(actor, %ReplaceLateCheckoutInput{} = input, context) do
+    if Repo.in_transaction?(), do: raise("replacement requires an independent commit")
+
+    with :ok <- authorize(actor, context),
          true <- ReplaceLateCheckoutInput.valid?(input),
-         {:ok, result} <- Repo.transaction(fn -> locked(actor, input, proof) end) do
+         {:ok, result} <- Repo.transaction(fn -> locked(actor, input, context) end) do
       after_commit(result)
     else
       false ->
@@ -40,9 +47,9 @@ defmodule Store.Payments.LateCheckoutReplacement do
     end
   end
 
-  defp locked(actor, input, proof) do
+  defp locked(actor, input, context) do
     with {:ok, intent_id} <- LateRefundReservations.lock_charge(input.payment_attempt_id),
-         :ok <- LateRefundReservations.authorize(actor, proof),
+         :ok <- authorize(actor, context),
          {:ok, charge} <-
            LateRefundReservations.verified_charge(intent_id, input.payment_attempt_id) do
       decide(actor.id, input, charge)
