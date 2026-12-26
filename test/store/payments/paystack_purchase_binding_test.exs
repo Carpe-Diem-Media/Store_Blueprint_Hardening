@@ -23,6 +23,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
   alias Store.Subscriptions.{
     RenewalAttempt,
     RenewalCollectionAttempt,
+    Scheduler,
     StoredPaymentMethod,
     Subscription
   }
@@ -36,7 +37,8 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
   alias Store.Workers.{
     EnsureSubscriptionsForPaidOrderWorker,
     ProcessSubscriptionRenewalWorker,
-    ReconcilePaidSubscriptionRenewalWorker
+    ReconcilePaidSubscriptionRenewalWorker,
+    RunDueSubscriptionRenewalsWorker
   }
 
   defp setup_committed!(order) do
@@ -84,7 +86,12 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
         variant
       end
 
-    plan = Fixtures.create_subscription_plan!(%{currency: "ZAR"})
+    plan =
+      Fixtures.create_subscription_plan!(%{
+        currency: "ZAR",
+        interval_unit: context[:interval_unit] || :month
+      })
+
     Fixtures.attach_variant_plan!(variant.id, plan.id)
 
     %{order: order} =
@@ -216,6 +223,80 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
                },
                []
              )
+  end
+
+  for {cadence, unit, started_at, due_at, renewed_until} <- [
+        {"monthly", :month, ~U[2024-12-31 10:00:00.000000Z], ~U[2025-01-31 10:00:00.000000Z],
+         ~U[2025-02-28 10:00:00.000000Z]},
+        {"annual", :year, ~U[2022-03-01 10:00:00.000000Z], ~U[2023-03-01 10:00:00.000000Z],
+         ~U[2024-03-01 10:00:00.000000Z]}
+      ] do
+    @tag interval_unit: unit, started_at: started_at, due_at: due_at, renewed_until: renewed_until
+    test "#{cadence} Paystack renewal becomes due at the boundary and applies once", ctx do
+      subscription = activated_paystack(ctx)
+      id = subscription.id
+      configure_renewal(ctx, "success")
+
+      # Activation uses the wall clock. Backdate only this subscription to a complete period.
+      {1, _} =
+        Repo.update_all(from(s in Subscription, where: s.id == ^id),
+          set: [
+            started_at: ctx.started_at,
+            current_period_start_at: ctx.started_at,
+            current_period_end_at: ctx.due_at,
+            next_renewal_at: ctx.due_at
+          ]
+        )
+
+      assert [] = scheduled_renewals(id, DateTime.add(ctx.due_at, -1, :microsecond))
+      assert [job] = scheduled_renewals(id, ctx.due_at)
+      key = Scheduler.renewal_key(id, ctx.renewed_until)
+      assert job.args["renewal_key"] == key
+      refute_received {:posted, _}
+      assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+
+      assert_receive {:posted,
+                      %{"amount" => amount, "currency" => "ZAR", "reference" => reference}}
+
+      assert amount === ctx.plan.amount_minor
+      assert_receive {:observed, ^reference}
+      attempt = Repo.get_by!(RenewalAttempt, subscription_id: id)
+      assert attempt.renewal_key == key
+      assert attempt.plan_revision_id == subscription.current_plan_revision_id
+
+      assert attempt.charged_contract_snapshot["interval_unit"] ==
+               Atom.to_string(ctx.interval_unit)
+
+      collection = Repo.get_by!(RenewalCollectionAttempt, renewal_attempt_id: attempt.id)
+      assert reference == "renewal-" <> String.replace(collection.id, "-", "")
+      application = Repo.get_by!(PaymentApplication, order_id: attempt.order_id)
+      assert application.payment_intent_id == collection.payment_intent_id
+
+      renewed = Repo.get!(Subscription, id)
+      assert renewed.current_period_start_at == ctx.due_at
+      assert renewed.current_period_end_at == ctx.renewed_until
+      assert renewed.next_renewal_at == ctx.renewed_until
+
+      # The next period is also overdue today. Replay the original keyed job.
+      assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+      refute_received {:posted, _}
+      assert Repo.get_by!(RenewalAttempt, subscription_id: id).id == attempt.id
+      assert Repo.get_by!(PaymentApplication, order_id: attempt.order_id).id == application.id
+      assert Repo.get!(Subscription, id) == renewed
+    end
+  end
+
+  defp scheduled_renewals(id, now) do
+    assert :ok =
+             RunDueSubscriptionRenewalsWorker.perform(%Oban.Job{
+               args: %{"now" => DateTime.to_iso8601(now)}
+             })
+
+    Oban.Testing.all_enqueued(
+      repo: Store.DirectRepo,
+      worker: ProcessSubscriptionRenewalWorker,
+      args: %{"subscription_id" => id}
+    )
   end
 
   test "the worker commits one claim, verifies a lost response and extends the period once",
@@ -1278,7 +1359,7 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
 
   def pause(_, _, _, _), do: :ok
 
-  defp due_paystack(%{intent: intent, owner: owner, email: email}) do
+  defp activated_paystack(%{intent: intent, owner: owner, email: email}) do
     paid = apply_purchase(intent, owner, email)
 
     assert :ok =
@@ -1288,16 +1369,22 @@ defmodule Store.Payments.PaystackPurchaseBindingTest do
 
     subscription = Repo.get_by!(Subscription, source_order_id: paid.order_id)
 
-    Repo.query!(
-      "UPDATE subscriptions SET next_renewal_at=now()-interval '1 second' WHERE id=$1::text::uuid",
-      [subscription.id]
-    )
-
     for flag <- [:paystack_subscription_test_mode, :paystack_renewal_test_mode] do
       previous = Application.get_env(:store, flag, false)
       Application.put_env(:store, flag, true)
       on_exit(fn -> Application.put_env(:store, flag, previous) end)
     end
+
+    subscription
+  end
+
+  defp due_paystack(ctx) do
+    subscription = activated_paystack(ctx)
+
+    Repo.query!(
+      "UPDATE subscriptions SET next_renewal_at=now()-interval '1 second' WHERE id=$1::text::uuid",
+      [subscription.id]
+    )
 
     {subscription, %Oban.Job{args: %{"subscription_id" => subscription.id}}}
   end
