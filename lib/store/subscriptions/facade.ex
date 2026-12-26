@@ -73,6 +73,7 @@ defmodule Store.Subscriptions.Facade do
     RenewalAttempt,
     RenewalCollectionAttempt,
     RenewalCollectionAttempts,
+    ReplacementStarts,
     Scheduler,
     StoredPaymentMethod,
     Subscription,
@@ -3274,6 +3275,88 @@ defmodule Store.Subscriptions.Facade do
     {:error, Error.new("VALIDATION_ERROR", "order_id must be a UUID")}
   end
 
+  @doc "Activates one bounded batch of paid replacement lines. Failed claims become due again."
+  def activate_due_replacements_for_system do
+    Enum.each(ReplacementStarts.claim_due(), &process_replacement_start/1)
+  end
+
+  defp process_replacement_start(id) do
+    case activate_replacement_start_for_system(id) do
+      {:error, _} -> Logger.warning("Replacement start deferred schedule_id=#{id}")
+      _ -> :ok
+    end
+  rescue
+    # The claim outlives a failed transaction. Keep unrelated lines moving
+    # without logging query parameters or payment evidence.
+    error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Logger.warning(
+        "Replacement start deferred schedule_id=#{id} error=#{inspect(error.__struct__)}"
+      )
+  end
+
+  @doc "Rechecks a single scheduled start using the server clock, never a job-supplied date."
+  def activate_replacement_start_for_system(id) when is_binary(id) do
+    if Repo.in_transaction?(), do: raise("replacement activation requires an independent commit")
+
+    case Repo.transaction(fn -> activate_locked_start(id) end) do
+      {:ok, {:created, effect_id, notifications}} ->
+        :ok =
+          AshNotifications.notify_post_commit(notifications,
+            context: %{flow: :replacement_activation, schedule_id: id}
+          )
+
+        execute_effective_access_effect_for_system(effect_id)
+
+      result ->
+        result
+    end
+  end
+
+  defp activate_locked_start(id) do
+    with {:ok, order_id, line_id, intent, start} <- ReplacementStarts.lock(id),
+         {:ok, order} <- fetch_paid_order(order_id),
+         {:ok, line} <-
+           Ash.get(OrderLineItem, line_id,
+             domain: Orders,
+             authorize?: false,
+             context: %{system?: true}
+           ),
+         {:ok, revision} <- fetch_plan_revision(line.subscription_plan_revision_id_snapshot),
+         {:ok, period} <- Scheduler.initial_period(start, revision) do
+      activate_funded_period(id, order, line, intent, period, revision)
+    else
+      :noop -> :noop
+      :unavailable -> ReplacementStarts.review(id, "evidence_unavailable")
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp activate_funded_period(id, order, line, intent, period, revision) do
+    period_end =
+      if revision.term_mode == :fixed_end_at,
+        do: Enum.min([period.current_period_end_at, revision.term_end_at], DateTime),
+        else: period.current_period_end_at
+
+    if DateTime.compare(DateTime.utc_now(), period_end) == :lt do
+      # An allocation funds only this period. It cannot authorize ordinary collection.
+      funded = %{period | current_period_end_at: period_end, next_renewal_at: nil}
+
+      with {:ok, method, notifications} <-
+             maybe_upsert_stored_payment_method(order.user_id, intent),
+           :ok <- validate_activation_method(intent, method),
+           {:ok, :created, effect, created} <-
+             create_subscription_from_line(order, line, intent, method, funded) do
+        :ok = ReplacementStarts.finish!(id, period_end)
+        {:created, effect.access_effect_id, notifications ++ created}
+      else
+        {:error, reason} -> Repo.rollback(reason)
+        {:ok, :skipped, _} -> Repo.rollback(:unexpected_source)
+      end
+    else
+      ReplacementStarts.review(id, "period_elapsed")
+    end
+  end
+
   defp ensure_initial_subscription_order(order_id) do
     case fetch_renewal_attempt_by_order(order_id) do
       {:ok, %RenewalAttempt{}} ->
@@ -4821,11 +4904,17 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
+  defp initial_line_period(nil, revision),
+    do: Scheduler.initial_period(DateTime.utc_now(), revision)
+
+  defp initial_line_period(period, _revision), do: {:ok, period}
+
   defp create_subscription_from_line(
          %Order{} = order,
          %OrderLineItem{} = line_item,
          %PaymentIntent{} = payment_intent,
-         stored_payment_method
+         stored_payment_method,
+         funded_period \\ nil
        ) do
     with :ok <- ensure_paid_order_line_identity(order, line_item),
          {:ok, nil} <- fetch_subscription_by_source_line(line_item.id),
@@ -4836,10 +4925,7 @@ defmodule Store.Subscriptions.Facade do
          :ok <- ensure_revision_has_purchase_history(revision),
          {:ok, provider_selection} <- resolve_provider_and_billing_mode(payment_intent),
          {:ok, period} <-
-           Scheduler.initial_period(
-             DateTime.utc_now() |> DateTime.truncate(:microsecond),
-             revision
-           ),
+           initial_line_period(funded_period, revision),
          {:ok, subscription, subscription_notifications} <-
            create_subscription_record(
              order,

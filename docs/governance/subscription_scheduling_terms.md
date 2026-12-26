@@ -114,6 +114,14 @@ Examples:
 
 ---
 
+### Replacement first period
+
+For [subscription-only late replacements](checkout_interlocks.md#47-subscription-only-replacement-allocation), lock the due schedule, original order and intent, paid replacement and method authority. Require the exact certified allocation and payment application, matching owner and encrypted binding, current consent and both lines matching the purchased revision. A missing first stored identity may be established under those gates. Never reactivate or substitute a revoked, inactive or foreign method.
+
+Calculate the first period from the agreed UTC instant using the purchased revision's calendar rules and billing zone. Cap the end at any earlier fixed term end. Never shift a delayed start to worker time. When the entire period has elapsed, record review and create no subscription. Commit the schedule outcome, subscription, item, initial composition and access effect together. Execute access after commit through ordinary effect recovery. Access begins at the agreed start and excludes the end instant.
+
+Leave `next_renewal_at` unset until separate replacement renewal authority exists. This temporary restriction prevents automatic renewal and catch-up collection. Keep the paid boundary on the subscription and grant. Ordinary activation still requires a succeeded intent on the paid order.
+
 ## 5) Access policy (what happens to access/benefits)
 
 This applies primarily to **membership/entitlement subscriptions**, but the rules must still exist even for physical subscriptions (for support clarity).

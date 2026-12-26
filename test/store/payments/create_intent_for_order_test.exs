@@ -34,9 +34,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Shipping.Facade, as: ShippingFacade
   alias Store.Shipping.Inputs.QuoteRequest
   alias Store.Shipping.{ShippingMethod, ShippingRateRule, ShippingZone}
-  alias Store.Subscriptions.{PlanRevision, StoredPaymentMethod}
+  alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+
+  alias Store.Subscriptions.{
+    PlanRevision,
+    ReplacementStarts,
+    Scheduler,
+    StoredPaymentMethod,
+    Subscription
+  }
+
   alias Store.TestFixtures
   alias Store.TestSupport.StripeAPIStub
+  alias Store.Workers.ActivateLateSubscriptionsWorker
   alias Store.Workers.EnsureFulfillmentForPaidOrderWorker
   alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
   alias Store.Workers.ExpirePendingProviderSetupOrdersWorker
@@ -54,6 +64,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
       context[:jc284_after_sale_race] -> setup_disposable_database!("after_sale")
+      context[:jc284_start_race] -> setup_disposable_database!("start")
       context[:jc284_subscription_allocation_race] -> setup_disposable_database!("sub_alloc")
       context[:jc284_replacement_race] -> setup_disposable_database!("replacement")
       context[:jc284_late_dispatch_race] -> setup_disposable_database!("late_dispatch")
@@ -2617,6 +2628,163 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
 
     @tag extra_line: :subscription
+    test "due replacement activates only its funded line with exclusive access end and no renewal",
+         ctx do
+      alias Store.Entitlements.Types.EntitlementSet
+      {order, [id, later]} = scheduled_replacement!(ctx)
+      assert {:ok, :noop} = activate_start(id)
+      refute Repo.get_by(Subscription, source_order_id: order)
+      start = move_start!(id, -3600)
+      assert {:ok, result} = activate_start(id)
+      assert result in [:applied, :applied_projection_pending]
+      assert {:ok, :noop} = activate_start(id)
+      assert {:ok, :noop} = activate_start(later)
+
+      sub = Repo.get_by!(Subscription, source_order_id: order)
+      revision = Repo.get!(PlanRevision, sub.current_plan_revision_id)
+      assert {:ok, period} = Scheduler.initial_period(start, revision)
+      boundary = period.current_period_end_at
+      assert sub.started_at == start
+      assert sub.current_period_start_at == start
+      assert sub.current_period_end_at == boundary
+      assert sub.user_id == ctx.input.user_id
+
+      assert sub.stored_payment_method_id ==
+               Repo.get_by!(StoredPaymentMethod, user_id: sub.user_id).id
+
+      assert sub.next_renewal_at == nil
+      assert Repo.get!(PaymentIntent, ctx.intent.id) == ctx.intent
+      assert fetch_order!(ctx.checkout.order_id).state == :cancelled
+
+      assert Repo.get_by!(Store.Subscriptions.CompositionSnapshot, subscription_id: sub.id).payment_intent_id ==
+               ctx.intent.id
+
+      grant = active_grant!(sub)
+
+      set = %EntitlementSet{
+        user_id: sub.user_id,
+        grants: [grant],
+        fetched_at: start,
+        expires_at: boundary
+      }
+
+      assert [] == EntitlementSet.effective_grants(set, DateTime.add(start, -1, :microsecond))
+      assert [grant] == EntitlementSet.effective_grants(set, start)
+
+      assert [grant] ==
+               EntitlementSet.effective_grants(set, DateTime.add(boundary, -1, :microsecond))
+
+      assert [] == EntitlementSet.effective_grants(set, boundary)
+      assert {:ok, jobs} = SubscriptionsFacade.list_due_renewal_jobs_for_system(now: boundary)
+      refute Enum.any?(jobs, &(&1.subscription_id == sub.id))
+
+      assert {:ok, :noop} =
+               SubscriptionsFacade.process_due_subscription_renewal_for_system(sub.id,
+                 now: boundary
+               )
+
+      refute Repo.get_by(Store.Subscriptions.RenewalAttempt, subscription_id: sub.id)
+      assert {:ok, nil} = Store.Fulfillment.Facade.get_fulfillment_by_order_id_for_system(order)
+      refute_received {:recovery_verify, _, _}
+      refute_received {:renewal_charge, _}
+    end
+
+    test "an elapsed first period requires review without catch-up", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -400 * 86_400)
+      assert_start_review(id, order, "period_elapsed")
+      refute Repo.get_by(StoredPaymentMethod, user_id: ctx.input.user_id)
+    end
+
+    test "a revoked prepared method remains revoked at activation", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+      method = late_method!(ctx.input.user_id)
+
+      method
+      |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+      assert_start_review(id, order, "evidence_unavailable")
+      assert Repo.get!(StoredPaymentMethod, method.id).status == :revoked
+    end
+
+    test "a different funding transaction cannot activate a line", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+
+      Repo.query!(
+        "UPDATE late_checkout_allocations SET provider_transaction_id='831764' WHERE replacement_order_id=$1::text::uuid",
+        [order]
+      )
+
+      assert_start_review(id, order, "evidence_unavailable")
+    end
+
+    test "a changed frozen quantity blocks access", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+
+      Repo.query!(
+        "UPDATE late_subscription_consents SET quantity=quantity+1 WHERE id=$1::text::uuid",
+        [hd(ctx.allocation.consent_ids)]
+      )
+
+      assert_start_review(id, order, "evidence_unavailable")
+    end
+
+    test "the schedule cannot override its consent instant", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+
+      Repo.query!(
+        "UPDATE late_subscription_starts SET starts_at=now()-interval '1 minute' WHERE id=$1::text::uuid",
+        [id]
+      )
+
+      assert_start_review(id, order, "evidence_unavailable")
+    end
+
+    @tag real_connections: true, jc284_start_race: true
+    test "an interrupted batch recovers and serializes concurrent activation", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+      assert [^id] = ReplacementStarts.claim_due()
+      assert [] = ReplacementStarts.claim_due()
+
+      Repo.query!(
+        "UPDATE late_subscription_starts SET retry_at=now()-interval '1 second' WHERE id=$1::text::uuid",
+        [id]
+      )
+
+      {:ok, {first, second}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM orders WHERE id=$1::text::uuid FOR UPDATE",
+              [ctx.checkout.order_id]
+            ).rows
+
+          {first, backend} =
+            start_blocked_checkout(holder, fn ->
+              ActivateLateSubscriptionsWorker.perform(%Oban.Job{})
+            end)
+
+          {second, _} = start_blocked_checkout(backend, fn -> activate_start(id) end)
+          {first, second}
+        end)
+
+      assert :ok = checkout_result(first)
+      assert {:ok, :noop} = checkout_result(second)
+      sub = Repo.get_by!(Subscription, source_order_id: order)
+
+      assert Repo.get_by!(Store.Subscriptions.AccessEffect, subscription_id: sub.id).source_version ==
+               1
+
+      assert active_grant!(sub)
+      assert [] = ReplacementStarts.claim_due()
+    end
+
+    @tag extra_line: :subscription
     test "allocates once, schedules every agreed line and routes only a receipt", ctx do
       %{admin: admin, allocation: input, checkout: checkout, intent: intent} = ctx
       original = replacement_lines(checkout.order_id)
@@ -2839,6 +3007,51 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert {:error, %{code: "STALE_RECORD"}} = checkout_result(allocation)
       assert_unallocated(ctx)
     end
+  end
+
+  defp scheduled_replacement!(ctx) do
+    assert {:ok, %{order_id: order}} = allocate_subscription(ctx.admin, ctx.allocation)
+
+    rows =
+      Repo.query!(
+        "SELECT s.id::text FROM late_subscription_starts s JOIN late_checkout_allocations a ON a.id=s.allocation_id WHERE a.replacement_order_id=$1::text::uuid ORDER BY s.starts_at",
+        [order]
+      ).rows
+
+    {order, List.flatten(rows)}
+  end
+
+  defp activate_start(id), do: SubscriptionsFacade.activate_replacement_start_for_system(id)
+
+  defp move_start!(id, offset) do
+    start = DateTime.add(DateTime.utc_now(), offset)
+
+    Repo.query!(
+      """
+      WITH moved AS (
+        UPDATE late_subscription_starts SET starts_at=$2::timestamp WHERE id=$1::text::uuid RETURNING consent_id
+      )
+      UPDATE late_subscription_consents SET starts_at=$2::timestamp,confirmed_at=$2::timestamp-interval '1 hour'
+      FROM moved WHERE id=moved.consent_id
+      """,
+      [id, DateTime.to_naive(start)]
+    )
+
+    start
+  end
+
+  defp assert_start_review(id, order, reason) do
+    assert {:ok, :review} = activate_start(id)
+    assert {:ok, :noop} = activate_start(id)
+
+    assert [[^reason, nil]] =
+             Repo.query!(
+               "SELECT review_reason,activated_at FROM late_subscription_starts WHERE id=$1::text::uuid",
+               [id]
+             ).rows
+
+    refute Repo.get_by(Subscription, source_order_id: order)
+    refute_received {:renewal_charge, _}
   end
 
   defp allocate_subscription(actor, input),
