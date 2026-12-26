@@ -248,6 +248,10 @@ Escalate exhausted, delayed or conflicting cases to the payments owner with the 
 
 ### Paystack Test Mode refund recovery
 
+For a paid physical replacement, use the replacement order and its payment application's original intent. Confirm the same owner, cancelled original, setup expiry and exact certified transaction against the allocation. The late review queue cannot refund this allocation. Its password proof applies only to unapplied charges. The ordinary refund requires its own recent admin step-up. With dispatch disabled, a local request reserves the amount and replay cannot submit it.
+
+Match the dispatch transaction to the allocation even if more charges share the checkout reference. Escalate missing or conflicting evidence. After settlement check the replacement's negative adjustment and remaining refundable amount. Only a zero balance closes the replacement. The original stays cancelled and other charges remain separate.
+
 The refund worker checks up to ten due rows per minute per sweep. It reserves
 the next attempt before contacting Paystack. Delays double from one minute.
 After ten claims automatic polling stops. The following read-only query also

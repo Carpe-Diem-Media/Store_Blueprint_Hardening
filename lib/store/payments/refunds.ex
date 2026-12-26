@@ -20,6 +20,7 @@ defmodule Store.Payments.Refunds do
     Providers,
     Refund,
     RefundAttempt,
+    ReplacementRefund,
     WebhookReceipt
   }
 
@@ -119,9 +120,8 @@ defmodule Store.Payments.Refunds do
 
   defp run_locked_refund_request(request, actor, context, authorize?) do
     with {:ok, payment_intent} <- lock_payment_intent_for_update(request.payment_intent_id),
-         :ok <- ensure_refundable_payment_intent(payment_intent),
          :ok <- ensure_matching_provider(request.provider, payment_intent.provider),
-         :ok <- ensure_matching_order_id(request.order_id, payment_intent.order_id),
+         :ok <- authorize_capture(request, payment_intent, actor, context, authorize?),
          {:ok, order} <- fetch_order(request.order_id),
          :ok <- ensure_matching_currency(request.currency, payment_intent.currency),
          {:ok, existing_refund} <-
@@ -142,6 +142,27 @@ defmodule Store.Payments.Refunds do
       {:error, other} -> Repo.rollback(other)
     end
   end
+
+  defp authorize_capture(%{order_id: id}, %{order_id: id} = intent, _, _, _),
+    do: ensure_refundable_payment_intent(intent)
+
+  defp authorize_capture(%{provider: :paystack} = request, intent, actor, context, true)
+       when is_map(context) and not is_struct(context) and
+              not is_map_key(context, :late_refund_step_up) do
+    order_id = request.order_id
+
+    with {:ok, ^order_id} <- Ecto.UUID.cast(order_id),
+         :ok <- enforce_refund_actor!(actor, context, true),
+         {:ok, _} <- ReplacementRefund.capture(request.order_id, intent.id) do
+      :ok
+    else
+      {:error, _} = error -> error
+      _ -> {:error, Error.new("VALIDATION_ERROR", "Invalid replacement order ID")}
+    end
+  end
+
+  defp authorize_capture(request, intent, _, _, _),
+    do: ensure_matching_order_id(request.order_id, intent.order_id)
 
   defp normalize_transaction_result({:ok, {:ok, refund, notifications}})
        when is_list(notifications),
@@ -598,14 +619,14 @@ defmodule Store.Payments.Refunds do
        when event_type in ["refund.succeeded", "charge.refunded", "refund.failed"] do
     target = if event_type == "refund.failed", do: :failed, else: :succeeded
 
-    with {:ok, updated, notifications} <-
+    with {:ok, {updated, route}, notifications} <-
            Repo.transaction(fn -> finalize_refund_locked(refund.id, target, payload) end)
            |> normalize_transaction_result(),
          :ok <-
            AshNotifications.notify_post_commit(notifications,
              context: %{flow: :finalize_refund, refund_id: updated.id}
            ) do
-      after_refund_commit(updated)
+      after_refund_commit(updated, route)
     end
   end
 
@@ -616,9 +637,11 @@ defmodule Store.Payments.Refunds do
 
     with {:ok, %Refund{} = current} <-
            Ash.read_one(query, domain: Store.Payments, authorize?: false),
+         {:ok, route} <- ReplacementRefund.route(current),
          {:ok, updated, notifications} <- transition_refund(current, target, payload),
-         {:ok, adjustment_notifications} <- ensure_refund_adjustment(updated) do
-      {:ok, updated, notifications ++ adjustment_notifications}
+         {:ok, adjustment_notifications} <- ensure_refund_adjustment(updated),
+         {:ok, order_notifications} <- settle_replacement(updated, route) do
+      {:ok, {updated, route}, notifications ++ adjustment_notifications ++ order_notifications}
     else
       {:ok, nil} -> Repo.rollback(Error.new("NOT_FOUND", "refund not found"))
       {:error, reason} -> Repo.rollback(reason)
@@ -655,9 +678,41 @@ defmodule Store.Payments.Refunds do
   defp transition_refund(_, _, _),
     do: {:error, Error.new("PAYMENT_OUTCOME_UNRESOLVED", "conflicting refund outcome")}
 
-  defp after_refund_commit(%Refund{state: :failed}), do: :ok
+  defp settle_replacement(_, :ordinary), do: {:ok, []}
+  defp settle_replacement(%Refund{state: :failed}, _), do: {:ok, []}
 
-  defp after_refund_commit(%Refund{state: :succeeded} = refund) do
+  defp settle_replacement(refund, %{gross: gross}) do
+    # Different partial refunds can complete concurrently. Read the successful
+    # total in a new statement after locking their common replacement.
+    query =
+      Order
+      |> Ash.Query.filter(expr(id == ^refund.order_id))
+      |> Ash.Query.lock("FOR NO KEY UPDATE")
+
+    with {:ok, order} <- Ash.read_one(query, domain: Store.Orders, authorize?: false),
+         {:ok, remaining} <- refundable_remaining_minor(order.id, refund.payment_intent_id, gross) do
+      finish_replacement(order, remaining)
+    end
+  end
+
+  defp finish_replacement(%Order{state: :paid} = order, 0) do
+    order
+    |> Ash.Changeset.for_update(:mark_refunded, %{}, context: %{system?: true})
+    |> Ash.update(domain: Store.Orders, authorize?: false, return_notifications?: true)
+    |> case do
+      {:ok, _, notifications} -> {:ok, notifications}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp finish_replacement(_, _), do: {:ok, []}
+
+  defp after_refund_commit(%Refund{state: :failed}, _), do: :ok
+
+  defp after_refund_commit(%Refund{state: :succeeded} = refund, %{}),
+    do: maybe_enqueue_refund_processed(refund)
+
+  defp after_refund_commit(%Refund{state: :succeeded} = refund, :ordinary) do
     with :ok <- maybe_mark_order_refunded(refund.order_id, refund.payment_intent_id),
          :ok <- maybe_apply_digital_revocation(refund) do
       maybe_enqueue_refund_processed(refund)

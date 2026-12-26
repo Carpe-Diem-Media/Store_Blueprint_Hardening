@@ -50,6 +50,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
+      context[:jc284_after_sale_race] -> setup_disposable_database!("after_sale")
       context[:jc284_replacement_race] -> setup_disposable_database!("replacement")
       context[:jc284_late_dispatch_race] -> setup_disposable_database!("late_dispatch")
       true -> Store.DataCase.setup_sandbox(context)
@@ -745,8 +746,8 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   defp await_payment_lock(_, _, 0), do: flunk("payment worker did not reach the expected lock")
 
   defp await_payment_lock(blocker, worker, remaining) do
-    unless Repo.query!("SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", [
-             blocker,
+    unless Repo.query!("SELECT $1::integer[] && pg_blocking_pids($2::integer)", [
+             List.wrap(blocker),
              worker
            ]).rows == [[true]] do
       Process.sleep(10)
@@ -826,7 +827,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         assert URI.decode_query(conn.query_string) == %{"reference" => data.refund_reference}
 
         row = %{
-          transaction: 123_456_789,
+          transaction: Map.get(data, :transaction_id, 123_456_789),
           integration: Map.get(data, :integration, 42),
           id: Map.get(data, :provider_refund_id, 123),
           reference: data.refund_reference,
@@ -1629,6 +1630,346 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         ] do
       refute_enqueued(worker: worker, args: %{"order_id" => order.id})
     end
+  end
+
+  describe "refunds for late replacement orders" do
+    setup do
+      for {key, value} <- [paystack_refund_test_mode: true, paystack_refund_integration_id: 42] do
+        previous = Application.fetch_env(:store, key)
+        Application.put_env(:store, key, value)
+
+        on_exit(fn ->
+          case previous do
+            :error -> Application.delete_env(:store, key)
+            {:ok, old} -> Application.put_env(:store, key, old)
+          end
+        end)
+      end
+
+      {checkout, attempt_id} = cancelled_late_checkout!()
+      admin = reservation_staff!(:admin)
+      original = fetch_order!(checkout.order_id)
+      intent = Repo.get_by!(PaymentIntent, order_id: original.id)
+
+      assert {:ok, %{order_id: replacement_id}} =
+               replace_late(admin, replacement_input(attempt_id))
+
+      attrs = %{
+        order_id: replacement_id,
+        payment_intent_id: intent.id,
+        requested_amount_minor: div(checkout.grand_total_minor, 2),
+        currency: "ZAR",
+        provider: :paystack,
+        reason: "replacement refund",
+        line_item_ids: []
+      }
+
+      %{
+        checkout: checkout,
+        attempt_id: attempt_id,
+        admin: admin,
+        original: original,
+        intent: intent,
+        attrs: attrs,
+        opts: [actor: admin, context: recent_step_up()]
+      }
+    end
+
+    @tag real_connections: true, jc284_after_sale_race: true
+    test "concurrent partial settlements close only the replacement", ctx do
+      %{attrs: attrs, opts: opts, intent: intent, checkout: checkout} = ctx
+      remaining = checkout.grand_total_minor - attrs.requested_amount_minor
+      assert {:ok, first} = Payments.request_refund(attrs, opts)
+
+      assert {:ok, second} =
+               Payments.request_refund(
+                 %{attrs | requested_amount_minor: remaining, reason: "remaining balance"},
+                 opts
+               )
+
+      # Both workers must pass verification and reach the replacement lock
+      # before either can commit its adjustment and check the final balance.
+      {:ok, {one, two}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM orders WHERE id=$1::text::uuid FOR NO KEY UPDATE",
+              [attrs.order_id]
+            ).rows
+
+          stub_refund_lookup(replacement_refund_data(first, intent), "processed")
+
+          {one, waiter} =
+            start_blocked_checkout(holder, fn ->
+              Payments.PaystackRefundDispatch.run_for_system(first.id)
+            end)
+
+          assert_received :refund_lookup
+
+          stub_refund_lookup(
+            Map.put(replacement_refund_data(second, intent), :provider_refund_id, 124),
+            "processed"
+          )
+
+          {two, _} =
+            start_blocked_checkout([holder, waiter], fn ->
+              Payments.PaystackRefundDispatch.run_for_system(second.id)
+            end)
+
+          assert_received :refund_lookup
+          {one, two}
+        end)
+
+      assert :ok = checkout_result(one)
+      assert :ok = checkout_result(two)
+      assert fetch_order!(attrs.order_id).state == :refunded
+      assert fetch_order!(checkout.order_id).state == :cancelled
+
+      for refund <- [first, second] do
+        adjustment = Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: refund.id)
+        assert adjustment.order_id == attrs.order_id
+        assert adjustment.amount_minor == -refund.requested_amount_minor
+      end
+    end
+
+    test "inconsistent allocation stops approval and a queued submission", %{
+      attrs: attrs,
+      opts: opts,
+      intent: intent
+    } do
+      assert {:ok, refund} = Payments.request_refund(attrs, opts)
+      stub_refund_lookup(replacement_refund_data(refund, intent), "processed")
+
+      assert %{num_rows: 1} =
+               Repo.query!(
+                 "UPDATE late_checkout_allocations SET amount_minor=amount_minor - 1 WHERE replacement_order_id=$1::text::uuid",
+                 [attrs.order_id]
+               )
+
+      assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+               Payments.request_refund(%{attrs | reason: "second request"}, opts)
+
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert Repo.get!(Payments.Refund, refund.id).state == :requested
+      refute_received {:refund_post, _}
+      refute_received :refund_lookup
+    end
+
+    test "partial lookup and verified webhook settle the remaining balance once", ctx do
+      %{attrs: attrs, opts: opts, original: original, intent: intent, checkout: checkout} = ctx
+      amount = attrs.requested_amount_minor
+      remaining = checkout.grand_total_minor - amount
+      assert {:ok, first} = Payments.request_refund(attrs, opts)
+      assert {:ok, %{id: first_id}} = Payments.request_refund(attrs, opts)
+      assert first_id == first.id
+      data = replacement_refund_data(first, intent)
+      stub_refund_lookup(data, "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(first.id)
+      assert_received {:refund_post, %{"transaction" => 123_456_789, "amount" => ^amount}}
+      assert_received :refund_lookup
+      assert Repo.get!(Payments.Refund, first.id).state == :succeeded
+      assert fetch_order!(attrs.order_id).state == :paid
+
+      assert Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: first.id).amount_minor ==
+               -amount
+
+      assert {:error, %{code: "REFUND_EXCEEDS_REFUNDABLE"}} =
+               Payments.request_refund(%{attrs | requested_amount_minor: remaining + 1}, opts)
+
+      assert {:ok, second} =
+               Payments.request_refund(
+                 %{attrs | requested_amount_minor: remaining, reason: "remaining balance"},
+                 opts
+               )
+
+      second_data = replacement_refund_data(second, intent)
+      lookup = Map.put(second_data, :provider_refund_id, 124)
+      stub_refund_lookup(lookup, "pending")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(second.id)
+      assert_received {:refund_post, %{"transaction" => 123_456_789, "amount" => ^remaining}}
+      assert_received :refund_lookup
+      stub_refund_lookup(lookup, "processed")
+      body = Jason.encode!(%{event: "refund.processed", data: second_data})
+
+      deliver = fn ->
+        conn = post_paystack(Phoenix.ConnTest.build_conn(), body)
+        Phoenix.ConnTest.json_response(conn, 200)["data"]["webhook_receipt_id"]
+      end
+
+      receipt_id = deliver.()
+
+      assert [job] =
+               Oban.Testing.all_enqueued(Repo,
+                 worker: ProcessRefundWebhookReceiptWorker,
+                 args: %{"webhook_receipt_id" => receipt_id}
+               )
+
+      assert :ok = ProcessRefundWebhookReceiptWorker.perform(job)
+      assert_received :refund_lookup
+      assert deliver.() == receipt_id
+      assert :ok = ProcessRefundWebhookReceiptWorker.perform(job)
+      refute_received :refund_lookup
+      assert fetch_order!(attrs.order_id).state == :refunded
+      adjustment = Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: second.id)
+      assert adjustment.amount_minor == -remaining
+      assert adjustment.order_id == attrs.order_id
+      assert {:ok, %{id: ^first_id}} = Payments.request_refund(attrs, opts)
+      make_refund_due!(second.id)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(second.id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert Repo.get_by!(Store.Orders.RefundAdjustment, refund_id: second.id).id == adjustment.id
+      assert fetch_order!(original.id) == original
+      assert Repo.get!(PaymentIntent, intent.id) == intent
+    end
+
+    test "wrong transaction and absent lookup retry with GET only", %{
+      attrs: attrs,
+      opts: opts,
+      intent: intent
+    } do
+      assert {:ok, refund} = Payments.request_refund(attrs, opts)
+      data = replacement_refund_data(refund, intent)
+      stub_refund_lookup(Map.put(data, :transaction_id, 123_456_790), "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received {:refund_post, _}
+      assert_received :refund_lookup
+      assert Repo.get!(Payments.Refund, refund.id).state == :submitted
+      refute Repo.get_by(Store.Orders.RefundAdjustment, refund_id: refund.id)
+      make_refund_due!(refund.id)
+      stub_refund_lookup(data, :missing)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert Repo.get!(Payments.Refund, refund.id).state == :submitted
+      make_refund_due!(refund.id)
+      stub_refund_lookup(data, "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received :refund_lookup
+      refute_received {:refund_post, _}
+      assert Repo.get!(Payments.Refund, refund.id).state == :succeeded
+    end
+
+    test "replacement refunds require an admin and ordinary recent step-up", %{
+      attrs: attrs,
+      admin: admin,
+      opts: opts
+    } do
+      scoped = struct(Store.Accounts.LateRefundStepUp, recent_step_up())
+
+      assert {:error, _} =
+               Payments.request_refund(attrs, authorize?: false, context: %{system?: true})
+
+      assert {:error, _} =
+               Payments.request_refund(attrs, actor: review_staff!(), context: recent_step_up())
+
+      assert {:error, _} = Payments.request_refund(attrs, actor: admin)
+      assert {:error, _} = Payments.request_refund(attrs, actor: admin, context: scoped)
+      assert {:error, _} = Payments.request_refund(%{attrs | provider: :stripe}, opts)
+
+      assert {:error, _} =
+               Payments.request_refund(attrs,
+                 actor: admin,
+                 context: %{late_refund_step_up: scoped}
+               )
+
+      assert {:ok, _} = Payments.request_refund(attrs, opts)
+    end
+
+    test "disabled dispatch gate records only a local refund", %{attrs: attrs, opts: opts} do
+      Application.put_env(:store, :paystack_refund_test_mode, false)
+      assert {:ok, refund} = Payments.request_refund(attrs, opts)
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      Application.put_env(:store, :paystack_refund_test_mode, true)
+      assert {:ok, _} = Payments.request_refund(attrs, opts)
+      assert dispatch_progress(refund.id) == []
+      refute_received {:refund_post, _}
+      refute_received :refund_lookup
+    end
+
+    test "a missing or mismatched allocation cannot authorize the payment intent", %{
+      attrs: attrs,
+      opts: opts
+    } do
+      {other_checkout, other_attempt} =
+        cancelled_late_checkout!(
+          interrupted_checkout!(),
+          {:card, 123_456_790, "AUTH_other"},
+          123_456_790
+        )
+
+      other_intent = Repo.get_by!(PaymentIntent, order_id: other_checkout.order_id)
+
+      assert {:error, _} =
+               Payments.request_refund(%{attrs | payment_intent_id: other_intent.id}, opts)
+
+      assert {:error, _} =
+               Payments.request_refund(%{attrs | order_id: other_checkout.order_id}, opts)
+
+      assert {:ok, %{order_id: other_replacement}} =
+               replace_late(reservation_staff!(:admin), replacement_input(other_attempt))
+
+      assert {:error, _} = Payments.request_refund(%{attrs | order_id: other_replacement}, opts)
+    end
+
+    test "a second charge on the same reference remains independently refundable", ctx do
+      %{attrs: attrs, opts: opts, checkout: checkout, intent: intent, admin: admin} = ctx
+      amount = checkout.grand_total_minor
+      configure_paystack!(amount, {:card, 123_456_790, "AUTH_fixture"})
+
+      assert :ok =
+               ProcessWebhookReceiptWorker.perform(
+                 checkout_receipt_job!(intent.provider_request_reference, amount, 123_456_790)
+               )
+
+      assert {:ok, refund} =
+               Payments.request_refund(
+                 Map.merge(attrs, %{requested_amount_minor: amount, scope_kind: :full_refund}),
+                 opts
+               )
+
+      stub_refund_lookup(replacement_refund_data(refund, intent), "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund.id)
+      assert_received {:refund_post, %{"transaction" => 123_456_789, "amount" => ^amount}}
+      assert_received :refund_lookup
+      assert Repo.get!(Payments.Refund, refund.id).state == :succeeded
+
+      assert fetch_order!(attrs.order_id).state == :refunded
+
+      assert {:error, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 late_refund_input(ctx.attempt_id, amount, amount),
+                 recent_step_up()
+               )
+
+      second =
+        Enum.find(
+          reviews(review_staff!(), checkout),
+          &(&1["provider_transaction_id"] == "123456790")
+        )
+
+      assert second["available_minor"] == amount
+
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 late_refund_input(second["payment_attempt_id"], amount, amount),
+                 recent_step_up()
+               )
+    end
+  end
+
+  defp replacement_refund_data(refund, intent) do
+    %{
+      transaction_reference: intent.provider_request_reference,
+      refund_reference: "refund-" <> String.replace(refund.id, "-", ""),
+      integration: 42,
+      amount: Integer.to_string(refund.requested_amount_minor),
+      currency: "ZAR",
+      domain: "test",
+      status: "processed"
+    }
   end
 
   test "late replacement requires an admin, recent step-up and both confirmations" do
