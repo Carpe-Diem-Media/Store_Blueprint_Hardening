@@ -115,15 +115,15 @@ defmodule Store.Payments.LateCheckouts do
   end
 
   defp hold(order_id, attempt_id, deadline) do
-    Repo.query!(
-      """
-      INSERT INTO paystack_checkout_review_holds (order_id, payment_attempt_id, deadline_at)
-      VALUES ($1::text::uuid, $2::text::uuid, $3)
-      ON CONFLICT (order_id) DO NOTHING
-      """,
-      [order_id, attempt_id, DateTime.to_naive(deadline)]
-    )
-
-    :ok
+    case Repo.query!(
+           """
+           INSERT INTO paystack_checkout_review_holds (order_id, payment_attempt_id, deadline_at)
+           VALUES ($1::text::uuid, $2::text::uuid, $3)
+           ON CONFLICT (order_id) DO NOTHING
+           """,
+           [order_id, attempt_id, DateTime.to_naive(deadline)]
+         ) do
+      %{num_rows: count} when count in [0, 1] -> :ok
+    end
   end
 end
