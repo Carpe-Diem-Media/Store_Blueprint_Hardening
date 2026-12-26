@@ -2,8 +2,21 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
   @moduledoc "Staff review and local refund approvals for late checkout payments."
   use StoreWeb, :live_view
 
+  alias Store.Accounts.LateRefundStepUp
   alias Store.Payments.Facade
   alias StoreWeb.Params.Admin.LateCheckoutParams
+
+  @impl true
+  def mount(_params, session, socket) do
+    proof =
+      LateRefundStepUp.bind(
+        socket.assigns.current_user,
+        session["late_refund_step_up"],
+        session["user_token"]
+      )
+
+    {:ok, assign(socket, :refund_proof, proof)}
+  end
 
   @impl true
   def handle_params(params, _uri, socket) do
@@ -52,7 +65,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     end
   end
 
-  defp proof(socket), do: %{step_up_at_mono_usec: socket.assigns.step_up_at_mono_usec}
+  defp proof(socket), do: %{late_refund_step_up: socket.assigns.refund_proof}
 
   @impl true
   def handle_event("reserve_refund", params, socket) do
@@ -105,9 +118,38 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         <p class="mt-2 text-sm text-neutral-300">
           Reservations are pending. The outstanding balance changes only after settlement.
         </p>
-        <p :if={@needs_proof} id="refund-step-up" class="mt-3 text-sm text-amber-200">
-          Refund approvals are unavailable. Recent reauthentication is required and this console cannot start it yet.
-        </p>
+        <form
+          :if={@needs_proof}
+          id="refund-step-up"
+          method="post"
+          action={~p"/admin/late-checkouts/step-up"}
+          class="mt-5 rounded-lg border border-neutral-600 bg-neutral-950 p-4 text-sm text-neutral-200"
+        >
+          <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
+          <h2 class="font-semibold text-neutral-100">Confirm your password</h2>
+          <p class="mt-1">
+            Unlock refund reservations for 15 minutes. Each reservation still needs your approval.
+          </p>
+          <div class="mt-3 flex flex-wrap items-end gap-3">
+            <label class="w-full max-w-xs">
+              Current account password
+              <input
+                type="password"
+                name="password"
+                autocomplete="current-password"
+                required
+                class="mt-1 block min-h-11 w-full rounded border border-neutral-500 bg-neutral-900 px-3 focus-visible:outline-2 focus-visible:outline-offset-2"
+              />
+            </label>
+            <button
+              type="submit"
+              class="min-h-11 rounded bg-neutral-100 px-4 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+            >Confirm password</button>
+          </div>
+          <p class="mt-2 text-neutral-300">
+            If your account has no password, ask another authorized administrator to review the charge.
+          </p>
+        </form>
         <form
           id="late-checkout-filter"
           action={~p"/admin/late-checkouts"}

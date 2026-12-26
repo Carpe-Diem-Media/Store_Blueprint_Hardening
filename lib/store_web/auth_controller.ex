@@ -17,11 +17,24 @@ defmodule StoreWeb.AuthController do
       end
 
     conn
+    |> clear_refund_proof(user)
     |> delete_session(:return_to)
     |> store_in_session(user)
     |> assign(:current_user, user)
     |> put_flash(:info, message)
     |> redirect(to: return_to)
+  end
+
+  # A session switch must also invalidate approvals on the previous user's open tabs.
+  defp clear_refund_proof(conn, user) do
+    previous = get_session(conn, :user_token)
+
+    conn =
+      if is_binary(previous) and previous != user.__metadata__[:token],
+        do: revoke_session_tokens(conn, []),
+        else: conn
+
+    delete_session(conn, :late_refund_step_up)
   end
 
   def failure(conn, _activity, _reason) do

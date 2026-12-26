@@ -96,6 +96,8 @@ defmodule StoreWeb.Router do
   scope "/admin", StoreWeb do
     pipe_through([:browser, :admin_rate_limit])
 
+    post("/late-checkouts/step-up", LateRefundStepUpController, :create)
+
     ash_authentication_live_session :authentication_required,
       on_mount: [{StoreWeb.LiveUserAuth, :live_admin_required}] do
       live("/", AdminLive, :index)

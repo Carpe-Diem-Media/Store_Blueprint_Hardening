@@ -23,3 +23,13 @@ Sensitive operations must refuse unless within window:
 - meta:
   - required_window_minutes
   - step_up_last_at_utc (nullable, display only)
+
+## Late checkout refund approvals
+
+The signed browser session stores a scoped `late_refund_step_up` claim. It contains the authenticated user ID, login token ID, application clock ID and `step_up_at_mono_usec`. Only the late checkout reservation context consumes it. Keep the general session timestamp unchanged so this confirmation grants no authority over other operations.
+
+- The browser sends the current password by CSRF-protected POST to `/admin/late-checkouts/step-up`. Use the account loaded by AshAuthentication and its configured password strategy. Require current admin or super admin membership. Neither a submitted identity nor a submitted timestamp can establish proof. The response always returns to the queue on success.
+- Apply the admin request limit and allow five attempts per account per 60-second window. If the account limiter denies the request or fails, refuse confirmation. Accounts without a password cannot use this method.
+- Bind proof to the authenticated login on mount. At approval, check the unexpired user token record, role and 15-minute window again under the order and intent locks. Sign-out and login replacement revoke the old session token. Never revoke unrelated logins.
+- A new application instance generates a new clock ID. A restart or routing to a different instance requires fresh confirmation. Never compare monotonic timestamps across instances or grant approval from wall time.
+- Password confirmation does not create a login or reserve funds. Each reservation requires its own explicit confirmation and passes the [refund interlocks](refund_semantics.md#111-verified-late-paystack-test-mode-checkout-charges).

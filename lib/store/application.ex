@@ -5,6 +5,7 @@ defmodule Store.Application do
 
   use Application
 
+  alias Store.Accounts.LateRefundStepUp
   alias Store.Catalog.ProductListCache
   alias Store.Orders.InventoryAdmission.Config, as: InventoryAdmissionConfig
   alias Store.Payments.ProviderConfig
@@ -16,6 +17,7 @@ defmodule Store.Application do
 
   @impl true
   def start(_type, _args) do
+    LateRefundStepUp.initialize_clock()
     start_with_inventory_admission_config(InventoryAdmissionConfig.load())
   end
 

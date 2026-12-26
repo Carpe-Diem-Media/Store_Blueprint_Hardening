@@ -497,7 +497,25 @@ defmodule StoreWeb.CartCheckoutLiveTest do
     TestFixtures.assign_role!(admin, :admin)
     session = conn |> init_test_session(%{}) |> Helpers.store_in_session(admin)
     now = Store.Support.Time.now_mono_usec()
-    trusted = Plug.Conn.put_session(session, "step_up_at_mono_usec", now)
+    page = get(session, path)
+
+    [csrf] =
+      html_response(page, 200)
+      |> LazyHTML.from_document()
+      |> LazyHTML.query("#refund-step-up input[name=_csrf_token]")
+      |> LazyHTML.attribute("value")
+
+    verified =
+      page
+      |> recycle()
+      |> put_private(:plug_skip_csrf_protection, false)
+      |> post("/admin/late-checkouts/step-up", %{
+        "password" => "Password123!",
+        "_csrf_token" => csrf
+      })
+
+    assert redirected_to(verified) == "/admin/late-checkouts"
+    trusted = recycle(verified)
     {:ok, pending, _} = live(trusted, path)
     refute has_element?(pending, "form[phx-submit=reserve_refund]")
 
@@ -507,7 +525,7 @@ defmodule StoreWeb.CartCheckoutLiveTest do
              )
 
     {:ok, blocked, _} = live(session, path)
-    assert has_element?(blocked, "#refund-step-up", "unavailable")
+    assert has_element?(blocked, "#refund-step-up", "Confirm your password")
     refute has_element?(blocked, "form[phx-submit=reserve_refund]")
 
     params = %{
@@ -548,6 +566,45 @@ defmodule StoreWeb.CartCheckoutLiveTest do
              "Check your access and the latest balance"
 
     assert has_element?(second, "td:nth-child(3)", "ZAR 1.00")
+
+    other_session = TestFixtures.sign_in_user!(to_string(admin.email))
+
+    other_verified =
+      conn
+      |> init_test_session(%{})
+      |> Helpers.store_in_session(other_session)
+      |> post("/admin/late-checkouts/step-up", %{"password" => "Password123!"})
+
+    {:ok, switched, _} = live(recycle(other_verified), path)
+    assert has_element?(switched, selector)
+
+    failed =
+      post(recycle(other_verified), "/admin/late-checkouts/step-up", %{"password" => "incorrect"})
+
+    refute get_session(failed, :late_refund_step_up)
+
+    replacement =
+      post(recycle(failed), "/auth/user/password/sign_in", %{
+        "user" => %{"email" => to_string(support.email), "password" => "Password123!"}
+      })
+
+    assert redirected_to(replacement) == "/"
+    assert replacement.assigns.current_user.id == support.id
+
+    assert switched |> form(selector, params) |> render_submit() =~
+             "Check your access and the latest balance"
+
+    refute has_element?(switched, selector)
+    assert has_element?(switched, "td:nth-child(3)", "ZAR 1.00")
+    {:ok, independent, _} = live(trusted, path)
+    assert has_element?(independent, selector)
+    assert redirected_to(delete(trusted, "/sign-out")) == "/"
+
+    assert first |> form(selector, params) |> render_submit() =~
+             "Check your access and the latest balance"
+
+    refute has_element?(first, selector)
+    assert has_element?(first, "td:nth-child(3)", "ZAR 1.00")
     assert Repo.get!(Order, checkout.order_id).state == :cancelled
     refute_received :initialized
   end
