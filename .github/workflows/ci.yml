@@ -411,6 +411,8 @@ jobs:
             mix test --only jc284_checkout_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
             export STORE_TEST_DB_SUFFIX="_jc284_refresh_${run}"
             mix test --only jc284_refresh_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
+            export STORE_TEST_DB_SUFFIX="_jc284_certification_${run}"
+            mix test --only jc284_certification_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
           done
 
       - name: Verify Migration Alignment

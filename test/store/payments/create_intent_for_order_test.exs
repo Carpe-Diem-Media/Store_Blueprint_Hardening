@@ -46,6 +46,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_refund_race] -> setup_disposable_database!("refund")
       context[:jc284_checkout_race] -> setup_disposable_database!("checkout")
       context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
+      context[:jc284_certification_race] -> setup_disposable_database!("certification")
       true -> Store.DataCase.setup_sandbox(context)
     end
 
@@ -1375,6 +1376,61 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
   @tag real_connections: true, jc284_refresh_race: true
   test "a refresh waiting behind a review hold cannot extend setup or initialize again" do
+    {user, checkout, input, success, started_at} = expired_checkout_observation!()
+
+    {:ok, retry} =
+      Repo.transaction(fn ->
+        assert {:error, %{meta: %{late_checkout_review: true}}} =
+                 PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+        [[holder]] = Repo.query!("SELECT pg_backend_pid()").rows
+        start_blocked_refresh(holder, user, checkout, input)
+      end)
+
+    assert_blocked_refresh(retry, checkout, started_at)
+  end
+
+  @tag real_connections: true, jc284_certification_race: true
+  test "checkout success locks out refresh before inserting the review hold" do
+    {user, checkout, input, success, started_at} = expired_checkout_observation!()
+
+    {:ok, {verification, retry}} =
+      Repo.transaction(fn ->
+        # Hold the FK target so the certification INSERT must wait before the hold exists.
+        [[holder]] =
+          Repo.query!(
+            "SELECT pg_backend_pid() FROM payment_attempts WHERE id = $1::text::uuid FOR UPDATE",
+            [success.evidence.id]
+          ).rows
+
+        {verification, backend} =
+          start_blocked_checkout(holder, fn ->
+            PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+          end)
+
+        refute Payments.LateCheckouts.held?(checkout.order_id)
+        {verification, start_blocked_refresh(backend, user, checkout, input)}
+      end)
+
+    assert {:error, %{meta: %{late_checkout_review: true}}} = checkout_result(verification)
+    assert_blocked_refresh(retry, checkout, started_at)
+
+    assert [%{"provenance" => "deadline_reached", "provider_transaction_id" => "123456789"}] =
+             reviews(review_staff!(), checkout)
+
+    assert payment_application_count(checkout.order_id) == 0
+    assert Repo.get!(PaymentIntent, success.payment_intent.id).state == :created
+
+    for worker <- [
+          IssueGrantsForPaidOrderWorker,
+          EnsureFulfillmentForPaidOrderWorker,
+          EnsureSubscriptionsForPaidOrderWorker
+        ] do
+      refute_enqueued(worker: worker, args: %{"order_id" => checkout.order_id})
+    end
+  end
+
+  defp expired_checkout_observation! do
     {user, checkout, input, job} = interrupted_checkout!()
     configure_paystack!(checkout.grand_total_minor, "success")
     verification = %ObservePaymentIntentInput{payment_intent_id: job.args["payment_intent_id"]}
@@ -1392,37 +1448,48 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         set: [provider_setup_started_at: started_at]
       )
 
-    parent = self()
+    {user, checkout, input, success, started_at}
+  end
 
-    {:ok, {worker, monitor}} =
-      Repo.transaction(fn ->
-        assert {:error, %{meta: %{late_checkout_review: true}}} =
-                 PaymentsFacade.apply_observed_payment_outcome_for_system(success)
-
-        [[holder]] = Repo.query!("SELECT pg_backend_pid()").rows
-
-        {worker, monitor} =
-          spawn_monitor(fn ->
-            Repo.checkout(fn ->
-              [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
-              send(parent, {:refresh_backend, self(), backend})
-
-              send(
-                parent,
-                {:refresh_result,
-                 Payments.create_intent_for_order(user, checkout.checkout_key, input)}
-              )
-            end)
-          end)
-
-        assert_receive {:refresh_backend, ^worker, backend}, 5000
-        await_payment_lock(holder, backend, 300)
-        {worker, monitor}
+  defp start_blocked_refresh(holder, user, checkout, input) do
+    {retry, _backend} =
+      start_blocked_checkout(holder, fn ->
+        Payments.create_intent_for_order(user, checkout.checkout_key, input)
       end)
 
-    assert_receive {:refresh_result, {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}}}, 5000
+    retry
+  end
+
+  defp start_blocked_checkout(holder, operation) do
+    parent = self()
+
+    {worker, monitor} =
+      spawn_monitor(fn ->
+        Repo.checkout(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(parent, {:checkout_backend, self(), backend})
+          send(parent, {:checkout_result, self(), operation.()})
+        end)
+      end)
+
+    assert_receive {:checkout_backend, ^worker, backend}, 5000
+    refute backend == holder
+    await_payment_lock(holder, backend, 300)
+    {{worker, monitor}, backend}
+  end
+
+  defp checkout_result({worker, monitor}) do
+    assert_receive {:checkout_result, ^worker, result}, 5000
     assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 5000
-    assert fetch_order!(checkout.order_id).provider_setup_started_at == started_at
+    result
+  end
+
+  defp assert_blocked_refresh(retry, checkout, started_at) do
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} = checkout_result(retry)
+
+    assert %{state: :pending_provider_setup, provider_setup_started_at: ^started_at} =
+             fetch_order!(checkout.order_id)
+
     refute_received {:paystack_initialized, _}
   end
 
