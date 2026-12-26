@@ -22,9 +22,10 @@ defmodule Store.Payments.LateCheckouts do
       result =
         Repo.query!(
           """
-          SELECT page.*, amount_minor - settled_minor AS outstanding_minor,
+          SELECT page.*, amount_minor - settled_minor - COALESCE(applied_minor, 0) AS outstanding_minor,
+                 COALESCE(applied_minor, 0) AS allocated_minor,
                  reserved_minor, settled_minor, manual_review, local_minor, failed_minor,
-                 amount_minor - settled_minor - reserved_minor AS available_minor
+                 amount_minor - settled_minor - reserved_minor - COALESCE(applied_minor, 0) AS available_minor
           FROM (
           SELECT order_ref, order_id::text, payment_intent_id::text, payment_attempt_id::text,
                  provider_reference, provider_transaction_id, amount_minor, currency, observed_at,
@@ -34,6 +35,11 @@ defmodule Store.Payments.LateCheckouts do
             AND ($2::text IS NULL OR payment_attempt_id < $2::text::uuid)
           ORDER BY paystack_late_checkouts.payment_attempt_id DESC LIMIT $3
           ) page
+          LEFT JOIN (
+            SELECT payment_intent_id, provider_transaction_id, amount_minor AS applied_minor
+            FROM late_checkout_allocations
+          ) allocation ON allocation.payment_intent_id = page.payment_intent_id::uuid
+            AND allocation.provider_transaction_id = page.provider_transaction_id
           CROSS JOIN LATERAL (
             SELECT COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status IS NULL OR d.status = 'pending'), 0)::bigint AS reserved_minor,
                    COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status IS NULL), 0)::bigint AS local_minor,

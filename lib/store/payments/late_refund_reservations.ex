@@ -89,7 +89,8 @@ defmodule Store.Payments.LateRefundReservations do
     end
   end
 
-  defp verified_charge(intent_id, attempt_id) do
+  @doc false
+  def verified_charge(intent_id, attempt_id) do
     # A later certified observation of the same transaction identifies the
     # same balance, even when DISTINCT ON selects a different attempt.
     result =
@@ -97,6 +98,10 @@ defmodule Store.Payments.LateRefundReservations do
         """
         SELECT v.order_id::text, v.provider_transaction_id, v.amount_minor,
                v.amount_minor - COALESCE((
+                 SELECT l.amount_minor FROM late_checkout_allocations l
+                 WHERE l.payment_intent_id = v.payment_intent_id
+                   AND l.provider_transaction_id = v.provider_transaction_id
+               ), 0) - COALESCE((
                  SELECT SUM(r.amount_minor)::bigint FROM late_refund_reservations r
                  LEFT JOIN late_refund_dispatches d ON d.reservation_id = r.id
                  WHERE d.status IS DISTINCT FROM 'failed' AND r.payment_intent_id = v.payment_intent_id
@@ -249,12 +254,12 @@ defmodule Store.Payments.LateRefundReservations do
   end
 
   @doc false
-  def audit!(id, actor_id, action, request_id, meta) do
+  def audit!(id, actor_id, action, request_id, meta, resource \\ "late_refund_reservations") do
     attrs = %{
       action: action,
       actor_id: actor_id,
       record_id: id,
-      resource: "late_refund_reservations",
+      resource: resource,
       request_id: request_id,
       meta: meta
     }
@@ -268,8 +273,11 @@ defmodule Store.Payments.LateRefundReservations do
       context: %{system?: true}
     )
     |> case do
-      {:ok, _, notifications} -> notifications
-      {:error, _} -> Repo.rollback(Error.new("INTERNAL_ERROR", "Unable to audit reservation"))
+      {:ok, _, notifications} ->
+        notifications
+
+      {:error, _} ->
+        Repo.rollback(Error.new("INTERNAL_ERROR", "Unable to audit late checkout decision"))
     end
   end
 end

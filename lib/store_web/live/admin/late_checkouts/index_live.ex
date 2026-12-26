@@ -55,7 +55,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     visible =
       Map.take(
         row,
-        ~w(order_ref payment_attempt_id outstanding_minor reserved_minor available_minor settled_minor local_minor failed_minor manual_review submission_integration_id currency observed_at provenance)
+        ~w(order_ref payment_attempt_id outstanding_minor allocated_minor reserved_minor available_minor settled_minor local_minor failed_minor manual_review submission_integration_id currency observed_at provenance)
       )
 
     if access == :ok and row["provenance"] == "setup_expired" and row["available_minor"] > 0 do
@@ -229,6 +229,9 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
                 </td>
                 <td class="p-2">
                   {reason(row["provenance"])}
+                  <p :if={row["allocated_minor"] > 0}>
+                    Applied to replacement: {amount(row["allocated_minor"], row["currency"])}
+                  </p>
                   <p :if={row["local_minor"] > 0}>
                     Local only: {amount(row["local_minor"], row["currency"])}
                   </p>
