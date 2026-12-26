@@ -35,6 +35,11 @@ defmodule Store.Payments.Facade do
     to: Store.Payments.LateCheckoutReplacement,
     as: :authorize
 
+  @doc "Records recurring consent for one original subscription line without allocating funds."
+  defdelegate record_late_subscription_consent_for_admin(actor, input, context),
+    to: Store.Payments.LateSubscriptionConsent,
+    as: :record
+
   @doc "Applies an intact late charge to a new physical order under the original terms."
   defdelegate replace_late_checkout_for_admin(actor, input, context),
     to: Store.Payments.LateCheckoutReplacement,

@@ -30,6 +30,36 @@ defmodule Store.Payments.LateSubscriptionBinding do
     end
   end
 
+  @doc """
+  Revalidate prepared evidence inside a caller-owned transaction. The stored
+  tuple is mandatory here so this path can never issue a verification GET.
+  """
+  def lock_for_use(binding_id, owner) do
+    with true <- Repo.in_transaction?() and enabled?(),
+         [[attempt]] <-
+           Repo.query!(
+             """
+             SELECT payment_attempt_id::text FROM late_subscription_bindings
+             WHERE id=$1::text::uuid AND user_id=$2::text::uuid
+             """,
+             [binding_id, owner]
+           ).rows,
+         {:ok, intent} <- LateRefundReservations.lock_charge(attempt),
+         input = %__MODULE__{
+           payment_attempt_id: attempt,
+           payment_intent_id: intent,
+           user_id: owner
+         },
+         {:ok, charge, email, {^binding_id, _} = stored} <- candidate(input),
+         {:ok, authorization} <- resolve(input, charge, email, stored),
+         :ok <- method_available(owner, authorization),
+         true <- enabled?() do
+      {:ok, charge}
+    else
+      _ -> {:error, Error.new("STALE_RECORD", "Late subscription binding is unavailable")}
+    end
+  end
+
   defp valid_id?(id), do: is_binary(id) and match?({:ok, ^id}, Ecto.UUID.cast(id))
 
   defp enabled? do

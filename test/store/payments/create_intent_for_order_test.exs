@@ -22,6 +22,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Payments
   alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
+  alias Store.Payments.Inputs.LateSubscriptionConsentInput
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Interlocks
   alias Store.Payments.LateSubscriptionBinding
@@ -2111,31 +2112,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   describe "late subscription authorization preparation" do
-    setup do
-      {user, checkout, plan} = subscription_checkout!()
-      Application.put_env(:store, :paystack_subscription_test_mode, true)
-      Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
-      interrupted = interrupted_checkout!({user, checkout})
-      email = to_string(user.email)
-      {_, attempt} = cancelled_late_checkout!(interrupted, {:subscription, email}, 831_763)
-      intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
-      assert_received {:recovery_verify, _, false}
-
-      input = %LateSubscriptionBinding{
-        user_id: user.id,
-        payment_intent_id: intent.id,
-        payment_attempt_id: attempt
-      }
-
-      %{
-        input: input,
-        plan: plan,
-        intent: intent,
-        checkout: checkout,
-        email: email,
-        amount: checkout.grand_total_minor
-      }
-    end
+    setup :late_subscription_case
 
     test "rotation preserves purchased terms and a mismatched revision fails closed", ctx do
       %{plan: plan, input: input, checkout: checkout} = ctx
@@ -2321,6 +2298,263 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert [] == late_bindings(input.payment_intent_id)
     end
   end
+
+  defp late_subscription_case(_context) do
+    {user, checkout, plan} = subscription_checkout!()
+    Application.put_env(:store, :paystack_subscription_test_mode, true)
+    Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
+    interrupted = interrupted_checkout!({user, checkout})
+    email = to_string(user.email)
+    {_, attempt} = cancelled_late_checkout!(interrupted, {:subscription, email}, 831_763)
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    assert_received {:recovery_verify, _, false}
+
+    input = %LateSubscriptionBinding{
+      user_id: user.id,
+      payment_intent_id: intent.id,
+      payment_attempt_id: attempt
+    }
+
+    %{
+      input: input,
+      plan: plan,
+      intent: intent,
+      checkout: checkout,
+      email: email,
+      amount: checkout.grand_total_minor
+    }
+  end
+
+  describe "late subscription consent" do
+    setup :late_subscription_case
+
+    setup ctx do
+      assert {:ok, binding} = LateSubscriptionBinding.prepare_for_system(ctx.input)
+      assert_received {:recovery_verify, _, false}
+      revision = Repo.get_by!(PlanRevision, subscription_plan_id: ctx.plan.id)
+
+      [[line, quantity]] =
+        Repo.query!(
+          "SELECT id::text, quantity FROM order_line_items WHERE order_id=$1::text::uuid",
+          [ctx.checkout.order_id]
+        ).rows
+
+      consent = %LateSubscriptionConsentInput{
+        request_id: Ash.UUIDv7.generate(),
+        binding_id: binding,
+        user_id: ctx.input.user_id,
+        order_line_item_id: line,
+        plan_revision_id: revision.id,
+        quantity: quantity,
+        unit_amount_minor: revision.amount_minor,
+        currency: revision.currency,
+        interval_unit: revision.interval_unit,
+        interval_count: revision.interval_count,
+        billing_timezone: revision.billing_timezone,
+        starts_at: DateTime.add(DateTime.utc_now(), 86_400),
+        customer_confirmed?: true,
+        availability_confirmed?: true,
+        recurring_confirmed?: true,
+        start_confirmed?: true
+      }
+
+      %{consent: consent, admin: reservation_staff!(:admin), revision: revision}
+    end
+
+    test "records purchased terms and one audit without allocating funds or starting access",
+         ctx do
+      %{admin: admin, consent: input, checkout: checkout, revision: revision} = ctx
+
+      revision
+      |> Ash.Changeset.for_update(:retire, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+      newer =
+        Store.SubscriptionsFixtures.create_plan_revision!(ctx.plan, %{
+          amount_minor: revision.amount_minor + 10
+        })
+
+      assert {:error, _} =
+               record_consent(admin, %{
+                 input
+                 | plan_revision_id: newer.id,
+                   unit_amount_minor: newer.amount_minor
+               })
+
+      assert {:ok, %{id: id, replayed?: false}} = record_consent(admin, input)
+      assert {:ok, %{id: ^id, replayed?: true}} = record_consent(admin, input)
+      assert 1 == late_audit_count(id, "LATE_SUBSCRIPTION_CONSENT_RECORDED")
+
+      assert [
+               [
+                 admin.id,
+                 input.user_id,
+                 input.binding_id,
+                 input.order_line_item_id,
+                 revision.id,
+                 revision.amount_minor,
+                 input.quantity,
+                 revision.currency,
+                 Atom.to_string(revision.interval_unit),
+                 revision.interval_count,
+                 revision.billing_timezone,
+                 DateTime.to_naive(input.starts_at),
+                 true
+               ]
+             ] ==
+               Repo.query!(
+                 """
+                 SELECT actor_id::text,user_id::text,binding_id::text,order_line_item_id::text,plan_revision_id::text,
+                        unit_amount_minor,quantity,currency,interval_unit,interval_count,billing_timezone,starts_at,confirmed_at<=starts_at
+                 FROM late_subscription_consents WHERE id=$1::text::uuid
+                 """,
+                 [id]
+               ).rows
+
+      assert [%{"available_minor" => available, "allocated_minor" => 0}] =
+               reviews(admin, checkout)
+
+      assert available == ctx.amount
+      assert fetch_order!(checkout.order_id).state == :cancelled
+      assert payment_application_count(checkout.order_id) == 0
+      refute Repo.get_by(Store.Subscriptions.Subscription, source_order_id: checkout.order_id)
+      refute Repo.get_by(StoredPaymentMethod, user_id: input.user_id)
+      refute_received {:recovery_verify, _, _}
+      refute_received {:renewal_charge, _}
+    end
+
+    test "requires current replacement authority and all four explicit confirmations", %{
+      admin: admin,
+      consent: input
+    } do
+      assert {:error, %{code: "FORBIDDEN"}} = record_consent(review_staff!(), input)
+
+      for proof <- [
+            %{},
+            %{late_refund_step_up: recent_step_up()},
+            %{step_up_at_mono_usec: Store.Support.Time.now_mono_usec() - 901_000_000}
+          ] do
+        assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+                 PaymentsFacade.record_late_subscription_consent_for_admin(admin, input, proof)
+      end
+
+      for field <- [
+            :customer_confirmed?,
+            :availability_confirmed?,
+            :recurring_confirmed?,
+            :start_confirmed?
+          ] do
+        assert {:error, _} = record_consent(admin, Map.put(input, field, false))
+      end
+
+      assert {:ok, %{replayed?: false}} = record_consent(reservation_staff!(:super_admin), input)
+    end
+
+    test "rejects backdating and mismatched owner, binding, line, price, quantity, cadence and zone",
+         %{admin: admin, consent: input} do
+      for {key, value} <- [
+            starts_at: DateTime.add(DateTime.utc_now(), -60),
+            starts_at: nil,
+            user_id: Ash.UUIDv7.generate(),
+            binding_id: Ash.UUIDv7.generate(),
+            order_line_item_id: Ash.UUIDv7.generate(),
+            plan_revision_id: Ash.UUIDv7.generate(),
+            unit_amount_minor: input.unit_amount_minor + 1,
+            quantity: input.quantity + 1,
+            currency: "USD",
+            interval_unit: :year,
+            interval_count: input.interval_count + 1,
+            billing_timezone: "America/New_York"
+          ] do
+        assert {:error, _} = record_consent(admin, Map.put(input, key, value))
+      end
+
+      assert {:ok, %{replayed?: false}} = record_consent(admin, input)
+    end
+
+    test "changed replay or competing consent cannot supersede an agreement implicitly", %{
+      admin: admin,
+      consent: input
+    } do
+      assert {:ok, %{id: first}} = record_consent(admin, input)
+      changed = %{input | starts_at: DateTime.add(input.starts_at, 1)}
+      assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} = record_consent(admin, changed)
+      assert {:error, _} = record_consent(reservation_staff!(:admin), input)
+      next = %{changed | request_id: Ash.UUIDv7.generate()}
+      assert {:error, %{code: "STALE_RECORD"}} = record_consent(admin, next)
+      next = %{next | supersedes_id: first}
+      assert {:ok, %{id: second, replayed?: false}} = record_consent(admin, next)
+      assert first != second
+      assert {:error, _} = record_consent(admin, input)
+      assert {:error, _} = record_consent(admin, %{next | request_id: Ash.UUIDv7.generate()})
+      assert {:ok, %{id: ^second, replayed?: true}} = record_consent(admin, next)
+    end
+
+    test "another certified transaction cannot inherit consent for the same line", ctx do
+      assert {:ok, %{id: original}} = record_consent(ctx.admin, ctx.consent)
+      configure_paystack!(ctx.amount, {:subscription, ctx.email, 831_765, true})
+
+      assert :ok =
+               ProcessWebhookReceiptWorker.perform(
+                 checkout_receipt_job!(ctx.intent.provider_request_reference, ctx.amount, 831_765)
+               )
+
+      second =
+        Enum.find(reviews(ctx.admin, ctx.checkout), &(&1["provider_transaction_id"] == "831765"))
+
+      assert {:ok, binding} =
+               LateSubscriptionBinding.prepare_for_system(%{
+                 ctx.input
+                 | payment_attempt_id: second["payment_attempt_id"]
+               })
+
+      changed = %{ctx.consent | binding_id: binding}
+
+      assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} =
+               record_consent(ctx.admin, changed)
+
+      assert {:error, %{code: "STALE_RECORD"}} =
+               record_consent(ctx.admin, %{changed | request_id: Ash.UUIDv7.generate()})
+
+      assert {:ok, %{id: ^original, replayed?: true}} = record_consent(ctx.admin, ctx.consent)
+    end
+
+    test "a competing refund invalidates both replay and a new confirmation", ctx do
+      assert {:ok, %{id: id}} = record_consent(ctx.admin, ctx.consent)
+
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 ctx.admin,
+                 late_refund_input(ctx.input.payment_attempt_id, 100, ctx.amount),
+                 recent_step_up()
+               )
+
+      assert {:error, _} = record_consent(ctx.admin, ctx.consent)
+
+      assert {:error, _} =
+               record_consent(ctx.admin, %{
+                 ctx.consent
+                 | request_id: Ash.UUIDv7.generate(),
+                   supersedes_id: id
+               })
+
+      assert 1 == late_audit_count(id, "LATE_SUBSCRIPTION_CONSENT_RECORDED")
+    end
+
+    test "revocation after preparation prevents consent without provider fallback", ctx do
+      method = late_method!(ctx.input.user_id)
+
+      method
+      |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+      assert {:error, %{code: "STALE_RECORD"}} = record_consent(ctx.admin, ctx.consent)
+      refute_received {:recovery_verify, _, _}
+    end
+  end
+
+  defp record_consent(admin, input),
+    do: PaymentsFacade.record_late_subscription_consent_for_admin(admin, input, recent_step_up())
 
   defp late_method!(owner) do
     StoredPaymentMethod
