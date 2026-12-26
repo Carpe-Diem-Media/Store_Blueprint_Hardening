@@ -404,11 +404,15 @@ jobs:
             mix test --only jc284_refund_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
           done
 
-      - name: Prove Paystack recovery respects expiry after lock contention twice
+      - name: Prove Paystack expiry and review holds under lock contention twice
         run: |
           for run in 1 2; do
             export STORE_TEST_DB_SUFFIX="_jc284_checkout_${run}"
             mix test --only jc284_checkout_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
+            export STORE_TEST_DB_SUFFIX="_jc284_refresh_${run}"
+            mix test --only jc284_refresh_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
+            export STORE_TEST_DB_SUFFIX="_jc284_certification_${run}"
+            mix test --only jc284_certification_race --max-failures 1 test/store/payments/create_intent_for_order_test.exs
           done
 
       - name: Verify Migration Alignment

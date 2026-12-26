@@ -200,6 +200,22 @@ verification record. Never resubmit a collection, restore purged payloads,
 or mark a receipt processed based on redelivery. Track missing fulfillment,
 activation or receipt email after payment separately under JC-365.
 
+### Late Paystack checkout review
+
+Use an authorized Store console and the authenticated staff actor. Support, admin and super admin access is checked against current role assignments. No provider access is needed. There is no staff screen yet.
+
+```elixir
+alias Store.Payments.{Facade, Queries.LateCheckoutQuery}
+query = %LateCheckoutQuery{limit: 25}
+{:ok, rows} = Facade.list_late_paystack_checkouts_for_admin(actor, query)
+```
+
+For a single customer case, set `order_ref` to the original Store order reference. For the next page set `before_id` to the last row's `"payment_attempt_id"` and keep the same filter. Stop at an empty page. The maximum page size is 50. Revisit the first page for new cases.
+
+1. Match the order, intent, reference, transaction ID, ZAR minor units and observation time. Check each distinct transaction separately. Repeated verification of one transaction is one case. Keep identifiers in the authorized case record.
+2. `deadline_reached` means payment verification crossed the setup window. Leave cancellation and reservation release to the sweep. `setup_expired` confirms that the sweep committed cancellation. `cancellation_unconfirmed` includes ordinary cancellations and older orders without provenance. Investigate the cause separately and never assume expiry. Missing or mismatched evidence is not proof of payment or nonpayment.
+3. Tell the customer the payment is under review and they should not pay again. Confirm their wishes and stock availability. Escalate to the payments owner with the original order and exact charge. Do not revive the order, dispatch goods, grant access, start a subscription or refund from this register. Follow the [approved resolution boundaries](../payments/paystack-integration.md#late-checkout-decisions-jc-284-oq-004-item-10). No resolution action is available here.
+
 ### Paystack Test Mode refund recovery
 
 The refund worker checks up to ten due rows per minute per sweep. It reserves
