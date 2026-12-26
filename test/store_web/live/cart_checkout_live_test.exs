@@ -487,6 +487,71 @@ defmodule StoreWeb.CartCheckoutLiveTest do
     refute_received :initialized
   end
 
+  test "only a trusted stepped-up administrator can reserve a verified expired charge", %{
+    conn: conn
+  } do
+    {_, checkout, intent} = interrupted_payment!()
+    verify_late!(intent)
+    path = "/admin/late-checkouts?order_ref=#{checkout.order_ref}"
+    admin = TestFixtures.register_user!(email: TestFixtures.unique_email("reserve_admin"))
+    TestFixtures.assign_role!(admin, :admin)
+    session = conn |> init_test_session(%{}) |> Helpers.store_in_session(admin)
+    now = Store.Support.Time.now_mono_usec()
+    trusted = Plug.Conn.put_session(session, "step_up_at_mono_usec", now)
+    {:ok, pending, _} = live(trusted, path)
+    refute has_element?(pending, "form[phx-submit=reserve_refund]")
+
+    assert {:ok, %{swept_count: 1}} =
+             Orders.sweep_stale_pending_provider_setup(DateTime.add(DateTime.utc_now(), 61),
+               ttl_seconds: 60
+             )
+
+    {:ok, blocked, _} = live(session, path)
+    assert has_element?(blocked, "#refund-step-up", "unavailable")
+    refute has_element?(blocked, "form[phx-submit=reserve_refund]")
+
+    params = %{
+      "amount_minor" => "100",
+      "reservation_reason" => "Customer requested partial refund",
+      "customer_confirmed" => "true",
+      "confirmed" => "true"
+    }
+
+    assert render_submit(blocked, "reserve_refund", Map.put(params, "step_up_at_mono_usec", now)) =~
+             "Check the amount"
+
+    support = TestFixtures.register_user!(email: TestFixtures.unique_email("reserve_support"))
+    TestFixtures.assign_role!(support, :support)
+
+    {:ok, reader, _} =
+      live(
+        conn
+        |> init_test_session(%{"step_up_at_mono_usec" => now})
+        |> Helpers.store_in_session(support),
+        path
+      )
+
+    refute has_element?(reader, "form[phx-submit=reserve_refund]")
+
+    {:ok, first, html} = live(trusted, path)
+    {:ok, second, _} = live(trusted, path)
+    refute html =~ intent.provider_request_reference
+    refute html =~ "812345601"
+    selector = "form[phx-submit=reserve_refund]"
+
+    assert first |> form(selector, Map.delete(params, "confirmed")) |> render_submit() =~
+             "Check the amount"
+
+    assert first |> form(selector, params) |> render_submit() =~ "No funds have been sent"
+
+    assert second |> form(selector, params) |> render_submit() =~
+             "Check your access and the latest balance"
+
+    assert has_element?(second, "td:nth-child(3)", "ZAR 1.00")
+    assert Repo.get!(Order, checkout.order_id).state == :cancelled
+    refute_received :initialized
+  end
+
   test "staff filter and page separate verified charges without displaying payment identifiers",
        %{conn: conn} do
     {_, checkout, intent} = interrupted_payment!()

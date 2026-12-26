@@ -218,7 +218,13 @@ For a single customer case, set `order_ref` to the original Store order referenc
 
 1. Match the order, intent, reference, transaction ID, ZAR minor units and observation time. Check each distinct transaction separately. Repeated verification of one transaction is one case. Keep identifiers in the authorized case record.
 2. `deadline_reached` means payment verification crossed the setup window. Leave cancellation and reservation release to the sweep. `setup_expired` confirms that the sweep committed cancellation. `cancellation_unconfirmed` includes ordinary cancellations and older orders without provenance. Investigate the cause separately and never assume expiry. Missing or mismatched evidence is not proof of payment or nonpayment.
-3. Tell the customer the payment is under review and they should not pay again. Confirm their wishes and stock availability. Escalate to the payments owner with the original order and exact charge. Do not revive the order, dispatch goods, grant access, start a subscription or refund from this register. Follow the [approved resolution boundaries](../payments/paystack-integration.md#late-checkout-decisions-jc-284-oq-004-item-10). No resolution action is available here.
+3. Tell the customer the payment is under review and they should not pay again. Confirm their wishes and stock availability. Escalate to the payments owner with the original order and exact charge. Do not revive the order, dispatch goods, grant access, start a subscription or refund from this register. Follow the [approved resolution boundaries](../payments/paystack-integration.md#late-checkout-decisions-jc-284-oq-004-item-10). The only approval available is a local reservation.
+
+**Reserve a refund.** Web approval is currently unavailable because the console cannot issue recent reauthentication proof. Escalate to the payments owner. Never enter a timestamp manually or use a client claim.
+
+Once trusted reauthentication is available, an admin or super admin with proof from the last 15 minutes can use **Reserve refund** on a confirmed expired checkout. Support stays read-only. Match the exact charge by original reference and UTC observation time against the authorized case record. If ambiguous, stop and escalate. Enter the full available balance or a smaller positive amount in ZAR cents. Give a reason without personal or card details. Confirm customer contact, their refund request and the exact amount before submitting. If access or the balance changes, reload and review the case again.
+
+**Reserved** means approved and pending. **Outstanding** stays at the original charge until confirmed settlement. **Available** excludes reservations. After an interrupted submission check these balances before taking further action. Do not report a completed refund, dispatch a refund, combine charges or use a reserved charge for a replacement. This queue cannot settle or release reservations.
 
 ### Paystack Test Mode refund recovery
 

@@ -132,6 +132,17 @@ If refund is line-item scoped:
 8) Cancellation before claim suppresses the POST. A stale cancellation after claim fails. Lost responses, empty lookups and missing events permit no second POST.
 9) Exact lookup can settle full and partial refunds once without a receipt. A mismatched integration cannot settle. Exhaustion stops polling and preserves the reservation.
 
+### 11.1) Verified late Paystack Test Mode checkout charges
+
+A local reservation on an unapplied charge is separate from the paid-intent refund lifecycle above. It creates no ordinary refund, provider request, settlement, payment application or paid effects. The original order stays cancelled and the intent stays linked to it.
+
+- Only a current admin or super admin with [recent server-issued proof](step_up.md) may approve. Require explicit approval, customer contact and confirmation of their wishes, a reason and a positive integer amount in ZAR cents. Support has read access only.
+- Lock the order then the intent. Recheck access, exact certified Test Mode verification, absence of an application, cancellation and committed setup expiry. A pending hold or unproven cancellation cannot qualify.
+- Use one balance per intent and provider transaction across all certifications. Outstanding equals gross until confirmed settlement. Available equals outstanding less pending reservations. Reject stale available amounts and amounts over the balance. Never pool transactions.
+- Append the actor, UTC approval time, request UUID, exact charge and certification, amount, gross, prior availability, customer confirmation and reason. Commit a separate audit entry without the reason or provider identifiers in the same transaction. Replaying the same request for that actor, charge, amount, prior availability and trimmed reason returns the original reservation. Reject changed requests.
+- There is no release or settlement command yet. A future replacement must recheck the same locked balance. Any pending reservation or settled partial refund prevents funding the original terms with that charge. No top-ups.
+- Regression gates cover authorization, step-up, eligibility, replay, distinct charges, stale balances, audit and competing connections in the checkout intent tests, plus staff queue submission in the cart checkout LiveView tests.
+
 ## 12) Drift protocol (MUST)
 If refund semantics change:
 - update this doc
