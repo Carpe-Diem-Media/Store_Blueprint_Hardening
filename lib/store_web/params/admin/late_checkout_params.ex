@@ -1,6 +1,6 @@
 defmodule StoreWeb.Params.Admin.LateCheckoutParams do
   @moduledoc false
-  alias Store.Payments.Inputs.ReserveLateRefundInput
+  alias Store.Payments.Inputs.{ReplaceLateCheckoutInput, ReserveLateRefundInput}
   alias Store.Payments.Queries.LateCheckoutQuery
 
   def query(params) when is_map(params) do
@@ -8,6 +8,15 @@ defmodule StoreWeb.Params.Admin.LateCheckoutParams do
          {:ok, cursor} <- cursor(Map.get(params, "before_id")) do
       {:ok, %LateCheckoutQuery{order_ref: ref, before_id: cursor, limit: 26}}
     end
+  end
+
+  def replacement(params, row) do
+    %ReplaceLateCheckoutInput{
+      payment_attempt_id: row["payment_attempt_id"],
+      request_id: row["replacement_request_id"],
+      customer_confirmed?: params["customer_confirmed"] == "true",
+      availability_confirmed?: params["availability_confirmed"] == "true"
+    }
   end
 
   def reservation(%{"amount_minor" => value} = params, row)

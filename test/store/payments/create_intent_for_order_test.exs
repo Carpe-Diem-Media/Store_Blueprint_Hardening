@@ -2120,18 +2120,26 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert {:error, %{code: "VALIDATION_ERROR"}} =
              replace_late(reservation_staff!(:admin), replacement_input(attempt_id))
 
-    assert [%{"allocated_minor" => 0}] = reviews(review_staff!(), checkout)
+    assert [%{"allocated_minor" => 0, "replacement_eligible" => false}] =
+             reviews(review_staff!(), checkout)
   end
 
   test "a physical line with digital access cannot use the physical-only replacement" do
     {checkout, attempt_id} = cancelled_late_checkout!()
     [[variant_id | _]] = replacement_lines(checkout.order_id)
-    create_digital_link_for_variant!(variant_id)
+    link = create_digital_link_for_variant!(variant_id)
 
     assert {:error, %{code: "VALIDATION_ERROR"}} =
              replace_late(reservation_staff!(:admin), replacement_input(attempt_id))
 
-    assert [%{"allocated_minor" => 0}] = reviews(review_staff!(), checkout)
+    assert [%{"allocated_minor" => 0, "replacement_eligible" => false}] =
+             reviews(review_staff!(), checkout)
+
+    Repo.query!("UPDATE digital_assets SET status='archived' WHERE id=$1::text::uuid", [
+      link.digital_asset_id
+    ])
+
+    assert [%{"replacement_eligible" => true}] = reviews(review_staff!(), checkout)
   end
 
   test "insufficient stock rolls back replacement and leaves the charge refundable" do

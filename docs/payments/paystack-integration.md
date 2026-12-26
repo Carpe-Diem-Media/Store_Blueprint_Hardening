@@ -396,7 +396,7 @@ Staff may instead arrange full or partial refunds against the exact unapplied ch
 
 The notice shows partial or full refunds of the replacement payment separately from other verified charges. An allocation closes review for that charge. Only outstanding additional charges need review. A further payment can reopen that review even after the replacement was refunded.
 
-Keep the staff replacement web action unavailable until a separate proof authorizes it. The existing password confirmation covers refunds only. Subscription replacement still requires reconfirmed consent and an agreed start date.
+In Late Payment Review, admins and super admins can [confirm their password for replacements](../governance/step_up.md#late-checkout-physical-replacements) and explicitly approve a physical replacement on an eligible row. Refund confirmation is separate. Once the original has a replacement, other charges remain independently refundable. Subscription replacement still requires reconfirmed consent and an agreed start date.
 
 **Store submission and verification.** The owner selected explicit staff submission with dispatch disabled by default. The [late refund worker](../../lib/store/workers/reconcile_late_refunds_worker.ex) requires the separate `:paystack_late_refund_test_mode` flag in addition to the existing refund adapter controls. The [dispatch ledger](../../lib/store/payments/late_refund_dispatch.ex) preserves one reference per reservation. An interrupted POST leads to exact lookup only. Verified processing records a negative adjustment against that charge. Verified failure releases the reserved amount. Other results require further lookup or manual review. This implementation uses simulated Test Mode responses. It grants no authority to enable dispatch or operate a provider.
 
@@ -404,7 +404,7 @@ Keep the staff replacement web action unavailable until a separate proof authori
 
 Allocation, new charge evidence and processed refunds trigger authorized rereads after commit on both linked order pages and the original checkout. The customer notice exposes no provider identifiers or staff notes. Return and cancel URLs remain read-only. The original order stays cancelled.
 
-Staff replacement controls, subscription consent capture and **live refund execution** remain outside scope. Store submission and settlement verification are implemented for Test Mode with dispatch disabled by default. Existing paid-order refund and subscription restrictions still apply. This decision grants no authority to contact Paystack or move funds.
+Subscription consent capture and **live refund execution** remain outside scope. Store submission and settlement verification are implemented for Test Mode with dispatch disabled by default. Existing paid-order refund and subscription restrictions still apply. This decision grants no authority to contact Paystack or move funds.
 
 Run the checkout and webhook regression tests locally with DevCore TEST. The simulated responses need no Paystack credentials.
 

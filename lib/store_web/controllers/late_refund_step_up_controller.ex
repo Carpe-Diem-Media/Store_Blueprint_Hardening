@@ -1,23 +1,41 @@
 defmodule StoreWeb.LateRefundStepUpController do
-  @moduledoc "Reauthenticate the signed-in administrator for late refund approval only."
+  @moduledoc "Reauthenticate the signed-in administrator for one late checkout purpose."
   use StoreWeb, :controller
 
   alias Store.Accounts.LateRefundStepUp
 
   def create(conn, _params) do
+    confirm(
+      conn,
+      :late_refund_step_up,
+      &LateRefundStepUp.issue/2,
+      "Password confirmed. Review the charge before reserving a refund."
+    )
+  end
+
+  def replacement(conn, _params) do
+    confirm(
+      conn,
+      :late_replacement_step_up,
+      &LateRefundStepUp.issue_replacement/2,
+      "Password confirmed. Review the original order before creating a replacement."
+    )
+  end
+
+  defp confirm(conn, key, issue, message) do
     input = %LateRefundStepUp.Input{
       password: conn.body_params["password"],
       session_token: get_session(conn, :user_token)
     }
 
-    conn = delete_session(conn, :late_refund_step_up)
+    conn = delete_session(conn, key)
     path = ~p"/admin/late-checkouts"
 
-    case LateRefundStepUp.issue(conn.assigns.current_user, input) do
+    case issue.(conn.assigns.current_user, input) do
       {:ok, proof} ->
         conn
-        |> put_session(:late_refund_step_up, proof)
-        |> put_flash(:info, "Password confirmed. Review the charge before reserving a refund.")
+        |> put_session(key, proof)
+        |> put_flash(:info, message)
         |> redirect(to: path)
 
       :limited ->

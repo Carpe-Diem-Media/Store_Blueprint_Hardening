@@ -1,5 +1,5 @@
 defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
-  @moduledoc "Staff review and local refund approvals for late checkout payments."
+  @moduledoc "Staff review and physical replacement and refund approvals for late checkout payments."
   use StoreWeb, :live_view
 
   alias Store.Accounts.LateRefundStepUp
@@ -15,7 +15,14 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         session["user_token"]
       )
 
-    {:ok, assign(socket, :refund_proof, proof)}
+    replacement =
+      LateRefundStepUp.bind(
+        socket.assigns.current_user,
+        session["late_replacement_step_up"],
+        session["user_token"]
+      )
+
+    {:ok, assign(socket, refund_proof: proof, replacement_proof: replacement)}
   end
 
   @impl true
@@ -34,7 +41,11 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         {visible, more} = Enum.split(rows, query.limit - 1)
         next = if more != [], do: List.last(visible)["payment_attempt_id"]
         access = Facade.late_refund_access_for_admin(actor, proof(socket))
-        display = Enum.map(visible, &display_row(&1, access))
+
+        replacement_access =
+          Facade.late_replacement_access_for_admin(actor, replacement_proof(socket))
+
+        display = Enum.map(visible, &display_row(&1, access, replacement_access))
 
         {:noreply,
          assign(socket,
@@ -43,6 +54,9 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
            next: next,
            query: query,
            error: nil,
+           needs_replacement_proof:
+             match?({:error, %{code: "STEP_UP_REQUIRED"}}, replacement_access) and
+               Enum.any?(visible, & &1["replacement_eligible"]),
            needs_proof: match?({:error, %{code: "STEP_UP_REQUIRED"}}, access)
          )}
 
@@ -51,12 +65,19 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     end
   end
 
-  defp display_row(row, access) do
+  defp display_row(row, access, replacement_access) do
     visible =
       Map.take(
         row,
-        ~w(order_ref payment_attempt_id outstanding_minor allocated_minor reserved_minor available_minor settled_minor local_minor failed_minor manual_review submission_integration_id currency observed_at provenance)
+        ~w(order_ref replacement_ref payment_attempt_id outstanding_minor allocated_minor reserved_minor available_minor settled_minor local_minor failed_minor manual_review submission_integration_id currency observed_at provenance)
       )
+
+    visible =
+      if replacement_access == :ok and row["replacement_eligible"] do
+        Map.put(visible, "replacement_request_id", Ash.UUIDv7.generate())
+      else
+        visible
+      end
 
     if access == :ok and row["provenance"] == "setup_expired" and row["available_minor"] > 0 do
       Map.put(visible, "request_id", Ash.UUIDv7.generate())
@@ -67,7 +88,39 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
 
   defp proof(socket), do: %{late_refund_step_up: socket.assigns.refund_proof}
 
+  defp replacement_proof(socket),
+    do: %{late_replacement_step_up: socket.assigns.replacement_proof}
+
   @impl true
+  def handle_event("replace_checkout", params, socket) do
+    with key when is_binary(key) <- params["request_id"],
+         %{} = row <- Enum.find(socket.assigns.rows, &(&1["replacement_request_id"] == key)),
+         input = LateCheckoutParams.replacement(params, row),
+         {:ok, _} <-
+           Facade.replace_late_checkout_for_admin(
+             socket.assigns.current_user,
+             input,
+             replacement_proof(socket)
+           ) do
+      socket
+      |> put_flash(:info, "Replacement created for #{row["order_ref"]}. No new charge was made.")
+      |> load_page(socket.assigns.query)
+    else
+      {:error, %{code: "OUT_OF_STOCK"}} ->
+        socket
+        |> put_flash(:error, "Insufficient stock. Check availability with the customer.")
+        |> load_page(socket.assigns.query)
+
+      _ ->
+        socket
+        |> put_flash(
+          :error,
+          "Replacement unavailable. Check your access, both confirmations and the latest balance."
+        )
+        |> load_page(socket.assigns.query)
+    end
+  end
+
   def handle_event("reserve_refund", params, socket) do
     with key when is_binary(key) <- params["request_id"],
          %{} = row <- Enum.find(socket.assigns.rows, &(&1["request_id"] == key)),
@@ -101,7 +154,14 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
 
   defp queue_error(socket, message) do
     {:noreply,
-     assign(socket, rows: [], needs_proof: false, order_ref: "", next: nil, error: message)}
+     assign(socket,
+       rows: [],
+       needs_replacement_proof: false,
+       needs_proof: false,
+       order_ref: "",
+       next: nil,
+       error: message
+     )}
   end
 
   defp reason("setup_expired"), do: "Checkout expired"
@@ -123,38 +183,20 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         <p class="mt-2 text-sm text-neutral-300">
           Reserved amounts remain outstanding until Paystack verifies settlement. A verified failure makes the amount available again.
         </p>
-        <form
+        <.password_form
           :if={@needs_proof}
           id="refund-step-up"
-          method="post"
           action={~p"/admin/late-checkouts/step-up"}
-          class="mt-5 rounded-lg border border-neutral-600 bg-neutral-950 p-4 text-sm text-neutral-200"
-        >
-          <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
-          <h2 class="font-semibold text-neutral-100">Confirm your password</h2>
-          <p class="mt-1">
-            Unlock refund reservations for 15 minutes. Each reservation still needs your approval.
-          </p>
-          <div class="mt-3 flex flex-wrap items-end gap-3">
-            <label class="w-full max-w-xs">
-              Current account password
-              <input
-                type="password"
-                name="password"
-                autocomplete="current-password"
-                required
-                class="mt-1 block min-h-11 w-full rounded border border-neutral-500 bg-neutral-900 px-3 focus-visible:outline-2 focus-visible:outline-offset-2"
-              />
-            </label>
-            <button
-              type="submit"
-              class="min-h-11 rounded bg-neutral-100 px-4 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
-            >Confirm password</button>
-          </div>
-          <p class="mt-2 text-neutral-300">
-            If your account has no password, ask another authorized administrator to review the charge.
-          </p>
-        </form>
+          description="Unlock refund reservations for 15 minutes. Each reservation still needs your approval."
+          label="Confirm password"
+        />
+        <.password_form
+          :if={@needs_replacement_proof}
+          id="replacement-step-up"
+          action={~p"/admin/late-checkouts/replacement-step-up"}
+          description="Unlock physical replacements for 15 minutes. Review and approve each order separately."
+          label="Confirm for replacements"
+        />
         <form
           id="late-checkout-filter"
           action={~p"/admin/late-checkouts"}
@@ -240,6 +282,8 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
                   <p :if={row["manual_review"]} class="text-amber-200">
                     Manual review required. Do not resubmit.
                   </p>
+                  <p :if={row["replacement_ref"]}>Replacement {row["replacement_ref"]}</p>
+                  <.replacement :if={row["replacement_request_id"]} row={row} />
                   <.approval :if={row["request_id"]} row={row} />
                 </td>
               </tr>
@@ -254,6 +298,90 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         >Next page</.link>
       </section>
     </Layouts.app>
+    """
+  end
+
+  defp password_form(assigns) do
+    ~H"""
+    <form
+      id={@id}
+      method="post"
+      action={@action}
+      class="mt-5 rounded-lg border border-neutral-600 bg-neutral-950 p-4 text-sm text-neutral-200"
+    >
+      <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
+      <h2 class="font-semibold text-neutral-100">Confirm your password</h2>
+      <p class="mt-1">
+        {@description}
+      </p>
+      <div class="mt-3 flex flex-wrap items-end gap-3">
+        <label class="w-full max-w-xs">
+          Current account password
+          <input
+            type="password"
+            name="password"
+            autocomplete="current-password"
+            required
+            class="mt-1 block min-h-11 w-full rounded border border-neutral-500 bg-neutral-900 px-3 focus-visible:outline-2 focus-visible:outline-offset-2"
+          />
+        </label>
+        <button
+          type="submit"
+          class="min-h-11 rounded bg-neutral-100 px-4 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+        >{@label}</button>
+      </div>
+      <p class="mt-2 text-neutral-300">
+        If your account has no password, ask another authorized administrator to review the charge.
+      </p>
+    </form>
+    """
+  end
+
+  defp replacement(assigns) do
+    ~H"""
+    <details class="mt-2 min-w-52">
+      <summary class="cursor-pointer py-3 underline hover:decoration-2 focus-visible:outline-2">
+        Replace physical order
+      </summary>
+      <form
+        id={"replace-#{@row["replacement_request_id"]}"}
+        method="post"
+        phx-submit="replace_checkout"
+        class="grid w-64 gap-3 py-3"
+      >
+        <input type="hidden" name="request_id" value={@row["replacement_request_id"]} />
+        <p>
+          Order {@row["order_ref"]} stays cancelled. Apply this payment of
+          <strong>{amount(@row["available_minor"], @row["currency"])}</strong>
+          to a new paid order on the original terms.
+        </p>
+        <p>Approval uses stock and starts fulfillment without a new checkout or debit.</p>
+        <label class="flex items-start gap-2">
+          <input
+            type="checkbox"
+            name="customer_confirmed"
+            value="true"
+            required
+            class="mt-1 focus-visible:outline-2"
+          /> The customer confirmed they want this replacement.
+        </label>
+        <label class="flex items-start gap-2">
+          <input
+            type="checkbox"
+            name="availability_confirmed"
+            value="true"
+            required
+            class="mt-1 focus-visible:outline-2"
+          /> I confirmed availability for all items.
+        </label>
+        <button
+          type="submit"
+          class="min-h-11 rounded bg-neutral-100 px-4 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+        >
+          Create paid replacement
+        </button>
+      </form>
+    </details>
     """
   end
 

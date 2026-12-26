@@ -110,11 +110,15 @@ defmodule StoreWeb.LateRefundStepUpControllerTest do
     original = Application.fetch_env!(:store, :rate_limit)
     on_exit(fn -> Application.put_env(:store, :rate_limit, original) end)
     Application.put_env(:store, :rate_limit, Keyword.put(original, :backend, DenyAttempts))
-    response = post(session, @path, %{"password" => @password})
-    assert response.status == 429
-    refute get_session(response, :late_refund_step_up)
     id = admin.id
-    assert_received {:limited, ^id}
+
+    for path <- [@path, "/admin/late-checkouts/replacement-step-up"] do
+      response = post(session, path, %{"password" => @password})
+      assert response.status == 429
+      refute get_session(response, :late_refund_step_up)
+      refute get_session(response, :late_replacement_step_up)
+      assert_received {:limited, ^id}
+    end
   end
 
   defp staff(conn, role) do

@@ -28,6 +28,25 @@ defmodule Store.Orders.PhysicalReplacement do
   sequence_no, currency, kind, amount_minor, reason, source_kind, source_code, source_id, precedence_rank
   """
 
+  # Shared by the bounded staff projection and the locked copy. Caller aliases orders as original.
+  @eligible """
+  original.state='cancelled'
+  AND original.user_id IS NOT NULL AND original.totals_finalized_at IS NOT NULL
+  AND original.billing_country_code IS NULL AND original.shipping_country_code IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM order_line_items WHERE order_id=original.id AND
+      (digital_only_snapshot OR variant_id_snapshot IS NULL OR quantity <= 0
+       OR subscription_plan_id_snapshot IS NOT NULL OR subscription_plan_revision_id_snapshot IS NOT NULL
+       OR subscription_plan_key_snapshot IS NOT NULL OR subscription_interval_unit_snapshot IS NOT NULL
+       OR subscription_interval_count_snapshot IS NOT NULL OR membership_occurrence_key_snapshot IS NOT NULL
+       OR membership_offer_revision_id_snapshot IS NOT NULL)
+  )
+  AND EXISTS (SELECT 1 FROM order_line_items WHERE order_id=original.id)
+  """
+
+  @doc false
+  def eligibility_sql, do: @eligible
+
   @doc false
   def copy_locked!(original_id) do
     result =
@@ -35,17 +54,7 @@ defmodule Store.Orders.PhysicalReplacement do
         """
         INSERT INTO orders (id, order_ref, state, version, inserted_at, updated_at, #{@terms})
         SELECT uuid_generate_v7(), $2, 'pending_payment', 1, timezone('utc',now()), timezone('utc',now()), #{@terms}
-        FROM orders WHERE id=$1::text::uuid AND state='cancelled'
-          AND user_id IS NOT NULL AND totals_finalized_at IS NOT NULL
-          AND billing_country_code IS NULL AND shipping_country_code IS NOT NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM order_line_items WHERE order_id=$1::text::uuid AND
-              (digital_only_snapshot OR variant_id_snapshot IS NULL OR quantity <= 0
-               OR subscription_plan_id_snapshot IS NOT NULL OR subscription_plan_revision_id_snapshot IS NOT NULL
-               OR subscription_plan_key_snapshot IS NOT NULL OR subscription_interval_unit_snapshot IS NOT NULL
-               OR subscription_interval_count_snapshot IS NOT NULL OR membership_occurrence_key_snapshot IS NOT NULL
-               OR membership_offer_revision_id_snapshot IS NOT NULL)
-          )
+        FROM orders original WHERE id=$1::text::uuid AND #{@eligible}
         RETURNING id::text
         """,
         [original_id, OrderRef.generate()]

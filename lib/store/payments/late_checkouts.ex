@@ -2,6 +2,7 @@ defmodule Store.Payments.LateCheckouts do
   @moduledoc "Review-only evidence for verified, unapplied Paystack checkout charges."
   import Ecto.Query, only: [from: 2]
   alias Store.Admin.Authorization
+  alias Store.Orders.PhysicalReplacement
   alias Store.Payments.LateRefundDispatch
   alias Store.Payments.Queries.LateCheckoutQuery
   alias Store.Repo
@@ -22,10 +23,21 @@ defmodule Store.Payments.LateCheckouts do
       result =
         Repo.query!(
           """
-          SELECT page.*, amount_minor - settled_minor - COALESCE(applied_minor, 0) AS outstanding_minor,
-                 COALESCE(applied_minor, 0) AS allocated_minor,
+          SELECT page.*, replacement.order_ref AS replacement_ref,
+                 (page.provenance='setup_expired' AND allocation.order_id IS NULL
+                   AND settled_minor=0 AND reserved_minor=0
+                   AND (#{PhysicalReplacement.eligibility_sql()})
+                   AND NOT EXISTS (
+                     SELECT 1 FROM order_line_items li
+                     JOIN variants v ON v.id=li.variant_id_snapshot
+                     JOIN product_digital_links link ON link.variant_id=v.id OR link.product_id=v.product_id
+                     JOIN digital_assets asset ON asset.id=link.digital_asset_id AND asset.status='active'
+                     WHERE li.order_id=original.id
+                   )) AS replacement_eligible,
+                 page.amount_minor - settled_minor - applied_minor AS outstanding_minor,
+                 applied_minor AS allocated_minor,
                  reserved_minor, settled_minor, manual_review, local_minor, failed_minor,
-                 amount_minor - settled_minor - reserved_minor - COALESCE(applied_minor, 0) AS available_minor
+                 page.amount_minor - settled_minor - reserved_minor - applied_minor AS available_minor
           FROM (
           SELECT order_ref, order_id::text, payment_intent_id::text, payment_attempt_id::text,
                  provider_reference, provider_transaction_id, amount_minor, currency, observed_at,
@@ -35,11 +47,14 @@ defmodule Store.Payments.LateCheckouts do
             AND ($2::text IS NULL OR payment_attempt_id < $2::text::uuid)
           ORDER BY paystack_late_checkouts.payment_attempt_id DESC LIMIT $3
           ) page
-          LEFT JOIN (
-            SELECT payment_intent_id, provider_transaction_id, amount_minor AS applied_minor
-            FROM late_checkout_allocations
-          ) allocation ON allocation.payment_intent_id = page.payment_intent_id::uuid
-            AND allocation.provider_transaction_id = page.provider_transaction_id
+          JOIN orders original ON original.id=page.order_id::uuid
+          LEFT JOIN late_checkout_allocations allocation ON allocation.order_id=original.id
+          LEFT JOIN orders replacement ON replacement.id=allocation.replacement_order_id
+            AND allocation.payment_intent_id=page.payment_intent_id::uuid
+            AND allocation.provider_transaction_id=page.provider_transaction_id
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN replacement.id IS NOT NULL THEN allocation.amount_minor ELSE 0 END AS applied_minor
+          ) funding
           CROSS JOIN LATERAL (
             SELECT COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status IS NULL OR d.status = 'pending'), 0)::bigint AS reserved_minor,
                    COALESCE(SUM(r.amount_minor) FILTER (WHERE d.status IS NULL), 0)::bigint AS local_minor,
