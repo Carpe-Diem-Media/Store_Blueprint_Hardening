@@ -698,7 +698,9 @@ defmodule Store.Orders do
     cancel_stale_pending_provider_setup_transaction(order_id, now)
   end
 
-  defp pending_provider_setup_ttl_seconds do
+  @doc "Shared deadline policy for checkout verification and stale setup cancellation."
+  @spec pending_provider_setup_ttl_seconds() :: pos_integer()
+  def pending_provider_setup_ttl_seconds do
     Application.get_env(:store, :payments, [])
     |> Keyword.get(
       :provider_setup_ttl_seconds,

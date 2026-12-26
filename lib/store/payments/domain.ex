@@ -14,6 +14,7 @@ defmodule Store.Payments do
   alias Store.Orders.Order
   alias Store.Orders.OrderLineItem
   alias Store.Payments.Inputs.CreateIntentForOrderInput
+  alias Store.Payments.Inputs.ObservePaymentIntentInput
   alias Store.Payments.Inputs.ValidateRenewalCollectionOutcomeInput
 
   alias Store.Payments.{
@@ -30,7 +31,10 @@ defmodule Store.Payments do
   alias Store.Repo
   alias Store.Support.Errors.{Error, Normalize}
   alias Store.Support.Telemetry.RepoStats
+  alias Store.Workers.RecoverPaystackCheckoutWorker
 
+  @checkout_rescue_seconds 90
+  @checkout_poll_delay 15
   @recoverable_pending_provider_intent_states [:created, :submitted, :requires_action, :succeeded]
 
   resources do
@@ -158,6 +162,82 @@ defmodule Store.Payments do
 
   def create_intent_for_order(_actor, _checkout_key, _input) do
     {:error, Error.new("VALIDATION_ERROR", "checkout_key and create intent input are required")}
+  end
+
+  @doc "Verifies an interrupted Paystack initialization while its original checkout is payable."
+  @spec recover_paystack_checkout_for_system(ObservePaymentIntentInput.t()) ::
+          :ok | {:unresolved, DateTime.t()} | {:error, term()}
+  def recover_paystack_checkout_for_system(
+        %ObservePaymentIntentInput{payment_intent_id: id} = input
+      ) do
+    candidate =
+      Repo.one(
+        from intent in PaymentIntent,
+          join: order in Order,
+          on: order.id == intent.order_id,
+          where: intent.id == ^id,
+          select: {intent, map(order, [:id, :state, :provider_setup_started_at])}
+      )
+
+    with {intent, order} <- candidate,
+         {:ok, deadline} <- paystack_checkout_recovery_deadline(intent, order) do
+      verify_pending_checkout(input, deadline)
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> :ok
+    end
+  end
+
+  # Also called under the payment locks. The setup window can change during the GET.
+  @doc false
+  def paystack_checkout_recovery_deadline(
+        %PaymentIntent{
+          order_id: id,
+          provider: :paystack,
+          purpose: :order_checkout,
+          state: :created,
+          currency: "ZAR"
+        } = intent,
+        %{
+          id: id,
+          state: :pending_provider_setup,
+          provider_setup_started_at: %DateTime{} = started_at
+        }
+      ) do
+    with :ok <- Providers.ensure_enabled_provider(:paystack),
+         false <- provider_reference_present?(intent),
+         true <- intent.provider_request_reference == checkout_request_reference(:paystack, id),
+         {:ok, subscription?} <- order_has_subscription_lines(id),
+         true <-
+           not subscription? or
+             Application.get_env(:store, :paystack_subscription_test_mode, false),
+         deadline =
+           DateTime.add(started_at, Store.Orders.pending_provider_setup_ttl_seconds(), :second),
+         true <- DateTime.before?(DateTime.utc_now(), deadline) do
+      {:ok, deadline}
+    else
+      {:error, %{code: "PAYMENT_PROVIDER_DISABLED"}} -> :closed
+      {:error, reason} -> {:error, reason}
+      _ -> :closed
+    end
+  end
+
+  def paystack_checkout_recovery_deadline(_, _), do: :closed
+
+  defp verify_pending_checkout(input, deadline) do
+    with {:ok,
+          %{eligibility: :eligible, observation: %{normalized_outcome: :authoritative_success}} =
+            result} <-
+           Store.Payments.Facade.observe_payment_intent_for_system(input),
+         true <- DateTime.before?(DateTime.utc_now(), deadline),
+         {:ok, %{outcome: outcome}}
+         when outcome in [:authoritative_success, :already_applied_success] <-
+           Interlocks.apply_observed_payment_outcome(result, :paystack_checkout_recovery) do
+      :ok
+    else
+      {:error, :checkout_recovery_closed} -> :ok
+      _ -> {:unresolved, deadline}
+    end
   end
 
   @spec reconcile_pending_provider_setup(keyword()) ::
@@ -401,19 +481,73 @@ defmodule Store.Payments do
          input,
          provider_context
        ) do
-    case mark_provider_setup_pending(checkout) do
-      {:ok, updated_checkout} ->
-        payment_intent
-        |> request_provider_reference_phase(
-          updated_checkout,
-          payment_intent_key,
-          input,
-          provider_context
-        )
-        |> finalize_provider_request(updated_checkout, payment_intent)
+    with {:ok, updated_checkout} <- mark_provider_setup_pending(checkout),
+         :ok <- schedule_checkout_recovery(payment_intent) do
+      payment_intent
+      |> request_provider_reference_phase(
+        updated_checkout,
+        payment_intent_key,
+        input,
+        provider_context
+      )
+      |> finalize_provider_request(updated_checkout, payment_intent)
+    end
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  # Persist the lookup before the POST, even if the caller dies during initialize.
+  defp schedule_checkout_recovery(%PaymentIntent{provider: :paystack, id: id}) do
+    job =
+      RecoverPaystackCheckoutWorker.new(%{"payment_intent_id" => id},
+        schedule_in: @checkout_poll_delay
+      )
+
+    case Oban.insert(job) do
+      {:ok, %Oban.Job{id: job_id, state: "executing"} = running} when is_integer(job_id) ->
+        # A final GET may still use the previous deadline. Basic fences the old
+        # acknowledgement by state and attempted_at. Reinsert if it already finished.
+        :ok = Oban.Engine.snooze_job(Oban.config(), running, @checkout_poll_delay)
+        confirm_checkout_recovery(Oban.insert(job))
+
+      result ->
+        confirm_checkout_recovery(result)
+    end
+  end
+
+  defp schedule_checkout_recovery(_intent), do: :ok
+
+  defp confirm_checkout_recovery({:ok, %Oban.Job{id: id, state: state}})
+       when is_integer(id) and state in ["scheduled", "available", "executing", "retryable"],
+       do: :ok
+
+  defp confirm_checkout_recovery(_),
+    do: {:error, Error.new("INTERNAL_ERROR", "checkout recovery could not be scheduled")}
+
+  @doc "Releases a bounded batch of abandoned checkout lookups for another eligibility check."
+  def rescue_paystack_checkout_polls_for_system(job_id \\ nil) do
+    cutoff = DateTime.add(DateTime.utc_now(), -@checkout_rescue_seconds, :second)
+
+    stale =
+      from job in Oban.Job,
+        where:
+          job.worker == "Store.Workers.RecoverPaystackCheckoutWorker" and
+            job.queue == "paystack_checkout_recovery" and job.state == "executing" and
+            job.attempted_at < ^cutoff,
+        order_by: [job.attempted_at, job.id],
+        limit: 50,
+        select: job.id
+
+    stale = if job_id, do: where(stale, [job], job.id == ^job_id), else: stale
+
+    case Store.DirectRepo.all(stale) do
+      [] ->
+        {:ok, []}
+
+      ids ->
+        jobs = from job in Oban.Job, where: job.id in ^ids
+
+        Oban.Engine.rescue_jobs(Oban.config(), jobs,
+          rescue_after: :timer.seconds(@checkout_rescue_seconds)
+        )
     end
   end
 

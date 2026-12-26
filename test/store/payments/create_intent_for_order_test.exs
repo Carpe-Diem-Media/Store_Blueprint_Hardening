@@ -38,11 +38,14 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Workers.ProcessRefundWebhookReceiptWorker
   alias Store.Workers.ProcessSubscriptionRenewalWorker
   alias Store.Workers.ProcessWebhookReceiptWorker
+  alias Store.Workers.RecoverPaystackCheckoutWorker
 
   setup context do
-    if context[:jc284_refund_race],
-      do: setup_refund_database!(),
-      else: Store.DataCase.setup_sandbox(context)
+    cond do
+      context[:jc284_refund_race] -> setup_disposable_database!("refund")
+      context[:jc284_checkout_race] -> setup_disposable_database!("checkout")
+      true -> Store.DataCase.setup_sandbox(context)
+    end
 
     previous = Application.get_env(:store, :payments, [])
     StripeAPIStub.setup_default(context)
@@ -699,10 +702,10 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
-  defp setup_refund_database! do
+  defp setup_disposable_database!(kind) do
     assert System.get_env("GITHUB_ACTIONS") == "true"
     suffix = System.fetch_env!("STORE_TEST_DB_SUFFIX")
-    assert suffix in ["_jc284_refund_1", "_jc284_refund_2"]
+    assert suffix in ["_jc284_#{kind}_1", "_jc284_#{kind}_2"]
     database = "store_blueprint_test" <> suffix
 
     for repo <- [Repo, Store.DirectRepo] do
@@ -727,19 +730,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     assert_receive {:claim_backend, ^pid, worker}, 5000
     refute worker == blocker
-    await_refund_lock(blocker, worker, 300)
+    await_payment_lock(blocker, worker, 300)
     {{pid, monitor}, worker}
   end
 
-  defp await_refund_lock(_, _, 0), do: flunk("refund worker did not reach the expected lock")
+  defp await_payment_lock(_, _, 0), do: flunk("payment worker did not reach the expected lock")
 
-  defp await_refund_lock(blocker, worker, remaining) do
+  defp await_payment_lock(blocker, worker, remaining) do
     unless Repo.query!("SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", [
              blocker,
              worker
            ]).rows == [[true]] do
       Process.sleep(10)
-      await_refund_lock(blocker, worker, remaining - 1)
+      await_payment_lock(blocker, worker, remaining - 1)
     end
   end
 
@@ -1082,6 +1085,250 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     refute_received {:paystack_initialized, _}
   end
 
+  test "scheduled recovery verifies a lost initialize response until payment is applied" do
+    {user, checkout} = finalized_paystack_checkout!()
+    amount = checkout.grand_total_minor
+    owner = self()
+    {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+    pay = fn -> Payments.create_intent_for_order(user, checkout.checkout_key, input) end
+
+    initialize = fn conn, _request ->
+      intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+      send(owner, {:jobs_before_post, recovery_jobs(intent.id)})
+      paystack_error(conn, 408, "request_timeout")
+    end
+
+    configure_paystack!(amount, :not_found, initialize)
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} = pay.()
+    request = receive_paystack_initialization!()
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    assert_receive {:jobs_before_post, [job]}
+    assert job.state == "scheduled"
+    assert [^job] = recovery_jobs(intent.id)
+
+    assert {:snooze, 60} = RecoverPaystackCheckoutWorker.perform(job)
+    assert_receive {:recovery_verify, reference, false}
+    assert reference == request["reference"]
+    assert payment_application_count(checkout.order_id) == 0
+
+    configure_paystack!(amount, "ongoing", initialize)
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} = pay.()
+    assert receive_paystack_initialization!() == request
+    assert [^job] = recovery_jobs(intent.id)
+    assert {:snooze, 60} = RecoverPaystackCheckoutWorker.perform(job)
+    assert_receive {:recovery_verify, ^reference, false}
+    assert payment_application_count(checkout.order_id) == 0
+
+    configure_paystack!(amount + 1, "success", initialize)
+    assert {:snooze, 60} = RecoverPaystackCheckoutWorker.perform(job)
+    assert_receive {:recovery_verify, ^reference, false}
+    assert payment_application_count(checkout.order_id) == 0
+
+    configure_paystack!(amount, "success", initialize)
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    assert_receive {:recovery_verify, ^reference, false}
+    assert fetch_order!(checkout.order_id).state == :paid
+    assert Repo.get!(PaymentIntent, intent.id).state == :succeeded
+    assert payment_application_count(checkout.order_id) == 1
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    refute_received {:recovery_verify, _, _}
+    refute_received {:paystack_initialized, _}
+    assert payment_application_count(checkout.order_id) == 1
+  end
+
+  test "a retry during the final verification preserves a scheduled lookup after acknowledgement" do
+    {user, checkout, input, job} = interrupted_checkout!()
+    order = fetch_order!(checkout.order_id)
+    ttl = Store.Orders.pending_provider_setup_ttl_seconds()
+    started_at = DateTime.add(DateTime.utc_now(), 30 - ttl, :second)
+
+    {1, _} =
+      Repo.update_all(from(o in Order, where: o.id == ^order.id),
+        set: [provider_setup_started_at: started_at]
+      )
+
+    running = claim_checkout_job!(job, DateTime.utc_now())
+
+    configure_paystack!(
+      checkout.grand_total_minor,
+      {:pause, self(), "ongoing"},
+      &initialize_timeout/2
+    )
+
+    poll = Task.async(fn -> RecoverPaystackCheckoutWorker.perform(running) end)
+    assert_receive {:paused_verify, verifier}, 5_000
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+    receive_paystack_initialization!()
+    send(verifier, :resume_verify)
+    assert :ok = Task.await(poll)
+    assert :ok = Oban.Engine.complete_job(Oban.config(), running)
+
+    assert [successor] = recovery_jobs(job.args["payment_intent_id"])
+    assert successor.id == job.id
+    assert successor.state == "scheduled"
+    assert successor.attempt == 0
+    assert_recovered_checkout!(checkout, successor)
+  end
+
+  test "a verified lookup cannot apply after the pending setup window changes during GET" do
+    {_, checkout, _, job} = interrupted_checkout!()
+    configure_paystack!(checkout.grand_total_minor, {:pause, self(), "success"})
+    poll = Task.async(fn -> RecoverPaystackCheckoutWorker.perform(job) end)
+    assert_receive {:paused_verify, verifier}, 5_000
+
+    expired_start =
+      DateTime.add(
+        DateTime.utc_now(),
+        -Store.Orders.pending_provider_setup_ttl_seconds(),
+        :second
+      )
+
+    {1, _} =
+      Repo.update_all(from(o in Order, where: o.id == ^checkout.order_id),
+        set: [provider_setup_started_at: expired_start]
+      )
+
+    send(verifier, :resume_verify)
+    assert :ok = Task.await(poll)
+    assert fetch_order!(checkout.order_id).state == :pending_provider_setup
+    assert payment_application_count(checkout.order_id) == 0
+  end
+
+  test "a lost checkout worker claim is rescued once and a fresh claim is left alone" do
+    {_, checkout, _, job} = interrupted_checkout!()
+    running = claim_checkout_job!(job, DateTime.add(DateTime.utc_now(), -120, :second))
+
+    assert {:ok, [%{id: id, state: "available"}]} =
+             Payments.rescue_paystack_checkout_polls_for_system(job.id)
+
+    assert id == job.id
+    assert [available] = recovery_jobs(job.args["payment_intent_id"])
+    restarted = claim_checkout_job!(available, DateTime.utc_now())
+    assert {:ok, []} = Payments.rescue_paystack_checkout_polls_for_system(job.id)
+    assert :ok = Oban.Engine.complete_job(Oban.config(), running)
+    assert Store.DirectRepo.get!(Oban.Job, job.id).state == "executing"
+    assert_recovered_checkout!(checkout, restarted)
+  end
+
+  defp interrupted_checkout! do
+    {user, checkout} = finalized_paystack_checkout!()
+    {:ok, input} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+    configure_paystack!(checkout.grand_total_minor, "ongoing", &initialize_timeout/2)
+
+    assert {:error, %{code: "PAYMENT_OUTCOME_UNRESOLVED"}} =
+             Payments.create_intent_for_order(user, checkout.checkout_key, input)
+
+    receive_paystack_initialization!()
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    assert [job] = recovery_jobs(intent.id)
+    {user, checkout, input, job}
+  end
+
+  defp initialize_timeout(conn, _), do: paystack_error(conn, 408, "request_timeout")
+
+  defp claim_checkout_job!(job, attempted_at) do
+    job
+    |> Ecto.Changeset.change(
+      state: "executing",
+      attempt: job.attempt + 1,
+      attempted_at: attempted_at
+    )
+    |> Store.DirectRepo.update!()
+  end
+
+  defp assert_recovered_checkout!(checkout, job) do
+    configure_paystack!(checkout.grand_total_minor, "success")
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    assert fetch_order!(checkout.order_id).state == :paid
+    assert payment_application_count(checkout.order_id) == 1
+    refute_received {:paystack_initialized, _}
+  end
+
+  test "recovery stops polling at the setup deadline even before the expiry sweep" do
+    {_, checkout, _, job} = interrupted_checkout!()
+    config = Application.fetch_env!(:store, :payments)
+    Application.put_env(:store, :payments, Keyword.put(config, :enabled_providers, []))
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    refute_received {:recovery_verify, _, _}
+
+    Application.put_env(:store, :payments, Keyword.put(config, :provider_setup_ttl_seconds, 45))
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    assert_receive {:recovery_verify, _, false}
+
+    order = fetch_order!(checkout.order_id)
+    started_at = DateTime.add(order.provider_setup_started_at, -60, :second)
+
+    {1, _} =
+      Repo.update_all(from(o in Order, where: o.id == ^order.id),
+        set: [provider_setup_started_at: started_at]
+      )
+
+    configure_paystack!(checkout.grand_total_minor, "success")
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    refute_received {:recovery_verify, _, _}
+    assert fetch_order!(order.id).state == :pending_provider_setup
+    assert payment_application_count(order.id) == 0
+  end
+
+  @tag real_connections: true, jc284_checkout_race: true
+  test "recovery does not apply success after the setup expires while waiting for the order lock" do
+    {_, checkout, _, job} = interrupted_checkout!()
+    intent = Repo.get!(PaymentIntent, job.args["payment_intent_id"])
+    configure_paystack!(checkout.grand_total_minor, "success")
+    deadline = DateTime.add(DateTime.utc_now(), 4, :second)
+
+    started_at =
+      DateTime.add(deadline, -Store.Orders.pending_provider_setup_ttl_seconds(), :second)
+
+    {1, _} =
+      Repo.update_all(from(o in Order, where: o.id == ^checkout.order_id),
+        set: [provider_setup_started_at: started_at]
+      )
+
+    parent = self()
+
+    {:ok, {worker, monitor}} =
+      Repo.transaction(fn ->
+        [[holder]] =
+          Repo.query!("SELECT pg_backend_pid() FROM orders WHERE id=$1::text::uuid FOR UPDATE", [
+            checkout.order_id
+          ]).rows
+
+        {worker, monitor} =
+          spawn_monitor(fn ->
+            Repo.checkout(fn ->
+              [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+              send(parent, {:checkout_backend, self(), backend})
+              send(parent, {:checkout_result, RecoverPaystackCheckoutWorker.perform(job)})
+            end)
+          end)
+
+        assert_receive {:checkout_backend, ^worker, backend}, 5000
+        assert_receive {:recovery_verify, reference, false}, 5000
+        assert reference == intent.provider_request_reference
+        refute backend == holder
+        await_payment_lock(holder, backend, 300)
+
+        # Only start waiting for expiry once PostgreSQL confirms the worker is blocked.
+        remaining = DateTime.diff(deadline, DateTime.utc_now(), :millisecond)
+        assert remaining > 0
+        Process.sleep(remaining + 1)
+        assert DateTime.compare(DateTime.utc_now(), deadline) != :lt
+
+        {worker, monitor}
+      end)
+
+    assert_receive {:checkout_result, :ok}, 5000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 5000
+    assert fetch_order!(checkout.order_id).state == :pending_provider_setup
+    assert Repo.get!(PaymentIntent, intent.id).state == :created
+    assert payment_application_count(checkout.order_id) == 0
+    refute_received {:paystack_initialized, _}
+  end
+
   test "a verified success after stale setup cancellation does not apply payment" do
     {user, checkout} = finalized_paystack_checkout!()
     amount = checkout.grand_total_minor
@@ -1108,6 +1355,11 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     refute_received {:paystack_initialized, _}
 
     configure_paystack!(amount, "success")
+    assert [job] = recovery_jobs(intent.id)
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    refute_received {:recovery_verify, _, _}
+    assert payment_application_count(order.id) == 0
+
     verification = %ObservePaymentIntentInput{payment_intent_id: intent.id}
 
     assert {:ok, %{eligibility: :eligible} = success} =
@@ -1143,6 +1395,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     assert id == intent.id
     assert url == intent.provider_checkout_url
     assert URI.parse(url).host == "checkout.paystack.com"
+    assert [job] = recovery_jobs(intent.id)
+    assert :ok = RecoverPaystackCheckoutWorker.perform(job)
+    refute_received {:recovery_verify, _, _}
     assert_single_paystack_intent!(checkout.order_id, id, request["reference"])
     refute_received {:paystack_initialized, _}
   end
@@ -1617,6 +1872,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         stub_paystack_verification(conn, reference, amount, payment_status)
 
       %{method: "GET", request_path: "/transaction/verify/" <> reference} = conn ->
+        send(owner, {:recovery_verify, reference, Repo.in_transaction?()})
         stub_paystack_verification(conn, reference, amount, payment_status)
     end
 
@@ -1629,6 +1885,14 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         enabled_providers: [:paystack],
         paystack: [restricted_key: "rk_test_fixture", request_options: [plug: plug]]
       )
+    )
+  end
+
+  defp recovery_jobs(intent_id) do
+    Oban.Testing.all_enqueued(
+      repo: Store.DirectRepo,
+      worker: RecoverPaystackCheckoutWorker,
+      args: %{payment_intent_id: intent_id}
     )
   end
 
@@ -1658,6 +1922,12 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       "access_code" => "test-session",
       "authorization_url" => "https://checkout.paystack.com/test-session"
     })
+  end
+
+  defp stub_paystack_verification(conn, reference, amount, {:pause, parent, status}) do
+    send(parent, {:paused_verify, self()})
+    assert_receive :resume_verify, 5_000
+    stub_paystack_verification(conn, reference, amount, status)
   end
 
   defp stub_paystack_verification(conn, _reference, _amount, :not_found),
