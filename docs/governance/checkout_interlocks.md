@@ -93,6 +93,14 @@ Only a current admin or super admin with recent trusted step-up proof may confir
 
 Copy the finalized owner, lines, adjustments, tax and delivery terms to a new order with its own reference and no checkout key. Exclude digital, membership and subscription purchases. Reserve fresh stock, record the canonical payment application for the replacement against the original intent, consume the new reservations and mark only the replacement paid. Commit the allocation, both confirmations, actor, timestamp, certification, application, audit and paid handoffs together. Any failure rolls back all of them. Invalidate stock and dispatch receipt and fulfillment work after commit. Never reopen the original reservations, move the intent, initiate a debit or infer allocation from a receipt replay.
 
+### 4.5 Late subscription authorization evidence
+
+Cancellation preserves the encrypted original payer snapshot. Only explicit internal Test Mode preparation may bind a reusable authorization to an intact, certified late subscription charge. Verify the exact original owner, intent, transaction, checkout reference, ZAR amount and payer. Use the purchased effective or retired revisions, including their price and cadence. Never select the newest revision or card.
+
+Verify outside the transaction. Lock the original order then its intent and recheck expiry, cancellation, certification, balance, allocation and terms. Acquire the owner binding gate then the global method gate. A first purchase may have no stored identity. An existing identity must be active and belong to the same owner. Encrypt the authorization separately for this owner, intent and transaction. Repeated certification reuses the same evidence. Never overwrite conflicting evidence.
+
+Preparation creates no reusable payment method or authority to charge. It neither reserves funds nor records consent. A future replacement must recheck eligibility under locks and require explicit recurring consent and an agreed start date before allocation. Keep the physical action closed to subscriptions.
+
 ## 5) Side effects exactly-once (MUST)
 All “paid” side effects must be guarded by a durable idempotency record:
 - inventory reservation consume

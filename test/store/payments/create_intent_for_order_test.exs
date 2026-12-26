@@ -24,6 +24,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Interlocks
+  alias Store.Payments.LateSubscriptionBinding
   alias Store.Payments.PaymentIntent
   alias Store.Payments.PaystackCredential
   alias Store.Payments.Queries.LateCheckoutQuery
@@ -32,6 +33,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Shipping.Facade, as: ShippingFacade
   alias Store.Shipping.Inputs.QuoteRequest
   alias Store.Shipping.{ShippingMethod, ShippingRateRule, ShippingZone}
+  alias Store.Subscriptions.{PlanRevision, StoredPaymentMethod}
   alias Store.TestFixtures
   alias Store.TestSupport.StripeAPIStub
   alias Store.Workers.EnsureFulfillmentForPaidOrderWorker
@@ -2108,6 +2110,241 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     )
   end
 
+  describe "late subscription authorization preparation" do
+    setup do
+      {user, checkout, plan} = subscription_checkout!()
+      Application.put_env(:store, :paystack_subscription_test_mode, true)
+      Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
+      interrupted = interrupted_checkout!({user, checkout})
+      email = to_string(user.email)
+      {_, attempt} = cancelled_late_checkout!(interrupted, {:subscription, email}, 831_763)
+      intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+      assert_received {:recovery_verify, _, false}
+
+      input = %LateSubscriptionBinding{
+        user_id: user.id,
+        payment_intent_id: intent.id,
+        payment_attempt_id: attempt
+      }
+
+      %{
+        input: input,
+        plan: plan,
+        intent: intent,
+        checkout: checkout,
+        email: email,
+        amount: checkout.grand_total_minor
+      }
+    end
+
+    test "rotation preserves purchased terms and a mismatched revision fails closed", ctx do
+      %{plan: plan, input: input, checkout: checkout} = ctx
+      purchased = Repo.get_by!(PlanRevision, subscription_plan_id: plan.id)
+
+      purchased
+      |> Ash.Changeset.for_update(:retire, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+      newer =
+        Store.SubscriptionsFixtures.create_plan_revision!(plan, %{
+          amount_minor: purchased.amount_minor + 100
+        })
+
+      assert {:ok, _} = LateSubscriptionBinding.prepare_for_system(input)
+      assert_received {:recovery_verify, _, false}
+
+      assert %{num_rows: 1} =
+               Repo.query!(
+                 "UPDATE order_line_items SET subscription_plan_revision_id_snapshot=$1::text::uuid WHERE order_id=$2::text::uuid",
+                 [newer.id, checkout.order_id]
+               )
+
+      assert {:error, _} = LateSubscriptionBinding.prepare_for_system(input)
+      refute_received {:recovery_verify, _, _}
+    end
+
+    test "seals only the certified original payer and reuses the transaction across recertification",
+         ctx do
+      %{input: input, intent: intent, email: email, checkout: checkout} = ctx
+      assert [] == late_bindings(intent.id)
+      assert {:ok, id} = LateSubscriptionBinding.prepare_for_system(input)
+      assert_received {:recovery_verify, _, false}
+      assert [[^id, "831763", sealed]] = late_bindings(intent.id)
+      refute String.contains?(sealed, [email, "AUTH_purchase"])
+
+      assert {:ok,
+              %{provider_customer_email: ^email, provider_payment_method_ref: "AUTH_purchase"}} =
+               PaystackCredential.open_late(sealed, input.user_id, intent.id, "831763")
+
+      assert :error = PaystackCredential.open(sealed, input.user_id, intent.id)
+      assert :error = PaystackCredential.open_late(sealed, input.user_id, intent.id, "831764")
+
+      assert :error =
+               PaystackCredential.open_late(sealed, Ash.UUIDv7.generate(), intent.id, "831763")
+
+      assert :error =
+               PaystackCredential.open_late(
+                 sealed,
+                 input.user_id,
+                 Ash.UUIDv7.generate(),
+                 "831763"
+               )
+
+      assert {:ok, success} =
+               PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+                 payment_intent_id: intent.id
+               })
+
+      assert {:error, %{meta: %{late_checkout_review: true}}} =
+               PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+      assert_received {:recovery_verify, _, false}
+
+      assert {:ok, ^id} =
+               LateSubscriptionBinding.prepare_for_system(%{
+                 input
+                 | payment_attempt_id: success.evidence.id
+               })
+
+      assert [[^id, "831763", ^sealed]] = late_bindings(intent.id)
+      refute_received {:recovery_verify, _, _}
+      assert [] == Payments.PaystackPurchaseBinding.options_for_owner(input.user_id)
+      assert {:error, _} = Payments.PaystackPurchaseBinding.for_activation(intent, input.user_id)
+      assert nil == Repo.get_by(StoredPaymentMethod, user_id: input.user_id)
+
+      assert nil ==
+               Repo.get_by(Store.Subscriptions.Subscription, source_order_id: checkout.order_id)
+
+      assert fetch_order!(checkout.order_id).state == :cancelled
+      assert payment_application_count(checkout.order_id) == 0
+      refute_received {:renewal_charge, _}
+    end
+
+    test "rejects substituted identity, disabled mode, mismatched payer and nonreusable card",
+         ctx do
+      %{input: input, amount: amount, email: email} = ctx
+
+      for field <- [:user_id, :payment_intent_id, :payment_attempt_id] do
+        assert {:error, _} =
+                 LateSubscriptionBinding.prepare_for_system(
+                   Map.put(input, field, Ash.UUIDv7.generate())
+                 )
+      end
+
+      Application.put_env(:store, :paystack_subscription_test_mode, false)
+      assert {:error, _} = LateSubscriptionBinding.prepare_for_system(input)
+      refute_received {:recovery_verify, _, _}
+      Application.put_env(:store, :paystack_subscription_test_mode, true)
+
+      for response <- [
+            {:subscription, "wrong@example.com"},
+            {:subscription, email, 831_763, false}
+          ] do
+        configure_paystack!(amount, response)
+
+        assert {:error, %{code: "PAYMENT_EVENT_UNVERIFIED"}} =
+                 LateSubscriptionBinding.prepare_for_system(input)
+      end
+
+      assert [] == late_bindings(input.payment_intent_id)
+    end
+
+    test "distinct charges on one reference cannot supply each other's card", ctx do
+      %{input: input, amount: amount, email: email, intent: intent} = ctx
+      configure_paystack!(amount, {:subscription, email, 831_765, true})
+
+      assert :ok =
+               ProcessWebhookReceiptWorker.perform(
+                 checkout_receipt_job!(intent.provider_request_reference, amount, 831_765)
+               )
+
+      second =
+        Enum.find(
+          reviews(review_staff!(), ctx.checkout),
+          &(&1["provider_transaction_id"] == "831765")
+        )
+
+      assert {:error, _} = LateSubscriptionBinding.prepare_for_system(input)
+      other = %{input | payment_attempt_id: second["payment_attempt_id"]}
+      assert {:ok, second_id} = LateSubscriptionBinding.prepare_for_system(other)
+      configure_paystack!(amount, {:subscription, email})
+      assert {:ok, first_id} = LateSubscriptionBinding.prepare_for_system(input)
+      assert [[^first_id, "831763", _], [^second_id, "831765", sealed]] = late_bindings(intent.id)
+
+      Repo.query!(
+        "UPDATE late_subscription_bindings SET encrypted_authorization=$1 WHERE id=$2::text::uuid",
+        [sealed, first_id]
+      )
+
+      assert {:error, _} = LateSubscriptionBinding.prepare_for_system(input)
+      assert {:ok, ^second_id} = LateSubscriptionBinding.prepare_for_system(other)
+    end
+
+    test "existing method must be active and owned, including on replay", %{input: input} do
+      method = late_method!(input.user_id)
+      assert {:ok, _} = LateSubscriptionBinding.prepare_for_system(input)
+      assert_received {:recovery_verify, _, false}
+
+      for action <- [:mark_inactive, :mark_revoked] do
+        method
+        |> Ash.Changeset.for_update(action, %{}, context: %{system?: true})
+        |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+        assert {:error, _} = LateSubscriptionBinding.prepare_for_system(input)
+      end
+
+      refute_received {:recovery_verify, _, _}
+      assert Repo.get!(StoredPaymentMethod, method.id).status == :revoked
+    end
+
+    test "foreign method cannot be claimed by the original buyer", %{input: input} do
+      late_method!(TestFixtures.register_user!().id)
+      assert {:error, _} = LateSubscriptionBinding.prepare_for_system(input)
+      assert [] == late_bindings(input.payment_intent_id)
+    end
+
+    test "a refund winning during verification blocks persistence", ctx do
+      %{input: input, amount: amount, email: email} = ctx
+      configure_paystack!(amount, {:pause, self(), {:subscription, email}})
+      task = Task.async(fn -> LateSubscriptionBinding.prepare_for_system(input) end)
+      assert_receive {:paused_verify, pid}, 5000
+
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 reservation_staff!(:admin),
+                 late_refund_input(input.payment_attempt_id, 100, amount),
+                 recent_step_up()
+               )
+
+      send(pid, :resume_verify)
+      assert {:error, _} = Task.await(task)
+      assert [] == late_bindings(input.payment_intent_id)
+    end
+  end
+
+  defp late_method!(owner) do
+    StoredPaymentMethod
+    |> Ash.Changeset.for_create(
+      :create_or_reuse,
+      %{
+        user_id: owner,
+        provider: :paystack,
+        provider_customer_ref: "CUS_purchase",
+        provider_payment_method_ref: PaystackCredential.method_ref("AUTH_purchase"),
+        status: :active
+      },
+      context: %{system?: true}
+    )
+    |> Ash.create!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+  end
+
+  defp late_bindings(intent) do
+    Repo.query!(
+      "SELECT id::text, transaction_id, encrypted_authorization FROM late_subscription_bindings WHERE payment_intent_id=$1::text::uuid ORDER BY transaction_id",
+      [intent]
+    ).rows
+  end
+
   test "a subscription charge cannot fund a physical replacement" do
     {user, checkout, _plan} = subscription_checkout!()
     Application.put_env(:store, :paystack_subscription_test_mode, true)
@@ -3537,8 +3774,13 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     do: paystack_error(conn, 404, "transaction_not_found")
 
   defp stub_paystack_verification(conn, reference, amount, {:subscription, email}) do
+    id = if String.starts_with?(reference, "renewal-"), do: 831_764, else: 831_763
+    stub_paystack_verification(conn, reference, amount, {:subscription, email, id, true})
+  end
+
+  defp stub_paystack_verification(conn, reference, amount, {:subscription, email, id, reusable}) do
     paystack_reply(conn, %{
-      "id" => if(String.starts_with?(reference, "renewal-"), do: 831_764, else: 831_763),
+      "id" => id,
       "reference" => reference,
       "domain" => "test",
       "amount" => amount,
@@ -3548,8 +3790,8 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       "customer" => %{"customer_code" => "CUS_purchase", "email" => email},
       "authorization" => %{
         "channel" => "card",
-        "reusable" => true,
-        "authorization_code" => "AUTH_purchase"
+        "reusable" => reusable,
+        "authorization_code" => if(id == 831_765, do: "AUTH_other", else: "AUTH_purchase")
       }
     })
   end

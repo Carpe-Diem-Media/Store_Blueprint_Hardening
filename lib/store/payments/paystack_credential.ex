@@ -8,19 +8,45 @@ defmodule Store.Payments.PaystackCredential do
 
   @spec seal(Authorization.t(), String.t(), String.t()) :: {:ok, binary()} | :error
   def seal(%Authorization{} = authorization, user_id, payment_intent_id) do
-    with {:ok, key} <- key(),
-         {:ok, aad} <- context(user_id, payment_intent_id),
-         {:ok, payload} <- encode(authorization) do
-      {:ok, MessageEncryptor.encrypt(payload, aad, key, "")}
+    with {:ok, aad} <- context(user_id, payment_intent_id) do
+      encrypt(authorization, aad)
     end
   end
 
   def seal(_, _, _), do: :error
 
+  defp encrypt(authorization, aad) do
+    with {:ok, key} <- key(),
+         {:ok, payload} <- encode(authorization) do
+      {:ok, MessageEncryptor.encrypt(payload, aad, key, "")}
+    end
+  end
+
   @spec open(binary(), String.t(), String.t()) :: {:ok, Authorization.t()} | :error
   def open("XCP." <> _ = encrypted, user_id, payment_intent_id) do
+    with {:ok, aad} <- context(user_id, payment_intent_id) do
+      decrypt(encrypted, aad)
+    end
+  end
+
+  def open(_, _, _), do: :error
+
+  def seal_late(%Authorization{} = authorization, owner, intent, transaction) do
+    with {:ok, aad} <- context(owner, intent) do
+      encrypt(authorization, "late:" <> aad <> transaction)
+    end
+  end
+
+  def open_late("XCP." <> _ = encrypted, owner, intent, transaction) do
+    with {:ok, aad} <- context(owner, intent) do
+      decrypt(encrypted, "late:" <> aad <> transaction)
+    end
+  end
+
+  def open_late(_, _, _, _), do: :error
+
+  defp decrypt(encrypted, aad) do
     with {:ok, key} <- key(),
-         {:ok, aad} <- context(user_id, payment_intent_id),
          {:ok, payload} <- MessageEncryptor.decrypt(encrypted, aad, key, ""),
          {:ok, fields} <- Jason.decode(payload),
          {:ok, authorization} <- decode(fields) do
@@ -29,8 +55,6 @@ defmodule Store.Payments.PaystackCredential do
       _ -> :error
     end
   end
-
-  def open(_, _, _), do: :error
 
   @spec method_ref(binary()) :: String.t()
   def method_ref(authorization_code) when is_binary(authorization_code) do
