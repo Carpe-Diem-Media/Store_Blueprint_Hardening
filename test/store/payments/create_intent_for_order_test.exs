@@ -2630,10 +2630,63 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       %{admin: admin, agreements: agreements, allocation: allocation}
     end
 
+    test "an implicit membership draft keeps its tier and can finalize after rejected allocation",
+         ctx do
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      {_, other} = subscription_offer!()
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, other.id, false)
+      {token, input} = membership_cart!(ctx, :implicit)
+      assert {:ok, pending} = Checkout.start_from_cart(ctx.user, token, input)
+
+      inventory = fn ->
+        Repo.query!(
+          "SELECT stock_on_hand,reserved_count FROM inventory_items WHERE variant_id=$1::text::uuid",
+          [variant]
+        ).rows
+      end
+
+      [[_, _]] = before = inventory.()
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               allocate_subscription(ctx.admin, ctx.allocation)
+
+      assert inventory.() == before
+
+      assert [%{"available_minor" => available, "allocated_minor" => 0}] =
+               reviews(ctx.admin, ctx.checkout)
+
+      assert available == ctx.amount
+      {_, finalized} = finalize_started_checkout!(ctx.user, pending)
+      assert finalized.order_id == pending.order_id
+
+      assert [[ctx.plan.id]] ==
+               Repo.query!(
+                 "SELECT subscription_plan_id_snapshot::text FROM order_line_items WHERE order_id=$1::text::uuid",
+                 [pending.order_id]
+               ).rows
+    end
+
+    test "an implicit draft cannot claim an ambiguous or inactive attachment", ctx do
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      {token, input} = membership_cart!(ctx, :implicit)
+      assert {:ok, _} = Checkout.start_from_cart(ctx.user, token, input)
+      {_, other} = subscription_offer!()
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, other.id)
+      assert :ok = MembershipAdmission.plans(ctx.user.id, [ctx.plan.id, other.id])
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, ctx.plan.id, false)
+      assert :ok = MembershipAdmission.plans(ctx.user.id, [ctx.plan.id])
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               MembershipAdmission.plans(ctx.user.id, [other.id])
+    end
+
     test "ordinary pending then paid membership holds its tier before activation", ctx do
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      {_, other} = subscription_offer!()
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, other.id)
       {token, input} = membership_cart!(ctx)
       assert {:ok, pending} = Checkout.start_from_cart(ctx.user, token, input)
-      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      assert :ok = MembershipAdmission.plans(ctx.user.id, [other.id])
       stock = replacement_stock(variant)
 
       assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
@@ -2783,7 +2836,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     @tag real_connections: true, jc284_tier_race: true
     test "allocation and ordinary checkout serialize before either can spend the tier", ctx do
-      {token, input} = membership_cart!(ctx)
+      {token, input} = membership_cart!(ctx, :implicit)
 
       allocate = fn -> allocate_subscription(ctx.admin, ctx.allocation) end
       checkout = fn -> Checkout.start_from_cart(ctx.user, token, input) end
@@ -3189,18 +3242,25 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
-  defp membership_cart!(ctx) do
+  defp membership_cart!(ctx, choice \\ :explicit) do
     token = Ash.UUIDv7.generate()
     [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+    attrs = %{"variant_id" => variant, "qty" => 1}
 
-    {:ok, item} =
-      CartItemInput.new(%{
-        "variant_id" => variant,
-        "qty" => 1,
-        "subscription_plan_id" => ctx.plan.id
-      })
+    attrs =
+      case choice do
+        :explicit ->
+          Map.put(attrs, "subscription_plan_id", ctx.plan.id)
 
-    assert {:ok, _} = CartsFacade.add_item_for_user(ctx.user, token, item)
+        :implicit ->
+          # Replace any explicit item left in the owner's cart by the expired checkout.
+          assert {:ok, _} = CartsFacade.remove_item_for_user(ctx.user, token, variant)
+          attrs
+      end
+
+    {:ok, item} = CartItemInput.new(attrs)
+    assert {:ok, cart} = CartsFacade.add_item_for_user(ctx.user, token, item)
+    if choice == :implicit, do: assert([%{subscription_plan_id: nil}] = cart.items)
     {:ok, input} = CheckoutStartInput.new(%{})
     {token, input}
   end

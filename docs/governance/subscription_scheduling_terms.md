@@ -116,7 +116,7 @@ Examples:
 
 ### Membership admission before activation
 
-Serialize membership checkout, finalization, late replacement allocation and activation by owner. Check the effective revision before pricing and the purchased revision once a line is frozen. A plan without a published revision may use its offer for cart admission only. Before reserving stock, check the exact revisions again, excluding only the order being finalized.
+Serialize membership checkout, finalization, late replacement allocation and activation by owner. For an open draft, honor an explicit active attachment. If the cart omits the plan, only a single active attachment can claim a tier. Count attachments before filtering by tier. Check the effective revision before pricing and the purchased revision once a line is frozen. A plan without a published revision may use its offer for cart admission only. Before reserving stock, check the exact revisions again, excluding only the order being finalized.
 
 The same owner cannot buy a tier already held by a collectible checkout, an initial paid line awaiting activation (including a scheduled replacement), or an open subscription. A renewal order does not claim a new tier. Once a subscription exists for the source line, its lifecycle determines admission. Terminal subscriptions release the tier. A different tier remains eligible.
 

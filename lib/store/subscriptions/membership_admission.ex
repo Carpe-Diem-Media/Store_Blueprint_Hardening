@@ -106,7 +106,15 @@ defmodule Store.Subscriptions.MembershipAdmission do
         AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.source_order_line_item_id=l.id)
       UNION ALL
       SELECT 1 FROM checkout_drafts d JOIN orders o ON o.id=d.order_id
-      JOIN cart_items i ON i.cart_id=d.cart_id JOIN subscription_plans p ON p.id=i.subscription_plan_id
+      JOIN cart_items i ON i.cart_id=d.cart_id
+      -- Match checkout before filtering by tier. An omitted choice needs one active attachment.
+      JOIN variant_subscription_plans v ON v.variant_id=i.variant_id AND v.active
+        AND (v.subscription_plan_id=i.subscription_plan_id OR
+          (i.subscription_plan_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM variant_subscription_plans other
+            WHERE other.variant_id=i.variant_id AND other.active AND other.id<>v.id
+          )))
+      JOIN subscription_plans p ON p.id=v.subscription_plan_id
       LEFT JOIN plan_revisions r ON r.subscription_plan_id=p.id AND r.status='effective'
       WHERE d.user_id=$1::text::uuid AND d.status='open' AND o.id IS DISTINCT FROM $3::text::uuid
         AND o.state='pending_payment' AND o.totals_finalized_at IS NULL
