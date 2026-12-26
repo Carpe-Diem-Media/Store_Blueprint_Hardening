@@ -101,6 +101,16 @@ Verify outside the transaction. Lock the original order then its intent and rech
 
 Preparation creates no reusable payment method or authority to charge. It neither reserves funds nor records consent. A future replacement must recheck eligibility under locks and require explicit recurring consent and an agreed start date before allocation. Keep the physical action closed to subscriptions.
 
+### 4.6 Recurring consent for a replacement
+
+Only a current admin or super admin with recent replacement authority may record the original owner's agreement. Require explicit confirmation of customer wishes, availability, recurring consent and the start instant for each purchased subscription line. Bind the agreement to the owner, the [exact prepared charge](#45-late-subscription-authorization-evidence), original line, purchased revision, recurring unit price, quantity, currency, cadence and billing timezone. Preserve the purchased revision when it retires. Record the UTC start and confirmation time. Reject a new start before confirmation or at or beyond a fixed term end.
+
+Lock the original order and intent, verify the intact charge and stored evidence, acquire the owner and method gates and recheck current staff authority. Never fetch credentials from the provider during consent. Write the agreement and staff audit atomically. Keep provider identifiers and credentials out of audit metadata.
+
+Each line has one initial agreement across all charges. A revised agreement needs a fresh request ID and must explicitly name its current predecessor. Retain both records. Repeating the current request with the same actor and terms returns the original receipt after eligibility checks. Reject changed requests and superseded records.
+
+Consent creates no entitlement, payment, stock hold, subscription or instruction to charge. Future allocation must name and revalidate current agreements for every subscription line against the same funding charge under lock. Check the agreed start, method, available funds, customer wishes and stock again. A historical receipt alone cannot authorize allocation.
+
 ## 5) Side effects exactly-once (MUST)
 All “paid” side effects must be guarded by a durable idempotency record:
 - inventory reservation consume

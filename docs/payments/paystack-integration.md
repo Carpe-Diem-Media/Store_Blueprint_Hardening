@@ -400,7 +400,11 @@ In Late Payment Review, admins and super admins can [confirm their password for 
 
 **Late subscription evidence.** [Internal preparation](../../lib/store/payments/late_subscription_binding.ex) can use the original encrypted payer snapshot after cancellation. A matching Test Mode verification GET must return the certified transaction and a reusable card. If a shared checkout reference returns a different charge, leave this case unresolved. Never substitute that charge or a saved card. [Binding rules](../governance/checkout_interlocks.md#45-late-subscription-authorization-evidence) isolate the encrypted evidence from ordinary activation, card selection and renewal. Only the binding ID leaves preparation.
 
-No worker or web action invokes preparation. Tests simulate verification. Subscription replacements stay unavailable pending recurring consent, agreed start, activation, access timing, renewal and refund controls.
+No worker or web action invokes preparation. Tests simulate verification.
+
+**Subscription replacement consent.** The [admin domain command](../../lib/store/payments/late_subscription_consent.ex) records staff confirmation of the customer's recurring agreement and agreed start for one original line. It uses existing encrypted evidence without a provider request. The [consent contract](../governance/checkout_interlocks.md#46-recurring-consent-for-a-replacement) keeps per-unit price and quantity separate and records the UTC instant with the purchased revision's billing timezone. A new agreement must explicitly replace its predecessor.
+
+There is no staff subscription replacement action. Consent leaves the original cancelled and the charge available for resolution. Allocation, activation, access timing, renewals and refunds still require separate safeguards.
 
 **Store submission and verification.** The owner selected explicit staff submission with dispatch disabled by default. The [late refund worker](../../lib/store/workers/reconcile_late_refunds_worker.ex) requires the separate `:paystack_late_refund_test_mode` flag in addition to the existing refund adapter controls. The [dispatch ledger](../../lib/store/payments/late_refund_dispatch.ex) preserves one reference per reservation. An interrupted POST leads to exact lookup only. Verified processing records a negative adjustment against that charge. Verified failure releases the reserved amount. Other results require further lookup or manual review. This implementation uses simulated Test Mode responses. It grants no authority to enable dispatch or operate a provider.
 
@@ -408,7 +412,7 @@ No worker or web action invokes preparation. Tests simulate verification. Subscr
 
 Allocation, new charge evidence and processed refunds trigger authorized rereads after commit on both linked order pages and the original checkout. The customer notice exposes no provider identifiers or staff notes. Return and cancel URLs remain read-only. The original order stays cancelled.
 
-Subscription consent capture and **live refund execution** remain outside scope. Store submission and settlement verification are implemented for Test Mode with dispatch disabled by default. Existing paid-order refund and subscription restrictions still apply. This decision grants no authority to contact Paystack or move funds.
+The subscription replacement UI and **live refund execution** remain outside scope. Store submission and settlement verification are implemented for Test Mode with dispatch disabled by default. Existing paid-order refund and subscription restrictions still apply. This decision grants no authority to contact Paystack or move funds.
 
 Run the checkout and webhook regression tests locally with DevCore TEST. The simulated responses need no Paystack credentials.
 
