@@ -9,9 +9,7 @@ defmodule Store.Subscriptions.Facade do
   require Logger
 
   alias Store.Admin.Authorization
-  alias Store.Carts.CartItem
   alias Store.Catalog.{Product, Variant}
-  alias Store.Checkout.CheckoutDraft
   alias Store.Comms
   alias Store.Entitlements.Facade, as: EntitlementsFacade
   alias Store.Entitlements.Inputs.SubscriptionSourceConvergenceInput
@@ -68,11 +66,13 @@ defmodule Store.Subscriptions.Facade do
     AccessRepairDelivery,
     CompositionSnapshot,
     ContractChange,
+    MembershipAdmission,
     PaymentMethodAuthorityGate,
     PlanRevision,
     RenewalAttempt,
     RenewalCollectionAttempt,
     RenewalCollectionAttempts,
+    ReplacementStarts,
     Scheduler,
     StoredPaymentMethod,
     Subscription,
@@ -3200,11 +3200,7 @@ defmodule Store.Subscriptions.Facade do
       |> Enum.filter(&is_binary/1)
       |> Enum.uniq()
 
-    with {:ok, membership_keys} <- membership_keys_for_plan_ids(normalized_plan_ids),
-         :ok <- ensure_membership_user(user_id, membership_keys),
-         :ok <- ensure_no_open_membership_subscription(user_id, membership_keys) do
-      ensure_no_pending_membership_order(user_id, membership_keys)
-    end
+    MembershipAdmission.plans(user_id, normalized_plan_ids)
   end
 
   def ensure_membership_purchase_allowed_for_system(_user_id, _plan_ids) do
@@ -3274,6 +3270,93 @@ defmodule Store.Subscriptions.Facade do
     {:error, Error.new("VALIDATION_ERROR", "order_id must be a UUID")}
   end
 
+  @doc "Activates one bounded batch of paid replacement lines. Failed claims become due again."
+  def activate_due_replacements_for_system do
+    Enum.each(ReplacementStarts.claim_due(), &process_replacement_start/1)
+  end
+
+  defp process_replacement_start(id) do
+    case activate_replacement_start_for_system(id) do
+      {:error, _} -> Logger.warning("Replacement start deferred schedule_id=#{id}")
+      _ -> :ok
+    end
+  rescue
+    # The claim outlives a failed transaction. Keep unrelated lines moving
+    # without logging query parameters or payment evidence.
+    error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Logger.warning(
+        "Replacement start deferred schedule_id=#{id} error=#{inspect(error.__struct__)}"
+      )
+  end
+
+  @doc "Rechecks a single scheduled start using the server clock, never a job-supplied date."
+  def activate_replacement_start_for_system(id) when is_binary(id) do
+    if Repo.in_transaction?(), do: raise("replacement activation requires an independent commit")
+
+    case Repo.transaction(fn -> activate_locked_start(id) end) do
+      {:ok, {:created, effect_id, notifications}} ->
+        :ok =
+          AshNotifications.notify_post_commit(notifications,
+            context: %{flow: :replacement_activation, schedule_id: id}
+          )
+
+        execute_effective_access_effect_for_system(effect_id)
+
+      result ->
+        result
+    end
+  end
+
+  defp activate_locked_start(id) do
+    with {:ok, order_id, line_id, intent, start} <- ReplacementStarts.lock(id),
+         {:ok, order} <- fetch_paid_order(order_id),
+         {:ok, line} <-
+           Ash.get(OrderLineItem, line_id,
+             domain: Orders,
+             authorize?: false,
+             context: %{system?: true}
+           ),
+         {:ok, revision} <- fetch_plan_revision(line.subscription_plan_revision_id_snapshot),
+         {:ok, period} <- Scheduler.initial_period(start, revision) do
+      activate_funded_period(id, order, line, intent, period, revision)
+    else
+      :noop -> :noop
+      :unavailable -> ReplacementStarts.review(id, "evidence_unavailable")
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp activate_funded_period(id, order, line, intent, period, revision) do
+    period_end =
+      if revision.term_mode == :fixed_end_at,
+        do: Enum.min([period.current_period_end_at, revision.term_end_at], DateTime),
+        else: period.current_period_end_at
+
+    if DateTime.compare(DateTime.utc_now(), period_end) == :lt do
+      # An allocation funds only this period. It cannot authorize ordinary collection.
+      funded = %{period | current_period_end_at: period_end, next_renewal_at: nil}
+
+      funded =
+        if revision.term_mode == :fixed_end_at and period_end == revision.term_end_at,
+          do: Map.put(funded, :term_boundary, period_end),
+          else: funded
+
+      with {:ok, method, notifications} <-
+             maybe_upsert_stored_payment_method(order.user_id, intent),
+           :ok <- validate_activation_method(intent, method),
+           {:ok, :created, effect, created} <-
+             create_subscription_from_line(order, line, intent, method, funded) do
+        :ok = ReplacementStarts.finish!(id, period_end)
+        {:created, effect.access_effect_id, notifications ++ created}
+      else
+        {:error, reason} -> Repo.rollback(reason)
+        {:ok, :skipped, _} -> Repo.rollback(:unexpected_source)
+      end
+    else
+      ReplacementStarts.review(id, "period_elapsed")
+    end
+  end
+
   defp ensure_initial_subscription_order(order_id) do
     case fetch_renewal_attempt_by_order(order_id) do
       {:ok, %RenewalAttempt{}} ->
@@ -3330,6 +3413,7 @@ defmodule Store.Subscriptions.Facade do
              |> Ash.Query.filter(expr(id == ^order.id))
              |> Ash.Query.lock("FOR UPDATE")
              |> Ash.read_one(domain: Orders, authorize?: false, context: %{system?: true}),
+           :ok <- MembershipAdmission.lock_owner(order.user_id),
            {:ok, stored_payment_method, stored_payment_method_notifications} <-
              maybe_upsert_stored_payment_method(order.user_id, payment_intent),
            :ok <- validate_activation_method(payment_intent, stored_payment_method) do
@@ -4821,11 +4905,17 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
+  defp initial_line_period(nil, revision),
+    do: Scheduler.initial_period(DateTime.utc_now(), revision)
+
+  defp initial_line_period(period, _revision), do: {:ok, period}
+
   defp create_subscription_from_line(
          %Order{} = order,
          %OrderLineItem{} = line_item,
          %PaymentIntent{} = payment_intent,
-         stored_payment_method
+         stored_payment_method,
+         funded_period \\ nil
        ) do
     with :ok <- ensure_paid_order_line_identity(order, line_item),
          {:ok, nil} <- fetch_subscription_by_source_line(line_item.id),
@@ -4836,10 +4926,7 @@ defmodule Store.Subscriptions.Facade do
          :ok <- ensure_revision_has_purchase_history(revision),
          {:ok, provider_selection} <- resolve_provider_and_billing_mode(payment_intent),
          {:ok, period} <-
-           Scheduler.initial_period(
-             DateTime.utc_now() |> DateTime.truncate(:microsecond),
-             revision
-           ),
+           initial_line_period(funded_period, revision),
          {:ok, subscription, subscription_notifications} <-
            create_subscription_record(
              order,
@@ -5425,6 +5512,8 @@ defmodule Store.Subscriptions.Facade do
       current_period_start_at: period.current_period_start_at,
       current_period_end_at: period.current_period_end_at,
       next_renewal_at: period.next_renewal_at,
+      cancel_at_period_end: Map.has_key?(period, :term_boundary),
+      cancel_at_period_end_at: Map.get(period, :term_boundary),
       dunning_attempt_count: 0,
       next_retry_at: nil,
       source_order_id: order.id,
@@ -6062,6 +6151,7 @@ defmodule Store.Subscriptions.Facade do
          :ok <- ensure_subscription_contract_resolved(subscription),
          {:ok, revision} <- fetch_plan_revision(subscription.current_plan_revision_id),
          :ok <- ensure_revision_belongs_to_plan(revision, subscription.subscription_plan_id),
+         true <- not ReplacementStarts.fixed_end?(subscription, revision),
          {:ok, effective_at} <- contract_change_effective_at(subscription) do
       target = %{
         instruction_kind: :renew_unchanged,
@@ -10341,93 +10431,6 @@ defmodule Store.Subscriptions.Facade do
       %{count: 1},
       %{subscription_id: subscription.id, status: status, attempt_no: attempt_no}
     )
-  end
-
-  defp membership_keys_for_plan_ids([]), do: {:ok, []}
-
-  defp membership_keys_for_plan_ids(plan_ids) do
-    membership_keys =
-      SubscriptionPlan
-      |> where(
-        [plan],
-        plan.id in ^plan_ids and
-          plan.entitlement_kind == ^:membership_access and
-          not is_nil(plan.entitlement_scope_key)
-      )
-      |> select([plan], plan.entitlement_scope_key)
-      |> Repo.all()
-      |> Enum.reject(&(&1 in [nil, ""]))
-      |> Enum.uniq()
-
-    {:ok, membership_keys}
-  end
-
-  defp ensure_membership_user(_user_id, []), do: :ok
-
-  defp ensure_membership_user(user_id, _membership_keys) when is_binary(user_id), do: :ok
-
-  defp ensure_membership_user(_user_id, _membership_keys) do
-    {:error, Error.new("VALIDATION_ERROR", "memberships require an authenticated user")}
-  end
-
-  defp ensure_no_open_membership_subscription(_user_id, []), do: :ok
-
-  defp ensure_no_open_membership_subscription(user_id, membership_keys) do
-    exists? =
-      Subscription
-      |> where(
-        [subscription],
-        subscription.user_id == ^user_id and
-          subscription.membership_key in ^membership_keys and
-          is_nil(subscription.ended_at) and
-          subscription.status in ^[:pending, :active, :past_due, :suspended]
-      )
-      |> select([subscription], subscription.id)
-      |> limit(1)
-      |> Repo.exists?()
-
-    if exists? do
-      {:error,
-       Error.new(
-         "SUBSCRIPTION_DUPLICATE",
-         "you already have an active or pending membership for this access tier"
-       )}
-    else
-      :ok
-    end
-  end
-
-  defp ensure_no_pending_membership_order(_user_id, []), do: :ok
-
-  defp ensure_no_pending_membership_order(user_id, membership_keys) do
-    exists? =
-      from(draft in CheckoutDraft,
-        join: order in Order,
-        on: order.id == draft.order_id,
-        join: item in CartItem,
-        on: item.cart_id == draft.cart_id,
-        join: plan in SubscriptionPlan,
-        on: plan.id == item.subscription_plan_id,
-        where:
-          draft.user_id == ^user_id and
-            draft.status == ^:open and
-            order.state == ^:pending_payment and
-            plan.entitlement_kind == ^:membership_access and
-            plan.entitlement_scope_key in ^membership_keys,
-        select: draft.id,
-        limit: 1
-      )
-      |> Repo.exists?()
-
-    if exists? do
-      {:error,
-       Error.new(
-         "SUBSCRIPTION_DUPLICATE",
-         "you already have a membership checkout awaiting payment for this access tier"
-       )}
-    else
-      :ok
-    end
   end
 
   defp membership_key_for_plan(plan) do

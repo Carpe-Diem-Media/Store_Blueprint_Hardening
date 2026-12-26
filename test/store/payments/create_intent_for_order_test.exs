@@ -34,9 +34,20 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Shipping.Facade, as: ShippingFacade
   alias Store.Shipping.Inputs.QuoteRequest
   alias Store.Shipping.{ShippingMethod, ShippingRateRule, ShippingZone}
-  alias Store.Subscriptions.{PlanRevision, StoredPaymentMethod}
+  alias Store.Subscriptions.Facade, as: SubscriptionsFacade
+
+  alias Store.Subscriptions.{
+    MembershipAdmission,
+    PlanRevision,
+    ReplacementStarts,
+    Scheduler,
+    StoredPaymentMethod,
+    Subscription
+  }
+
   alias Store.TestFixtures
   alias Store.TestSupport.StripeAPIStub
+  alias Store.Workers.ActivateLateSubscriptionsWorker
   alias Store.Workers.EnsureFulfillmentForPaidOrderWorker
   alias Store.Workers.EnsureSubscriptionsForPaidOrderWorker
   alias Store.Workers.ExpirePendingProviderSetupOrdersWorker
@@ -54,6 +65,8 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
       context[:jc284_after_sale_race] -> setup_disposable_database!("after_sale")
+      context[:jc284_tier_race] -> setup_disposable_database!("tier")
+      context[:jc284_start_race] -> setup_disposable_database!("start")
       context[:jc284_subscription_allocation_race] -> setup_disposable_database!("sub_alloc")
       context[:jc284_replacement_race] -> setup_disposable_database!("replacement")
       context[:jc284_late_dispatch_race] -> setup_disposable_database!("late_dispatch")
@@ -2301,7 +2314,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   end
 
   defp late_subscription_case(context) do
-    {user, checkout, plan} = subscription_checkout!(context[:extra_line])
+    {user, checkout, plan} = subscription_checkout!(context[:extra_line], context[:fixed_term])
     Application.put_env(:store, :paystack_subscription_test_mode, true)
     Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
     interrupted = interrupted_checkout!({user, checkout})
@@ -2318,6 +2331,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     %{
       input: input,
+      user: user,
       plan: plan,
       intent: intent,
       checkout: checkout,
@@ -2616,6 +2630,393 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       %{admin: admin, agreements: agreements, allocation: allocation}
     end
 
+    test "an implicit membership draft keeps its tier and can finalize after rejected allocation",
+         ctx do
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      {_, other} = subscription_offer!()
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, other.id, false)
+      {token, input} = membership_cart!(ctx, :implicit)
+      assert {:ok, pending} = Checkout.start_from_cart(ctx.user, token, input)
+
+      inventory = fn ->
+        Repo.query!(
+          "SELECT stock_on_hand,reserved_count FROM inventory_items WHERE variant_id=$1::text::uuid",
+          [variant]
+        ).rows
+      end
+
+      [[_, _]] = before = inventory.()
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               allocate_subscription(ctx.admin, ctx.allocation)
+
+      assert inventory.() == before
+
+      assert [%{"available_minor" => available, "allocated_minor" => 0}] =
+               reviews(ctx.admin, ctx.checkout)
+
+      assert available == ctx.amount
+      {_, finalized} = finalize_started_checkout!(ctx.user, pending)
+      assert finalized.order_id == pending.order_id
+
+      assert [[ctx.plan.id]] ==
+               Repo.query!(
+                 "SELECT subscription_plan_id_snapshot::text FROM order_line_items WHERE order_id=$1::text::uuid",
+                 [pending.order_id]
+               ).rows
+    end
+
+    test "an implicit draft cannot claim an ambiguous or inactive attachment", ctx do
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      {token, input} = membership_cart!(ctx, :implicit)
+      assert {:ok, _} = Checkout.start_from_cart(ctx.user, token, input)
+      {_, other} = subscription_offer!()
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, other.id)
+      assert :ok = MembershipAdmission.plans(ctx.user.id, [ctx.plan.id, other.id])
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, ctx.plan.id, false)
+      assert :ok = MembershipAdmission.plans(ctx.user.id, [ctx.plan.id])
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               MembershipAdmission.plans(ctx.user.id, [other.id])
+    end
+
+    test "ordinary pending then paid membership holds its tier before activation", ctx do
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+      {_, other} = subscription_offer!()
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant, other.id)
+      {token, input} = membership_cart!(ctx)
+      assert {:ok, pending} = Checkout.start_from_cart(ctx.user, token, input)
+      assert :ok = MembershipAdmission.plans(ctx.user.id, [other.id])
+      stock = replacement_stock(variant)
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               allocate_subscription(ctx.admin, ctx.allocation)
+
+      {user, checkout} = finalize_started_checkout!(ctx.user, pending)
+
+      configure_paystack!(
+        checkout.grand_total_minor,
+        {:subscription, to_string(user.email), 831_789, true}
+      )
+
+      {:ok, request} = CreateIntentForOrderInput.new(%{"provider" => "paystack"})
+      {:ok, first} = Payments.create_intent_for_order(user, checkout.checkout_key, request)
+
+      {:ok, observed} =
+        PaymentsFacade.observe_payment_intent_for_system(%ObservePaymentIntentInput{
+          payment_intent_id: first.payment_intent_id
+        })
+
+      assert {:ok, %{outcome: :authoritative_success}} =
+               PaymentsFacade.apply_observed_payment_outcome_for_system(observed)
+
+      assert fetch_order!(checkout.order_id).state == :paid
+      refute Repo.get_by(Subscription, source_order_id: checkout.order_id)
+      remaining = replacement_stock(variant)
+      assert remaining < stock
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               allocate_subscription(ctx.admin, ctx.allocation)
+
+      assert replacement_stock(variant) == remaining
+
+      assert [] ==
+               Repo.query!(
+                 "SELECT id FROM late_checkout_allocations WHERE order_id=$1::text::uuid",
+                 [ctx.checkout.order_id]
+               ).rows
+    end
+
+    test "the scheduled tier blocks a prepared checkout before and after activation", ctx do
+      {token, input} = membership_cart!(ctx)
+      {_, [id]} = scheduled_replacement!(ctx)
+
+      Repo.query!(
+        "UPDATE subscription_plans SET entitlement_scope_key='membership:changed' WHERE id=$1::text::uuid",
+        [ctx.plan.id]
+      )
+
+      same_tier =
+        Store.SubscriptionsFixtures.create_subscription_plan!(%{
+          entitlement_kind: :membership_access,
+          entitlement_scope_key: ctx.plan.entitlement_scope_key
+        })
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               SubscriptionsFacade.ensure_membership_purchase_allowed_for_system(
+                 ctx.user.id,
+                 same_tier.id
+               )
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               Checkout.start_from_cart(ctx.user, token, input)
+
+      {_, other} = subscription_offer!()
+
+      assert :ok =
+               SubscriptionsFacade.ensure_membership_purchase_allowed_for_system(
+                 ctx.user.id,
+                 other.id
+               )
+
+      move_start!(id, -60)
+      assert {:ok, _} = activate_start(id)
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               Checkout.start_from_cart(ctx.user, token, input)
+    end
+
+    @tag fixed_term: true
+    test "a fixed term closes at its exclusive boundary and releases the tier exactly once",
+         ctx do
+      alias Store.Entitlements.Types.EntitlementSet
+      {order, [id]} = scheduled_replacement!(ctx)
+      start = move_start!(id, -60)
+      assert {:ok, :applied} = activate_start(id)
+      sub = Repo.get_by!(Subscription, source_order_id: order)
+      boundary = Repo.get!(PlanRevision, sub.current_plan_revision_id).term_end_at
+      assert sub.current_period_end_at == boundary
+      assert sub.cancel_at_period_end_at == boundary
+      assert is_nil(sub.next_renewal_at)
+
+      assert {:error, _} =
+               SubscriptionsFacade.cancel_subscription_for_user(
+                 ctx.user,
+                 sub.id,
+                 :rescind_period_end
+               )
+
+      before = DateTime.add(boundary, -1, :microsecond)
+      grant = active_grant!(sub)
+
+      set = %EntitlementSet{
+        user_id: sub.user_id,
+        grants: [grant],
+        fetched_at: start,
+        expires_at: boundary
+      }
+
+      assert [grant] == EntitlementSet.effective_grants(set, before)
+      assert [] == EntitlementSet.effective_grants(set, boundary)
+
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} =
+               SubscriptionsFacade.ensure_membership_purchase_allowed_for_system(
+                 ctx.user.id,
+                 ctx.plan.id
+               )
+
+      opts = [now: boundary, after_boundary_at: before, after_id: sub.id, limit: 1]
+
+      assert {:ok, %{canceled_count: 1, failed_count: 0}} =
+               SubscriptionsFacade.run_due_scheduled_cancellations_for_system(opts)
+
+      assert {:ok, %{canceled_count: 0}} =
+               SubscriptionsFacade.run_due_scheduled_cancellations_for_system(opts)
+
+      closed = Repo.get!(Subscription, sub.id)
+      assert closed.status == :canceled
+      assert closed.ended_at == boundary
+
+      assert :ok =
+               SubscriptionsFacade.ensure_membership_purchase_allowed_for_system(
+                 ctx.user.id,
+                 ctx.plan.id
+               )
+
+      assert {:ok, :noop} = activate_start(id)
+
+      assert {:ok, :noop} =
+               SubscriptionsFacade.process_due_subscription_renewal_for_system(sub.id,
+                 now: boundary
+               )
+
+      refute Repo.get_by(Store.Subscriptions.RenewalAttempt, subscription_id: sub.id)
+      refute_received {:renewal_charge, _}
+    end
+
+    @tag real_connections: true, jc284_tier_race: true
+    test "allocation and ordinary checkout serialize before either can spend the tier", ctx do
+      {token, input} = membership_cart!(ctx, :implicit)
+
+      allocate = fn -> allocate_subscription(ctx.admin, ctx.allocation) end
+      checkout = fn -> Checkout.start_from_cart(ctx.user, token, input) end
+
+      {winner, waiter} =
+        case System.fetch_env!("STORE_TEST_DB_SUFFIX") do
+          "_jc284_tier_1" -> {allocate, checkout}
+          "_jc284_tier_2" -> {checkout, allocate}
+        end
+
+      {:ok, {first, second}} =
+        Repo.transaction(fn ->
+          :ok = MembershipAdmission.lock_owner(ctx.user.id)
+          [[holder]] = Repo.query!("SELECT pg_backend_pid()").rows
+          {first, _} = start_blocked_checkout(holder, winner)
+          {second, _} = start_blocked_checkout(holder, waiter)
+          {first, second}
+        end)
+
+      assert {:ok, %{order_id: _}} = checkout_result(first)
+      assert {:error, %{code: "SUBSCRIPTION_DUPLICATE"}} = checkout_result(second)
+    end
+
+    @tag extra_line: :subscription
+    test "due replacement activates only its funded line with exclusive access end and no renewal",
+         ctx do
+      alias Store.Entitlements.Types.EntitlementSet
+      {order, [id, later]} = scheduled_replacement!(ctx)
+      assert {:ok, :noop} = activate_start(id)
+      refute Repo.get_by(Subscription, source_order_id: order)
+      start = move_start!(id, -3600)
+      assert {:ok, result} = activate_start(id)
+      assert result in [:applied, :applied_projection_pending]
+      assert {:ok, :noop} = activate_start(id)
+      assert {:ok, :noop} = activate_start(later)
+
+      sub = Repo.get_by!(Subscription, source_order_id: order)
+      revision = Repo.get!(PlanRevision, sub.current_plan_revision_id)
+      assert {:ok, period} = Scheduler.initial_period(start, revision)
+      boundary = period.current_period_end_at
+      assert sub.started_at == start
+      assert sub.current_period_start_at == start
+      assert sub.current_period_end_at == boundary
+      assert sub.user_id == ctx.input.user_id
+
+      assert sub.stored_payment_method_id ==
+               Repo.get_by!(StoredPaymentMethod, user_id: sub.user_id).id
+
+      assert sub.next_renewal_at == nil
+      assert Repo.get!(PaymentIntent, ctx.intent.id) == ctx.intent
+      assert fetch_order!(ctx.checkout.order_id).state == :cancelled
+
+      assert Repo.get_by!(Store.Subscriptions.CompositionSnapshot, subscription_id: sub.id).payment_intent_id ==
+               ctx.intent.id
+
+      grant = active_grant!(sub)
+
+      set = %EntitlementSet{
+        user_id: sub.user_id,
+        grants: [grant],
+        fetched_at: start,
+        expires_at: boundary
+      }
+
+      assert [] == EntitlementSet.effective_grants(set, DateTime.add(start, -1, :microsecond))
+      assert [grant] == EntitlementSet.effective_grants(set, start)
+
+      assert [grant] ==
+               EntitlementSet.effective_grants(set, DateTime.add(boundary, -1, :microsecond))
+
+      assert [] == EntitlementSet.effective_grants(set, boundary)
+      assert {:ok, jobs} = SubscriptionsFacade.list_due_renewal_jobs_for_system(now: boundary)
+      refute Enum.any?(jobs, &(&1.subscription_id == sub.id))
+
+      assert {:ok, :noop} =
+               SubscriptionsFacade.process_due_subscription_renewal_for_system(sub.id,
+                 now: boundary
+               )
+
+      refute Repo.get_by(Store.Subscriptions.RenewalAttempt, subscription_id: sub.id)
+      assert {:ok, nil} = Store.Fulfillment.Facade.get_fulfillment_by_order_id_for_system(order)
+      refute_received {:recovery_verify, _, _}
+      refute_received {:renewal_charge, _}
+    end
+
+    test "an elapsed first period requires review without catch-up", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -400 * 86_400)
+      assert_start_review(id, order, "period_elapsed")
+      refute Repo.get_by(StoredPaymentMethod, user_id: ctx.input.user_id)
+    end
+
+    test "a revoked prepared method remains revoked at activation", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+      method = late_method!(ctx.input.user_id)
+
+      method
+      |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+      assert_start_review(id, order, "evidence_unavailable")
+      assert Repo.get!(StoredPaymentMethod, method.id).status == :revoked
+    end
+
+    test "a different funding transaction cannot activate a line", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+
+      Repo.query!(
+        "UPDATE late_checkout_allocations SET provider_transaction_id='831764' WHERE replacement_order_id=$1::text::uuid",
+        [order]
+      )
+
+      assert_start_review(id, order, "evidence_unavailable")
+    end
+
+    test "a changed frozen quantity blocks access", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+
+      Repo.query!(
+        "UPDATE late_subscription_consents SET quantity=quantity+1 WHERE id=$1::text::uuid",
+        [hd(ctx.allocation.consent_ids)]
+      )
+
+      assert_start_review(id, order, "evidence_unavailable")
+    end
+
+    test "the schedule cannot override its consent instant", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+
+      Repo.query!(
+        "UPDATE late_subscription_starts SET starts_at=now()-interval '1 minute' WHERE id=$1::text::uuid",
+        [id]
+      )
+
+      assert_start_review(id, order, "evidence_unavailable")
+    end
+
+    @tag real_connections: true, jc284_start_race: true
+    test "an interrupted batch recovers and serializes concurrent activation", ctx do
+      {order, [id]} = scheduled_replacement!(ctx)
+      move_start!(id, -60)
+      assert [^id] = ReplacementStarts.claim_due()
+      assert [] = ReplacementStarts.claim_due()
+
+      Repo.query!(
+        "UPDATE late_subscription_starts SET retry_at=now()-interval '1 second' WHERE id=$1::text::uuid",
+        [id]
+      )
+
+      {:ok, {first, second}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM orders WHERE id=$1::text::uuid FOR UPDATE",
+              [ctx.checkout.order_id]
+            ).rows
+
+          {first, backend} =
+            start_blocked_checkout(holder, fn ->
+              ActivateLateSubscriptionsWorker.perform(%Oban.Job{})
+            end)
+
+          {second, _} = start_blocked_checkout(backend, fn -> activate_start(id) end)
+          {first, second}
+        end)
+
+      assert :ok = checkout_result(first)
+      assert {:ok, :noop} = checkout_result(second)
+      sub = Repo.get_by!(Subscription, source_order_id: order)
+
+      assert Repo.get_by!(Store.Subscriptions.AccessEffect, subscription_id: sub.id).source_version ==
+               1
+
+      assert active_grant!(sub)
+      assert [] = ReplacementStarts.claim_due()
+    end
+
     @tag extra_line: :subscription
     test "allocates once, schedules every agreed line and routes only a receipt", ctx do
       %{admin: admin, allocation: input, checkout: checkout, intent: intent} = ctx
@@ -2839,6 +3240,74 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert {:error, %{code: "STALE_RECORD"}} = checkout_result(allocation)
       assert_unallocated(ctx)
     end
+  end
+
+  defp membership_cart!(ctx, choice \\ :explicit) do
+    token = Ash.UUIDv7.generate()
+    [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+    attrs = %{"variant_id" => variant, "qty" => 1}
+
+    attrs =
+      case choice do
+        :explicit ->
+          Map.put(attrs, "subscription_plan_id", ctx.plan.id)
+
+        :implicit ->
+          # Replace any explicit item left in the owner's cart by the expired checkout.
+          assert {:ok, _} = CartsFacade.remove_item_for_user(ctx.user, token, variant)
+          attrs
+      end
+
+    {:ok, item} = CartItemInput.new(attrs)
+    assert {:ok, cart} = CartsFacade.add_item_for_user(ctx.user, token, item)
+    if choice == :implicit, do: assert([%{subscription_plan_id: nil}] = cart.items)
+    {:ok, input} = CheckoutStartInput.new(%{})
+    {token, input}
+  end
+
+  defp scheduled_replacement!(ctx) do
+    assert {:ok, %{order_id: order}} = allocate_subscription(ctx.admin, ctx.allocation)
+
+    rows =
+      Repo.query!(
+        "SELECT s.id::text FROM late_subscription_starts s JOIN late_checkout_allocations a ON a.id=s.allocation_id WHERE a.replacement_order_id=$1::text::uuid ORDER BY s.starts_at",
+        [order]
+      ).rows
+
+    {order, List.flatten(rows)}
+  end
+
+  defp activate_start(id), do: SubscriptionsFacade.activate_replacement_start_for_system(id)
+
+  defp move_start!(id, offset) do
+    start = DateTime.add(DateTime.utc_now(), offset)
+
+    Repo.query!(
+      """
+      WITH moved AS (
+        UPDATE late_subscription_starts SET starts_at=$2::timestamp WHERE id=$1::text::uuid RETURNING consent_id
+      )
+      UPDATE late_subscription_consents SET starts_at=$2::timestamp,confirmed_at=$2::timestamp-interval '1 hour'
+      FROM moved WHERE id=moved.consent_id
+      """,
+      [id, DateTime.to_naive(start)]
+    )
+
+    start
+  end
+
+  defp assert_start_review(id, order, reason) do
+    assert {:ok, :review} = activate_start(id)
+    assert {:ok, :noop} = activate_start(id)
+
+    assert [[^reason, nil]] =
+             Repo.query!(
+               "SELECT review_reason,activated_at FROM late_subscription_starts WHERE id=$1::text::uuid",
+               [id]
+             ).rows
+
+    refute Repo.get_by(Subscription, source_order_id: order)
+    refute_received {:renewal_charge, _}
   end
 
   defp allocate_subscription(actor, input),
@@ -4130,7 +4599,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     refute_received {:paystack_initialized, _}
   end
 
-  defp subscription_checkout!(extra_line \\ nil) do
+  defp subscription_checkout!(extra_line \\ nil, fixed_term \\ nil) do
     flags = Application.get_env(:store, :subscription_features, [])
     key = Application.fetch_env(:store, :paystack_credential_key)
 
@@ -4157,7 +4626,12 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       Keyword.put(flags, :expose_purchase?, true)
     )
 
-    {variant, plan} = subscription_offer!()
+    terms =
+      if fixed_term,
+        do: %{term_mode: :fixed_end_at, term_end_at: DateTime.add(DateTime.utc_now(), 3 * 86_400)},
+        else: %{}
+
+    {variant, plan} = subscription_offer!(terms)
 
     extra =
       case extra_line do
@@ -4176,7 +4650,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     {user, checkout, plan}
   end
 
-  defp subscription_offer! do
+  defp subscription_offer!(terms \\ %{}) do
     %{variant: variant} =
       Store.SubscriptionsFixtures.create_subscription_sellable!(%{
         base_variant_currency_code: "ZAR"
@@ -4190,7 +4664,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       })
 
     Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
-    Store.SubscriptionsFixtures.create_plan_revision!(plan)
+    Store.SubscriptionsFixtures.create_plan_revision!(plan, terms)
     {variant, plan}
   end
 
@@ -4208,7 +4682,10 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   defp finalized_paystack_checkout!(variant_id, plan_id, extra \\ []) do
     create_pricing_rules!("ZA", "WC", "ZAR")
     {user, checkout} = start_paystack_checkout!(variant_id, plan_id, extra)
+    finalize_started_checkout!(user, checkout)
+  end
 
+  defp finalize_started_checkout!(user, checkout) do
     selection =
       quote_selection!(%{
         destination_country_code: "ZA",

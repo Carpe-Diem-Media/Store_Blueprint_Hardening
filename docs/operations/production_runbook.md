@@ -316,6 +316,15 @@ for the negative requested amount. This replay leaves receipt status, email
 and download access unchanged. Never submit a new provider refund to repair
 the ledger.
 
+### Replacement start review
+
+Subscription replacement remains internal to Test Mode. The minute worker claims up to 25 due lines. An interrupted claim becomes eligible again after five minutes. Check `late_subscription_starts` by the allocation for the case in the authorized database console. Use only the schedule ID, agreed start, activation time, retry time and review reason. Keep customer and provider details out of incident logs.
+
+- `period_elapsed` means the original paid window closed before activation. Escalate for an owner decision. Do not backdate access, change the start or collect a catch-up charge.
+- `evidence_unavailable` means the allocation, consent, terms or payment authority could not be verified. Escalate without selecting another card or clearing the marker.
+- If activation committed but access is missing, inspect ordinary access-effect recovery for the replacement line. Do not replay checkout. Access expires at the original period end. No renewal is scheduled for these subscriptions.
+- For a fixed term ending at or before the funded boundary, verify the scheduled cancellation time and the existing cancellation worker. The tier becomes available once the subscription closes. Do not bypass a duplicate membership error while another checkout, scheduled line or open subscription holds that tier.
+
 ## Paystack Test Mode renewal exceptions
 
 During sandbox qualification, check the following read-only view after each renewal batch and when investigating an unexpected charge. It matches successful Test Mode verification evidence to a different certified payment for the same renewal. It groups repeated evidence by renewal and provider transaction ID, even when verification arrived before payment application.

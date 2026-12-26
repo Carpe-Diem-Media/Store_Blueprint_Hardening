@@ -185,6 +185,8 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:order_has_subscription_lines_for_system, 1},
         {:order_is_subscription_only_for_system, 1},
         {:create_subscriptions_from_paid_order_for_system, 1},
+        {:activate_due_replacements_for_system, 0},
+        {:activate_replacement_start_for_system, 1},
         {:ensure_membership_purchase_allowed_for_system, 2},
         {:handle_payment_method_update_succeeded_for_system, 1},
         {:list_due_renewal_jobs_for_system, 0},

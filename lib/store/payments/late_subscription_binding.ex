@@ -69,7 +69,33 @@ defmodule Store.Payments.LateSubscriptionBinding do
 
   defp valid_id?(id), do: is_binary(id) and match?({:ok, ^id}, Ecto.UUID.cast(id))
 
-  defp enabled? do
+  @doc false
+  def activation_method_locked(owner, charge, binding_id) do
+    with true <- Repo.in_transaction?() and enabled?(),
+         [[snapshot, sealed]] <-
+           Repo.query!(
+             """
+             SELECT p.encrypted_email,b.encrypted_authorization
+             FROM late_subscription_bindings b JOIN paystack_purchase_bindings p
+               ON p.payment_intent_id=b.payment_intent_id AND p.user_id=b.user_id
+             WHERE b.id=$1::text::uuid AND b.user_id=$2::text::uuid
+               AND b.payment_intent_id=$3::text::uuid AND b.transaction_id=$4
+             """,
+             [binding_id, owner, charge.intent_id, charge.transaction]
+           ).rows,
+         {:ok, email} <- PaystackCredential.open_email(snapshot, owner, charge.intent_id),
+         {:ok, auth} <- resolve(%{user_id: owner}, charge, email, {binding_id, sealed}),
+         :ok <- method_available(owner, auth),
+         true <- enabled?() do
+      {:ok, auth.provider_customer_ref,
+       PaystackCredential.method_ref(auth.provider_payment_method_ref)}
+    else
+      _ -> :unavailable
+    end
+  end
+
+  @doc false
+  def enabled? do
     Application.get_env(:store, :paystack_subscription_test_mode, false) == true and
       Providers.ensure_enabled_provider(:paystack) == :ok
   end

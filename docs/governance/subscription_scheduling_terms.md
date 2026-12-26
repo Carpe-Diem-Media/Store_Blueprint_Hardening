@@ -114,6 +114,22 @@ Examples:
 
 ---
 
+### Membership admission before activation
+
+Serialize membership checkout, finalization, late replacement allocation and activation by owner. For an open draft, honor an explicit active attachment. If the cart omits the plan, only a single active attachment can claim a tier. Count attachments before filtering by tier. Check the effective revision before pricing and the purchased revision once a line is frozen. A plan without a published revision may use its offer for cart admission only. Before reserving stock, check the exact revisions again, excluding only the order being finalized.
+
+The same owner cannot buy a tier already held by a collectible checkout, an initial paid line awaiting activation (including a scheduled replacement), or an open subscription. A renewal order does not claim a new tier. Once a subscription exists for the source line, its lifecycle determines admission. Terminal subscriptions release the tier. A different tier remains eligible.
+
+### Replacement first period
+
+For [subscription-only late replacements](checkout_interlocks.md#47-subscription-only-replacement-allocation), lock the due schedule, original order and intent, paid replacement and method authority. Require the exact certified allocation and payment application, matching owner and encrypted binding, current consent and both lines matching the purchased revision. A missing first stored identity may be established under those gates. Never reactivate or substitute a revoked, inactive or foreign method.
+
+Calculate the first period from the agreed UTC instant using the purchased revision's calendar rules and billing zone. Cap the end at any earlier fixed term end. Never shift a delayed start to worker time. When the entire period has elapsed, record review and create no subscription. Commit the schedule outcome, subscription, item, initial composition and access effect together. Execute access after commit through ordinary effect recovery. Access begins at the agreed start and excludes the end instant.
+
+When a fixed term ends within or exactly at the funded period boundary, persist the terminal boundary on the active subscription in the activation transaction. The ordinary scheduled cancellation worker closes the row at that instant, establishes the non-effective access effect and releases the tier. No customer can rescind the purchased term end. Replaying the worker cannot close the same row twice.
+
+Leave `next_renewal_at` unset until separate replacement renewal authority exists. This temporary restriction prevents automatic renewal and catch-up collection. Keep the paid boundary on the subscription and grant. Ordinary activation still requires a succeeded intent on the paid order.
+
 ## 5) Access policy (what happens to access/benefits)
 
 This applies primarily to **membership/entitlement subscriptions**, but the rules must still exist even for physical subscriptions (for support clarity).

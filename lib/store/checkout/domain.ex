@@ -24,7 +24,13 @@ defmodule Store.Checkout do
   alias Store.Shipping.QuoteHash
   alias Store.Shipping.Types.QuoteEvidence
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
-  alias Store.Subscriptions.{PlanRevision, SubscriptionPlan, VariantSubscriptionPlan}
+
+  alias Store.Subscriptions.{
+    MembershipAdmission,
+    PlanRevision,
+    SubscriptionPlan,
+    VariantSubscriptionPlan
+  }
 
   alias Store.Repo
   alias Store.Support.AshNotifications
@@ -723,6 +729,12 @@ defmodule Store.Checkout do
     :ok = ensure_published_sellables!(locked_items, variants_by_id, products_by_id)
     plans_by_item_id = resolve_subscription_plans_for_items!(locked_items)
     revisions_by_plan_id = resolve_subscription_revisions_for_plans!(plans_by_item_id)
+
+    :ok =
+      MembershipAdmission.finalize!(
+        locked_order,
+        Enum.map(locked_items, &revision_for_plan(plans_by_item_id[&1.id], revisions_by_plan_id))
+      )
 
     currency =
       extract_single_currency!(
