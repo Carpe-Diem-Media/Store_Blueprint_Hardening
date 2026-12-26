@@ -1,12 +1,19 @@
 defmodule Store.Payments.LateCheckoutReplacement do
-  @moduledoc "Allocates one intact certified late charge to a physical replacement."
+  @moduledoc "Allocates one intact certified late charge to a physical or scheduled subscription replacement."
 
   alias Store.Accounts.LateRefundStepUp
   alias Store.Digital.Facade, as: DigitalFacade
   alias Store.Orders
   alias Store.Orders.{Order, PaymentApplication, PhysicalReplacement}
-  alias Store.Payments.Inputs.ReplaceLateCheckoutInput
-  alias Store.Payments.{LateRefundReservations, PaidHandoffs}
+  alias Store.Payments.Inputs.{ReplaceLateCheckoutInput, ReplaceLateSubscriptionInput}
+
+  alias Store.Payments.{
+    LateRefundReservations,
+    LateSubscriptionBinding,
+    LateSubscriptionStarts,
+    PaidHandoffs
+  }
+
   alias Store.Repo
   alias Store.Support.AshNotifications
   alias Store.Support.Errors.Error
@@ -31,11 +38,17 @@ defmodule Store.Payments.LateCheckoutReplacement do
     LateRefundReservations.authorize(actor, proof)
   end
 
-  def replace(actor, %ReplaceLateCheckoutInput{} = input, context) do
+  def replace(actor, %ReplaceLateCheckoutInput{} = input, context),
+    do: run(actor, input, context, ReplaceLateCheckoutInput.valid?(input))
+
+  def replace_subscription(actor, %ReplaceLateSubscriptionInput{} = input, context),
+    do: run(actor, input, context, ReplaceLateSubscriptionInput.valid?(input))
+
+  defp run(actor, input, context, valid?) do
     if Repo.in_transaction?(), do: raise("replacement requires an independent commit")
 
     with :ok <- authorize(actor, context),
-         true <- ReplaceLateCheckoutInput.valid?(input),
+         true <- valid?,
          {:ok, result} <- Repo.transaction(fn -> locked(actor, input, context) end) do
       after_commit(result)
     else
@@ -52,19 +65,19 @@ defmodule Store.Payments.LateCheckoutReplacement do
          :ok <- authorize(actor, context),
          {:ok, charge} <-
            LateRefundReservations.verified_charge(intent_id, input.payment_attempt_id) do
-      decide(actor.id, input, charge)
+      decide(actor, input, charge, context)
     else
       {:error, error} -> Repo.rollback(error)
     end
   end
 
-  defp decide(actor_id, input, charge) do
-    fingerprint = [actor_id, charge.intent_id, charge.transaction, input.request_id]
+  defp decide(actor, input, charge, context) do
+    fingerprint = [actor.id, charge.intent_id, charge.transaction, input.request_id]
 
     result =
       Repo.query!(
         """
-        SELECT replacement_order_id::text, actor_id::text, payment_intent_id::text,
+        SELECT id::text, replacement_order_id::text, actor_id::text, payment_intent_id::text,
                provider_transaction_id, request_id::text
         FROM late_checkout_allocations WHERE order_id=$1::text::uuid OR request_id=$2::text::uuid
         """,
@@ -72,15 +85,34 @@ defmodule Store.Payments.LateCheckoutReplacement do
       )
 
     case result.rows do
-      [[id | ^fingerprint]] -> {:replay, id}
-      [] when charge.available == charge.gross -> apply_charge(actor_id, input, charge)
-      [] -> Repo.rollback(Error.new("STALE_RECORD", "The full charge is no longer available"))
-      _ -> conflict!()
+      [[allocation_id, id | ^fingerprint]] ->
+        if LateSubscriptionStarts.replay_matches?(allocation_id, input),
+          do: {:replay, id},
+          else: conflict!()
+
+      [] when charge.available == charge.gross ->
+        apply_charge(actor, input, charge, context)
+
+      [] ->
+        Repo.rollback(Error.new("STALE_RECORD", "The full charge is no longer available"))
+
+      _ ->
+        conflict!()
     end
   end
 
-  defp apply_charge(actor_id, input, charge) do
-    {id, items} = PhysicalReplacement.copy_locked!(charge.order_id)
+  defp copy!(%ReplaceLateCheckoutInput{}, charge),
+    do: PhysicalReplacement.copy_locked!(charge.order_id)
+
+  defp copy!(%ReplaceLateSubscriptionInput{} = input, charge) do
+    case LateSubscriptionBinding.verify_locked(input.binding_id, input.user_id, charge) do
+      {:ok, _} -> PhysicalReplacement.copy_subscription_locked!(charge.order_id)
+      {:error, error} -> Repo.rollback(error)
+    end
+  end
+
+  defp apply_charge(actor, input, charge, context) do
+    {id, items} = copy!(input, charge)
     variants = items |> Enum.map(& &1.variant_id) |> Enum.uniq()
     count = length(variants)
 
@@ -100,9 +132,11 @@ defmodule Store.Payments.LateCheckoutReplacement do
            Orders.consume_reservations_for_order(id, invalidate?: false),
          {:ok, order} <- Ash.get(Order, id, @system),
          {:ok, paid, marked} <- Ash.update(order, %{}, [action: :mark_paid] ++ opts),
-         audit = allocate!(actor_id, input, charge, application),
+         :ok <- authorize(actor, context),
+         {allocation_id, audit} = allocate!(actor.id, input, charge, application),
+         route = LateSubscriptionStarts.record!(allocation_id, input, length(items)),
          result = %{applied?: true, order: paid, payment_intent: %{id: charge.intent_id}},
-         :ok <- PaidHandoffs.record_for_system(result, :none) do
+         :ok <- PaidHandoffs.record_for_system(result, route) do
       {result, charge.order_id, variants, applied ++ marked ++ audit}
     else
       {:ok, true} ->
@@ -143,18 +177,21 @@ defmodule Store.Payments.LateCheckoutReplacement do
 
     case result.rows do
       [[id]] ->
-        LateRefundReservations.audit!(
-          id,
-          actor_id,
-          "LATE_CHECKOUT_ALLOCATED",
-          input.request_id,
-          %{
-            amount_minor: charge.gross,
-            currency: "ZAR",
-            replacement_order_id: application.order_id
-          },
-          "late_checkout_allocations"
-        )
+        notifications =
+          LateRefundReservations.audit!(
+            id,
+            actor_id,
+            "LATE_CHECKOUT_ALLOCATED",
+            input.request_id,
+            %{
+              amount_minor: charge.gross,
+              currency: "ZAR",
+              replacement_order_id: application.order_id
+            },
+            "late_checkout_allocations"
+          )
+
+        {id, notifications}
 
       [] ->
         conflict!()

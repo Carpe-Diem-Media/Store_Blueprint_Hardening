@@ -22,7 +22,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Payments
   alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
-  alias Store.Payments.Inputs.LateSubscriptionConsentInput
+  alias Store.Payments.Inputs.{LateSubscriptionConsentInput, ReplaceLateSubscriptionInput}
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Interlocks
   alias Store.Payments.LateSubscriptionBinding
@@ -54,6 +54,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
       context[:jc284_after_sale_race] -> setup_disposable_database!("after_sale")
+      context[:jc284_subscription_allocation_race] -> setup_disposable_database!("sub_alloc")
       context[:jc284_replacement_race] -> setup_disposable_database!("replacement")
       context[:jc284_late_dispatch_race] -> setup_disposable_database!("late_dispatch")
       true -> Store.DataCase.setup_sandbox(context)
@@ -2299,8 +2300,8 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
-  defp late_subscription_case(_context) do
-    {user, checkout, plan} = subscription_checkout!()
+  defp late_subscription_case(context) do
+    {user, checkout, plan} = subscription_checkout!(context[:extra_line])
     Application.put_env(:store, :paystack_subscription_test_mode, true)
     Application.put_env(:store, :paystack_credential_key, :crypto.strong_rand_bytes(32))
     interrupted = interrupted_checkout!({user, checkout})
@@ -2339,24 +2340,15 @@ defmodule Store.Payments.CreateIntentForOrderTest do
           [ctx.checkout.order_id]
         ).rows
 
-      consent = %LateSubscriptionConsentInput{
-        request_id: Ash.UUIDv7.generate(),
-        binding_id: binding,
-        user_id: ctx.input.user_id,
-        order_line_item_id: line,
-        plan_revision_id: revision.id,
-        quantity: quantity,
-        unit_amount_minor: revision.amount_minor,
-        currency: revision.currency,
-        interval_unit: revision.interval_unit,
-        interval_count: revision.interval_count,
-        billing_timezone: revision.billing_timezone,
-        starts_at: DateTime.add(DateTime.utc_now(), 86_400),
-        customer_confirmed?: true,
-        availability_confirmed?: true,
-        recurring_confirmed?: true,
-        start_confirmed?: true
-      }
+      consent =
+        consent_input(
+          ctx,
+          binding,
+          revision,
+          line,
+          quantity,
+          DateTime.add(DateTime.utc_now(), 86_400)
+        )
 
       %{consent: consent, admin: reservation_staff!(:admin), revision: revision}
     end
@@ -2551,6 +2543,324 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert {:error, %{code: "STALE_RECORD"}} = record_consent(ctx.admin, ctx.consent)
       refute_received {:recovery_verify, _, _}
     end
+  end
+
+  defp consent_input(ctx, binding, revision, line, quantity, starts_at) do
+    %LateSubscriptionConsentInput{
+      request_id: Ash.UUIDv7.generate(),
+      binding_id: binding,
+      user_id: ctx.input.user_id,
+      order_line_item_id: line,
+      plan_revision_id: revision.id,
+      quantity: quantity,
+      unit_amount_minor: revision.amount_minor,
+      currency: revision.currency,
+      interval_unit: revision.interval_unit,
+      interval_count: revision.interval_count,
+      billing_timezone: revision.billing_timezone,
+      starts_at: starts_at,
+      customer_confirmed?: true,
+      availability_confirmed?: true,
+      recurring_confirmed?: true,
+      start_confirmed?: true
+    }
+  end
+
+  describe "late subscription allocation" do
+    setup :late_subscription_case
+
+    setup ctx do
+      assert {:ok, binding} = LateSubscriptionBinding.prepare_for_system(ctx.input)
+      assert_received {:recovery_verify, _, false}
+      admin = reservation_staff!(:admin)
+
+      lines =
+        Repo.query!(
+          """
+          SELECT id::text, quantity, subscription_plan_revision_id_snapshot::text FROM order_line_items
+          WHERE order_id=$1::text::uuid AND subscription_plan_id_snapshot IS NOT NULL ORDER BY line_no
+          """,
+          [ctx.checkout.order_id]
+        ).rows
+
+      agreements =
+        lines
+        |> Enum.with_index(1)
+        |> Enum.map(fn {[line, quantity, revision_id], index} ->
+          revision = Repo.get!(PlanRevision, revision_id)
+
+          consent =
+            consent_input(
+              ctx,
+              binding,
+              revision,
+              line,
+              quantity,
+              DateTime.add(DateTime.utc_now(), 86_400 * index)
+            )
+
+          assert {:ok, %{id: id}} = record_consent(admin, consent)
+          {id, consent}
+        end)
+
+      allocation = %ReplaceLateSubscriptionInput{
+        payment_attempt_id: ctx.input.payment_attempt_id,
+        binding_id: binding,
+        user_id: ctx.input.user_id,
+        consent_ids: Enum.map(agreements, &elem(&1, 0)),
+        request_id: Ash.UUIDv7.generate(),
+        customer_confirmed?: true,
+        availability_confirmed?: true
+      }
+
+      %{admin: admin, agreements: agreements, allocation: allocation}
+    end
+
+    @tag extra_line: :subscription
+    test "allocates once, schedules every agreed line and routes only a receipt", ctx do
+      %{admin: admin, allocation: input, checkout: checkout, intent: intent} = ctx
+      original = replacement_lines(checkout.order_id)
+      assert length(original) == 2
+      stock = for [variant, qty | _] <- original, do: {variant, replacement_stock(variant) - qty}
+      assert {:ok, %{order_id: id, replayed?: false}} = allocate_subscription(admin, input)
+
+      assert {:ok, %{order_id: ^id, replayed?: true}} =
+               allocate_subscription(admin, %{
+                 input
+                 | consent_ids: Enum.reverse(input.consent_ids)
+               })
+
+      assert {:error, _} =
+               allocate_subscription(admin, %{input | consent_ids: tl(input.consent_ids)})
+
+      assert {:error, _} =
+               allocate_subscription(admin, %{input | request_id: Ash.UUIDv7.generate()})
+
+      assert {:error, _} =
+               replace_late(admin, %{
+                 replacement_input(input.payment_attempt_id)
+                 | request_id: input.request_id
+               })
+
+      assert replacement_lines(id) == original
+      assert fetch_order!(id).state == :paid
+      assert fetch_order!(id).user_id == input.user_id
+      assert fetch_order!(checkout.order_id).state == :cancelled
+      assert Repo.get!(PaymentIntent, intent.id) == intent
+      assert payment_application_count(checkout.order_id) == 0
+      assert payment_application_count(id) == 1
+      for {variant, remaining} <- stock, do: assert(replacement_stock(variant) == remaining)
+
+      expected =
+        for {consent_id, c} <- ctx.agreements,
+            do: [
+              consent_id,
+              c.order_line_item_id,
+              c.plan_revision_id,
+              DateTime.to_naive(c.starts_at)
+            ]
+
+      assert expected ==
+               Repo.query!(
+                 """
+                 SELECT s.consent_id::text,s.original_line_id::text,n.subscription_plan_revision_id_snapshot::text,s.starts_at
+                 FROM late_subscription_starts s JOIN order_line_items n ON n.id=s.replacement_line_id
+                 WHERE n.order_id=$1::text::uuid ORDER BY n.line_no
+                 """,
+                 [id]
+               ).rows
+
+      assert [[allocation_id]] =
+               Repo.query!(
+                 "SELECT id::text FROM late_checkout_allocations WHERE replacement_order_id=$1::text::uuid",
+                 [id]
+               ).rows
+
+      assert late_audit_count(allocation_id, "LATE_CHECKOUT_ALLOCATED") == 1
+
+      assert [["receipt"]] ==
+               Repo.query!(
+                 """
+                 SELECT h.kind FROM paid_handoffs h JOIN payment_applications p ON p.id=h.payment_application_id
+                 WHERE p.order_id=$1::text::uuid
+                 """,
+                 [id]
+               ).rows
+
+      assert {:ok, _} = Payments.PaidHandoffs.recover_for_system(order_id: id)
+
+      assert {:error, _} =
+               EnsureFulfillmentForPaidOrderWorker.perform(%Oban.Job{args: %{"order_id" => id}})
+
+      assert {:ok, nil} = Store.Fulfillment.Facade.get_fulfillment_by_order_id_for_system(id)
+
+      assert {:error, _} =
+               Store.Subscriptions.Facade.create_subscriptions_from_paid_order_for_system(id)
+
+      assert {:error, _} =
+               Store.Subscriptions.Facade.reconcile_paid_subscription_renewal_for_system(id)
+
+      refute Repo.get_by(Store.Subscriptions.Subscription, source_order_id: id)
+      refute Repo.get_by(StoredPaymentMethod, user_id: input.user_id)
+
+      assert {:error, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 late_refund_input(input.payment_attempt_id, 100, ctx.amount),
+                 recent_step_up()
+               )
+
+      assert {:error, _} = Payments.ReplacementRefund.capture(id, intent.id)
+      refute_received {:recovery_verify, _, _}
+      refute_received {:renewal_charge, _}
+    end
+
+    @tag extra_line: :subscription
+    test "missing, duplicated or superseded agreements roll back the whole allocation", ctx do
+      %{
+        admin: admin,
+        allocation: input,
+        checkout: checkout,
+        agreements: [{first, consent}, {second, _}]
+      } = ctx
+
+      stock =
+        for [variant | _] <- replacement_lines(checkout.order_id),
+            do: {variant, replacement_stock(variant)}
+
+      for ids <- [[], [first], [second, second], [first, Ash.UUIDv7.generate()]] do
+        assert {:error, _} = allocate_subscription(admin, %{input | consent_ids: ids})
+      end
+
+      assert {:ok, %{id: current}} =
+               record_consent(admin, %{
+                 consent
+                 | request_id: Ash.UUIDv7.generate(),
+                   supersedes_id: first,
+                   starts_at: DateTime.add(consent.starts_at, 100)
+               })
+
+      assert {:error, _} = allocate_subscription(admin, input)
+      assert_unallocated(ctx)
+      for {variant, before} <- stock, do: assert(replacement_stock(variant) == before)
+      assert {:ok, _} = allocate_subscription(admin, %{input | consent_ids: [current, second]})
+    end
+
+    test "checks replacement authority, confirmations, exact owner, binding and active method",
+         ctx do
+      %{admin: admin, allocation: input} = ctx
+      assert {:error, _} = allocate_subscription(review_staff!(), input)
+      assert {:error, _} = PaymentsFacade.replace_late_subscription_for_admin(admin, input, %{})
+
+      for {field, value} <- [
+            customer_confirmed?: false,
+            availability_confirmed?: false,
+            user_id: Ash.UUIDv7.generate(),
+            binding_id: Ash.UUIDv7.generate()
+          ] do
+        assert {:error, _} = allocate_subscription(admin, Map.put(input, field, value))
+      end
+
+      late_method!(input.user_id)
+      |> Ash.Changeset.for_update(:mark_revoked, %{}, context: %{system?: true})
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+      assert {:error, _} = allocate_subscription(admin, input)
+      assert_unallocated(ctx)
+    end
+
+    test "elapsed agreement and insufficient stock cannot create a replacement", ctx do
+      %{admin: admin, allocation: input, agreements: [{consent_id, _}]} = ctx
+      [[variant | _]] = replacement_lines(ctx.checkout.order_id)
+
+      Repo.query!(
+        "UPDATE late_subscription_consents SET confirmed_at=now()-interval '2 days', starts_at=now()-interval '1 day' WHERE id=$1::text::uuid",
+        [consent_id]
+      )
+
+      assert {:error, %{code: "STALE_RECORD"}} = allocate_subscription(admin, input)
+      assert_unallocated(ctx)
+
+      Repo.query!("UPDATE inventory_items SET stock_on_hand=0 WHERE variant_id=$1::text::uuid", [
+        variant
+      ])
+
+      assert {:error, %{code: "OUT_OF_STOCK"}} = allocate_subscription(admin, input)
+      assert_unallocated(ctx)
+    end
+
+    @tag extra_line: :physical
+    test "mixed orders cannot dispatch future lines through ordinary fulfillment", ctx do
+      assert {:error, _} = allocate_subscription(ctx.admin, ctx.allocation)
+      assert_unallocated(ctx)
+    end
+
+    test "a reserved charge cannot fund agreed starts", ctx do
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 ctx.admin,
+                 late_refund_input(ctx.input.payment_attempt_id, 100, ctx.amount),
+                 recent_step_up()
+               )
+
+      assert {:error, %{code: "STALE_RECORD"}} = allocate_subscription(ctx.admin, ctx.allocation)
+      assert_unallocated(ctx)
+    end
+
+    @tag real_connections: true, jc284_subscription_allocation_race: true
+    test "a refund holding the original order wins over the waiting subscription allocation",
+         ctx do
+      {:ok, {refund, allocation}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM payment_intents WHERE id=$1::text::uuid FOR UPDATE",
+              [ctx.intent.id]
+            ).rows
+
+          {winner, owner} =
+            start_blocked_checkout(holder, fn ->
+              PaymentsFacade.reserve_late_refund_for_admin(
+                ctx.admin,
+                late_refund_input(ctx.input.payment_attempt_id, 100, ctx.amount),
+                recent_step_up()
+              )
+            end)
+
+          {waiter, _} =
+            start_blocked_checkout(owner, fn ->
+              allocate_subscription(ctx.admin, ctx.allocation)
+            end)
+
+          {winner, waiter}
+        end)
+
+      assert {:ok, _} = checkout_result(refund)
+      assert {:error, %{code: "STALE_RECORD"}} = checkout_result(allocation)
+      assert_unallocated(ctx)
+    end
+  end
+
+  defp allocate_subscription(actor, input),
+    do: PaymentsFacade.replace_late_subscription_for_admin(actor, input, recent_step_up())
+
+  defp assert_unallocated(ctx) do
+    assert fetch_order!(ctx.checkout.order_id).state == :cancelled
+
+    assert [] ==
+             Repo.query!(
+               "SELECT id FROM late_checkout_allocations WHERE order_id=$1::text::uuid",
+               [ctx.checkout.order_id]
+             ).rows
+
+    assert [] ==
+             Repo.query!(
+               "SELECT id FROM orders WHERE user_id=$1::text::uuid AND id<>$2::text::uuid",
+               [ctx.input.user_id, ctx.checkout.order_id]
+             ).rows
+
+    assert payment_application_count(ctx.checkout.order_id) == 0
+    refute_received {:recovery_verify, _, _}
   end
 
   defp record_consent(admin, input),
@@ -3820,7 +4130,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     refute_received {:paystack_initialized, _}
   end
 
-  defp subscription_checkout! do
+  defp subscription_checkout!(extra_line \\ nil) do
     flags = Application.get_env(:store, :subscription_features, [])
     key = Application.fetch_env(:store, :paystack_credential_key)
 
@@ -3847,6 +4157,26 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       Keyword.put(flags, :expose_purchase?, true)
     )
 
+    {variant, plan} = subscription_offer!()
+
+    extra =
+      case extra_line do
+        :subscription ->
+          {other, other_plan} = subscription_offer!()
+          [{other.id, other_plan.id}]
+
+        :physical ->
+          [{published_variant_id!("ZAR"), nil}]
+
+        nil ->
+          []
+      end
+
+    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id, extra)
+    {user, checkout, plan}
+  end
+
+  defp subscription_offer! do
     %{variant: variant} =
       Store.SubscriptionsFixtures.create_subscription_sellable!(%{
         base_variant_currency_code: "ZAR"
@@ -3861,8 +4191,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
     Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
     Store.SubscriptionsFixtures.create_plan_revision!(plan)
-    {user, checkout} = finalized_paystack_checkout!(variant.id, plan.id)
-    {user, checkout, plan}
+    {variant, plan}
   end
 
   defp active_grant!(subscription) do
@@ -3876,9 +4205,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   defp finalized_paystack_checkout!,
     do: finalized_paystack_checkout!(published_variant_id!("ZAR"), nil)
 
-  defp finalized_paystack_checkout!(variant_id, plan_id) do
+  defp finalized_paystack_checkout!(variant_id, plan_id, extra \\ []) do
     create_pricing_rules!("ZA", "WC", "ZAR")
-    {user, checkout} = start_paystack_checkout!(variant_id, plan_id)
+    {user, checkout} = start_paystack_checkout!(variant_id, plan_id, extra)
 
     selection =
       quote_selection!(%{
@@ -3908,18 +4237,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     {user, checkout}
   end
 
-  defp start_paystack_checkout!(variant_id, plan_id \\ nil) do
+  defp start_paystack_checkout!(variant_id, plan_id \\ nil, extra \\ []) do
     token = Ash.UUIDv7.generate()
     user = TestFixtures.register_user!(email: TestFixtures.unique_email("paystack_payer"))
 
-    attrs = %{"variant_id" => variant_id, "qty" => 1}
+    for {variant, plan} <- [{variant_id, plan_id} | extra] do
+      attrs = %{"variant_id" => variant, "qty" => 1}
 
-    {:ok, add_input} =
-      CartItemInput.new(
-        if(plan_id, do: Map.put(attrs, "subscription_plan_id", plan_id), else: attrs)
-      )
+      {:ok, add_input} =
+        CartItemInput.new(if(plan, do: Map.put(attrs, "subscription_plan_id", plan), else: attrs))
 
-    {:ok, _cart} = CartsFacade.add_item_for_user(user, token, add_input)
+      {:ok, _cart} = CartsFacade.add_item_for_user(user, token, add_input)
+    end
+
     {:ok, start_input} = CheckoutStartInput.new(%{})
     {:ok, checkout} = Checkout.start_from_cart(user, token, start_input)
     {user, checkout}

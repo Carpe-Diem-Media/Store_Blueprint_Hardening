@@ -53,6 +53,7 @@ defmodule Store.Payments.PaidHandoffs do
   defp subscription_required?(id, :none),
     do: Subscriptions.order_has_subscription_lines_for_system(id)
 
+  defp subscription_required?(_, :scheduled_replacement), do: {:ok, false}
   defp subscription_required?(_, {:ok, _}), do: {:ok, false}
 
   def dispatch_after_commit(%{applied?: false}), do: :ok

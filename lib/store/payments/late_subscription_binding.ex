@@ -45,13 +45,20 @@ defmodule Store.Payments.LateSubscriptionBinding do
              [binding_id, owner]
            ).rows,
          {:ok, intent} <- LateRefundReservations.lock_charge(attempt),
-         input = %__MODULE__{
-           payment_attempt_id: attempt,
-           payment_intent_id: intent,
-           user_id: owner
-         },
-         {:ok, charge, email, {^binding_id, _} = stored} <- candidate(input),
-         {:ok, authorization} <- resolve(input, charge, email, stored),
+         {:ok, charge} <- LateRefundReservations.verified_charge(intent, attempt) do
+      verify_locked(binding_id, owner, charge)
+    else
+      _ -> {:error, Error.new("STALE_RECORD", "Late subscription binding is unavailable")}
+    end
+  end
+
+  @doc "Checks prepared evidence for the certified charge under its order and intent locks."
+  def verify_locked(binding_id, owner, charge) do
+    with true <- Repo.in_transaction?() and enabled?(),
+         true <- charge.available == charge.gross,
+         [[snapshot, ^binding_id, sealed]] <- purchase(owner, charge),
+         {:ok, email} <- PaystackCredential.open_email(snapshot, owner, charge.intent_id),
+         {:ok, authorization} <- resolve(%{user_id: owner}, charge, email, {binding_id, sealed}),
          :ok <- method_available(owner, authorization),
          true <- enabled?() do
       {:ok, charge}

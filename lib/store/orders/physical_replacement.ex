@@ -1,5 +1,5 @@
 defmodule Store.Orders.PhysicalReplacement do
-  @moduledoc "Copies finalized physical terms inside the locked late checkout transaction."
+  @moduledoc "Copies finalized physical or subscription-only terms inside the locked late checkout transaction."
 
   alias Store.Repo
   alias Store.Support.Errors.Error
@@ -21,6 +21,8 @@ defmodule Store.Orders.PhysicalReplacement do
   @lines """
   line_no, currency, quantity, unit_price_minor, line_total_minor, sku_snapshot,
   product_title_snapshot, variant_title_snapshot, digital_only_snapshot, variant_id_snapshot,
+  subscription_plan_id_snapshot, subscription_plan_revision_id_snapshot, subscription_plan_key_snapshot,
+  subscription_interval_unit_snapshot, subscription_interval_count_snapshot,
   discount_allocated_minor, net_line_total_minor, tax_category_snapshot, tax_rate_id_snapshot,
   tax_rate_code_snapshot, tax_rate_bps_snapshot, tax_minor
   """
@@ -44,17 +46,36 @@ defmodule Store.Orders.PhysicalReplacement do
   AND EXISTS (SELECT 1 FROM order_line_items WHERE order_id=original.id)
   """
 
+  # Subscription-only checkout does not require a shipping quote. All lines
+  # must carry purchased terms and remain ineligible for direct digital access.
+  @subscription """
+  original.state='cancelled' AND original.user_id IS NOT NULL
+  AND original.totals_finalized_at IS NOT NULL AND original.billing_country_code IS NULL
+  AND NOT EXISTS (SELECT 1 FROM order_adjustments WHERE order_id=original.id AND kind='shipping')
+  AND NOT EXISTS (
+    SELECT 1 FROM order_line_items WHERE order_id=original.id AND
+      (digital_only_snapshot OR variant_id_snapshot IS NULL OR quantity <= 0
+       OR subscription_plan_id_snapshot IS NULL OR subscription_plan_revision_id_snapshot IS NULL
+       OR membership_occurrence_key_snapshot IS NOT NULL OR membership_offer_revision_id_snapshot IS NOT NULL)
+  )
+  """
+
   @doc false
   def eligibility_sql, do: @eligible
 
   @doc false
-  def copy_locked!(original_id) do
+  def copy_locked!(original_id), do: copy_locked!(original_id, @eligible)
+
+  @doc false
+  def copy_subscription_locked!(original_id), do: copy_locked!(original_id, @subscription)
+
+  defp copy_locked!(original_id, eligibility) do
     result =
       Repo.query!(
         """
         INSERT INTO orders (id, order_ref, state, version, inserted_at, updated_at, #{@terms})
         SELECT uuid_generate_v7(), $2, 'pending_payment', 1, timezone('utc',now()), timezone('utc',now()), #{@terms}
-        FROM orders original WHERE id=$1::text::uuid AND #{@eligible}
+        FROM orders original WHERE id=$1::text::uuid AND #{eligibility}
         RETURNING id::text
         """,
         [original_id, OrderRef.generate()]
@@ -98,7 +119,7 @@ defmodule Store.Orders.PhysicalReplacement do
     Repo.rollback(
       Error.new(
         "VALIDATION_ERROR",
-        "A finalized physical order without subscriptions is required"
+        "Order lines do not match the requested replacement type"
       )
     )
   end
