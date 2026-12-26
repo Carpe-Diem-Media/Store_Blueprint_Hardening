@@ -17,7 +17,7 @@ defmodule StoreWeb.CartCheckoutLiveTest do
   alias Store.Payments
   alias Store.Payments.Facade, as: PaymentsFacade
   alias Store.Payments.Inputs.{CreateIntentForOrderInput, ObservePaymentIntentInput}
-  alias Store.Payments.Inputs.ReserveLateRefundInput
+  alias Store.Payments.Inputs.{ReplaceLateCheckoutInput, ReserveLateRefundInput}
   alias Store.Payments.PaymentIntent
   alias Store.Payments.Queries.LateCheckoutQuery
   alias Store.Pricing.TaxRate
@@ -459,6 +459,266 @@ defmodule StoreWeb.CartCheckoutLiveTest do
              )
   end
 
+  test "only the owner sees both linked references on detail, checkout and read-only callbacks",
+       %{conn: conn} do
+    {buyer, checkout, intent, admin, input} = replacement_case!()
+    session = conn |> with_cart_token(checkout.token) |> Helpers.store_in_session(buyer)
+    path = "/account/orders/#{checkout.order_ref}"
+    checkout_path = "/checkout?checkout_key=#{checkout.checkout_key}"
+    {:ok, detail, _} = live(session, path)
+    {:ok, view, _} = live(session, checkout_path)
+    for page <- [detail, view], do: assert_review(page, checkout, intent)
+
+    replacement = replace_order!(admin, input)
+    target = "/account/orders/#{replacement.order_ref}"
+    assert replace_order!(admin, input).id == replacement.id
+
+    for page <- [detail, view] do
+      assert_replaced(page, target, intent)
+
+      send(
+        page.pid,
+        {:order_state_changed, checkout.order_id, :pending_payment, :stale, DateTime.utc_now()}
+      )
+
+      assert_replaced(page, target, intent)
+    end
+
+    for uri <- [
+          path,
+          checkout_path,
+          "/checkout/return?checkout_key=#{checkout.checkout_key}",
+          "/checkout/cancel?checkout_key=#{checkout.checkout_key}"
+        ] do
+      {:ok, page, _} = live(session, uri)
+      assert_replaced(page, target, intent)
+
+      if String.starts_with?(uri, "/checkout") do
+        assert render_click(page, "create_payment_intent", %{}) =~ "Replacement order created"
+      end
+    end
+
+    {:ok, linked, html} = live(session, target)
+    assert html =~ "View original order"
+    assert has_element?(linked, "#linked-order[href='#{path}']", checkout.order_ref)
+    refute_received :initialized
+    stranger = TestFixtures.register_user!()
+    assert {:ok, nil} = Orders.Facade.get_order_detail_for_user(stranger, replacement.order_ref)
+
+    assert {:ok, %{linked_order_ref: nil}} =
+             Orders.Facade.get_payment_status_for_user(
+               admin,
+               %Orders.Queries.OrderShowQuery{id: checkout.order_id}
+             )
+
+    assert {:ok, %{linked_order_ref: nil}} =
+             Orders.Facade.get_payment_status_for_user(
+               admin,
+               %Orders.Queries.OrderShowQuery{id: replacement.id}
+             )
+
+    draft = Repo.get_by!(Checkout.CheckoutDraft, order_id: checkout.order_id)
+    token = Repo.get!(Store.Carts.Cart, draft.cart_id).token
+
+    assert {:error, _} =
+             Checkout.get_payment_status_for_user(%{cart_token: token}, checkout.checkout_key)
+
+    # Even when a guest draft permits a token read, it cannot authorize the linked order.
+    assert %{num_rows: 1} =
+             Repo.query!(
+               "UPDATE checkout_drafts SET user_id=NULL WHERE order_id=$1::text::uuid",
+               [checkout.order_id]
+             )
+
+    for actor <- [%{cart_token: token}, Map.put(stranger, :cart_token, token)] do
+      assert {:ok,
+              %{
+                notice: :received,
+                linked_order_ref: nil,
+                replacement_refund: nil,
+                other_payments: nil
+              }} =
+               Checkout.get_payment_status_for_user(actor, checkout.checkout_key)
+    end
+
+    {:ok, guest, _} = live(with_cart_token(conn, token), checkout_path)
+    guest_html = render_until(guest, "Payment received")
+    assert guest_html =~ "Do not pay again"
+    refute guest_html =~ replacement.order_ref
+    refute guest_html =~ "replacement"
+    refute has_element?(guest, "#linked-order")
+
+    assert %{num_rows: 1} =
+             Repo.query!("UPDATE orders SET user_id=$1::text::uuid WHERE id=$2::text::uuid", [
+               stranger.id,
+               replacement.id
+             ])
+
+    assert {:ok, %{linked_order_ref: nil}} =
+             Checkout.get_payment_status_for_user(buyer, checkout.checkout_key)
+
+    assert {:ok, %{linked_order_ref: nil}} =
+             Orders.Facade.get_payment_status_for_user(
+               stranger,
+               %Orders.Queries.OrderShowQuery{id: replacement.id}
+             )
+  end
+
+  test "open linked orders and checkout separate replacement refunds from additional charges", %{
+    conn: conn
+  } do
+    {buyer, checkout, intent, admin, input} = replacement_case!()
+    replacement = replace_order!(admin, input)
+    enable_simulated_late_refunds()
+    session = conn |> with_cart_token(checkout.token) |> Helpers.store_in_session(buyer)
+
+    pages =
+      for uri <- [
+            "/account/orders/#{checkout.order_ref}",
+            "/account/orders/#{replacement.order_ref}",
+            "/checkout?checkout_key=#{checkout.checkout_key}"
+          ] do
+        {:ok, page, _} = live(session, uri)
+        assert render_until(page, "Do not pay again") =~ "Do not pay again"
+        page
+      end
+
+    gross = replacement.grand_total_minor
+    settle_after_sale!(admin, replacement, intent, 100, 913_000_001)
+
+    for page <- pages do
+      assert render_until(page, "part of the replacement") =~ "part of the replacement"
+      refute render(page) =~ "reviewing"
+    end
+
+    verify_late!(intent)
+
+    for page <- pages do
+      assert render_until(page, "reviewing additional payments") =~
+               "reviewing additional payments"
+    end
+
+    settle_after_sale!(admin, replacement, intent, gross - 100, 913_000_002)
+
+    for page <- pages do
+      html = render_until(page, "replacement order payment in full")
+      assert html =~ "replacement order payment in full"
+      assert html =~ "reviewing additional payments"
+      refute html =~ "all verified payments"
+    end
+
+    {:ok, _, reloaded} = live(session, "/account/orders/#{replacement.order_ref}")
+    assert reloaded =~ "replacement order payment in full"
+    assert reloaded =~ "reviewing additional payments"
+    assert reloaded =~ "State: refunded"
+
+    settle_late_charge!(admin, checkout, 100, 913_000_003)
+
+    for page <- pages do
+      assert render_until(page, "part of the additional payments") =~
+               "reviewing the remaining balance"
+    end
+
+    settle_late_charge!(admin, checkout, gross - 100, 913_000_004)
+
+    for page <- pages do
+      html = render_until(page, "refunded all additional payments")
+      assert html =~ "refunded all additional payments"
+      assert html =~ "replacement order payment in full"
+      refute html =~ "reviewing"
+      refute html =~ "Private staff reason"
+    end
+
+    verify_late!(intent)
+
+    for page <- pages do
+      assert render_until(page, "reviewing the remaining balance") =~
+               "reviewing the remaining balance"
+
+      refute render(page) =~ "refunded all additional payments"
+    end
+  end
+
+  defp replacement_case! do
+    {buyer, checkout, intent} = interrupted_payment!()
+
+    assert {:ok, %{swept_count: 1}} =
+             Orders.sweep_stale_pending_provider_setup(DateTime.add(DateTime.utc_now(), 61),
+               ttl_seconds: 60
+             )
+
+    verify_late!(intent)
+    admin = TestFixtures.register_user!()
+    TestFixtures.assign_role!(admin, :admin)
+
+    assert {:ok, [charge]} =
+             PaymentsFacade.list_late_paystack_checkouts_for_admin(admin, %LateCheckoutQuery{
+               order_ref: checkout.order_ref
+             })
+
+    input = %ReplaceLateCheckoutInput{
+      payment_attempt_id: charge["payment_attempt_id"],
+      request_id: Ash.UUIDv7.generate(),
+      customer_confirmed?: true,
+      availability_confirmed?: true
+    }
+
+    {buyer, checkout, intent, admin, input}
+  end
+
+  defp replace_order!(admin, input) do
+    assert {:ok, %{order_id: id}} =
+             PaymentsFacade.replace_late_checkout_for_admin(admin, input, %{
+               step_up_at_mono_usec: Store.Support.Time.now_mono_usec()
+             })
+
+    Repo.get!(Order, id)
+  end
+
+  defp assert_replaced(page, target, intent) do
+    html = render_until(page, "Replacement order created")
+    assert html =~ "This order remains cancelled"
+    assert html =~ "Do not pay again"
+    assert has_element?(page, "#linked-order[href='#{target}']", "View replacement order")
+
+    assert has_element?(
+             page,
+             "#order-payment-notice a[href='mailto:#{Store.Comms.support_email()}']"
+           )
+
+    refute has_element?(page, "#pay-now")
+
+    for text <- [
+          "under review",
+          "Restart Checkout",
+          "Fulfillment not created yet",
+          intent.provider_request_reference,
+          "812345601",
+          "AUTH_private"
+        ] do
+      refute html =~ text
+    end
+  end
+
+  defp settle_after_sale!(admin, order, intent, amount, provider_id) do
+    attrs = %{
+      order_id: order.id,
+      payment_intent_id: intent.id,
+      requested_amount_minor: amount,
+      currency: "ZAR",
+      provider: :paystack,
+      reason: "Private staff reason"
+    }
+
+    assert {:ok, refund} =
+             Payments.request_refund(attrs,
+               actor: admin,
+               context: %{step_up_at_mono_usec: Store.Support.Time.now_mono_usec()}
+             )
+
+    simulate_refund!(Payments.PaystackRefundDispatch, refund.id, amount, provider_id, 812_345_601)
+  end
+
   test "open owner views follow exact late refunds, including another charge after full settlement",
        %{conn: conn} do
     {buyer, checkout, intent} = interrupted_payment!()
@@ -833,6 +1093,16 @@ defmodule StoreWeb.CartCheckoutLiveTest do
                step_up_at_mono_usec: Store.Support.Time.now_mono_usec()
              })
 
+    simulate_refund!(
+      Payments.LateRefundDispatch,
+      id,
+      amount,
+      provider_id,
+      String.to_integer(charge["provider_transaction_id"])
+    )
+  end
+
+  defp simulate_refund!(dispatch, id, amount, provider_id, transaction) do
     reference = "refund-" <> String.replace(id, "-", "")
 
     plug = fn
@@ -848,7 +1118,7 @@ defmodule StoreWeb.CartCheckoutLiveTest do
           integration: 42,
           status: "processed",
           reference: reference,
-          transaction: String.to_integer(charge["provider_transaction_id"])
+          transaction: transaction
         }
 
         conn
@@ -868,8 +1138,8 @@ defmodule StoreWeb.CartCheckoutLiveTest do
         put_in(previous, [:paystack, :request_options], plug: plug)
       )
 
-      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
-      assert :ok = Payments.LateRefundDispatch.run_for_system(id)
+      assert :ok = dispatch.run_for_system(id)
+      assert :ok = dispatch.run_for_system(id)
     after
       Application.put_env(:store, :payments, previous)
     end

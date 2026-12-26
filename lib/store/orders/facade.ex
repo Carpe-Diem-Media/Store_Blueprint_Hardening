@@ -55,7 +55,7 @@ defmodule Store.Orders.Facade do
           {:ok, PaymentStatus.t() | nil} | {:error, term()}
   def get_payment_status_for_user(actor, %OrderShowQuery{} = query) do
     with {:ok, %Order{} = order} <- get_order_for_user(actor, query) do
-      {:ok, PaymentStatus.from_order(order)}
+      {:ok, PaymentStatus.from_order(order, actor)}
     end
   end
 

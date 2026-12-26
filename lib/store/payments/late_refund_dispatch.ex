@@ -102,7 +102,7 @@ defmodule Store.Payments.LateRefundDispatch do
              context: %{flow: :late_refund, reservation_id: request.refund_id}
            ) do
       if order_id,
-        do: Orders.notify_order_state_change(order_id, :cancelled, :late_refund_settled)
+        do: Orders.notify_late_checkout_change(order_id, :cancelled, :late_refund_settled)
     end
   rescue
     # A provider ID already bound to a different reservation cannot settle this one.

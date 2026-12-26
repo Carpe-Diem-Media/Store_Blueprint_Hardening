@@ -95,10 +95,12 @@ defmodule StoreWeb.Orders.ShowLive do
           </ul>
         </section>
 
-        <section class="space-y-2">
+        <section :if={@payment_status.notice != :replaced} class="space-y-2">
           <h2 class="text-lg font-semibold">Fulfillment Timeline</h2>
           <div :if={is_nil(@order_detail.fulfillment_order)} class="text-sm text-base-content/70">
-            Fulfillment not created yet.
+            {if @payment_status.notice == :replacement,
+              do: "No fulfillment details are available.",
+              else: "Fulfillment not created yet."}
           </div>
           <div :if={@order_detail.fulfillment_order} class="space-y-2 text-sm">
             <p>
