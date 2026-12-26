@@ -47,6 +47,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_checkout_race] -> setup_disposable_database!("checkout")
       context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
+      context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
       true -> Store.DataCase.setup_sandbox(context)
     end
 
@@ -1620,6 +1621,278 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         ] do
       refute_enqueued(worker: worker, args: %{"order_id" => order.id})
     end
+  end
+
+  test "late refund reservations enforce authorization, confirmation and available balance" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    amount = checkout.grand_total_minor
+    support = review_staff!()
+    admin = reservation_staff!(:admin)
+    super_admin = reservation_staff!(:super_admin)
+    input = late_refund_input(attempt_id, amount, amount)
+    step_up = recent_step_up()
+
+    assert {:error, %{code: "FORBIDDEN"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(support, input, step_up)
+
+    assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, input, %{})
+
+    assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, input, %{
+               step_up_at_mono_usec: Store.Support.Time.now_mono_usec() - 86_400_000_000
+             })
+
+    for field <- [:customer_confirmed?, :confirmed?] do
+      assert {:error, %{code: "VALIDATION_ERROR"}} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 Map.put(input, field, false),
+                 step_up
+               )
+    end
+
+    for invalid <- [
+          %{input | currency: "USD"},
+          %{input | amount_minor: 0},
+          %{input | reason: "  "}
+        ] do
+      assert {:error, %{code: "VALIDATION_ERROR"}} =
+               PaymentsFacade.reserve_late_refund_for_admin(admin, invalid, step_up)
+    end
+
+    partial = div(amount, 2)
+    input = %{input | amount_minor: partial}
+
+    assert {:ok, %{id: id, replayed?: false}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, input, step_up)
+
+    assert {:ok, %{id: ^id, replayed?: true}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, input, step_up)
+
+    assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               %{input | reason: "changed"},
+               step_up
+             )
+
+    assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(super_admin, input, step_up)
+
+    actor_id = admin.id
+    reason = input.reason
+
+    assert [[^actor_id, ^reason, true, %NaiveDateTime{}, ^partial, ^amount, meta]] =
+             Repo.query!(
+               """
+               SELECT r.actor_id::text, r.reason, r.customer_confirmed, r.approved_at, r.amount_minor,
+                      r.available_before_minor, l.meta
+               FROM late_refund_reservations r JOIN audit_logs l
+                 ON l.record_id = r.id AND l.actor_id = r.actor_id AND l.request_id = r.request_id::text
+               WHERE r.id = $1::text::uuid AND l.action = 'LATE_REFUND_RESERVED'
+               """,
+               [id]
+             ).rows
+
+    refute inspect(meta) =~ reason
+    assert fetch_order!(checkout.order_id).state == :cancelled
+    assert payment_application_count(checkout.order_id) == 0
+
+    remaining = amount - partial
+
+    assert [
+             %{
+               "outstanding_minor" => ^amount,
+               "reserved_minor" => ^partial,
+               "available_minor" => ^remaining
+             }
+           ] = reviews(support, checkout)
+
+    stale = late_refund_input(attempt_id, remaining, amount)
+
+    assert {:error, %{code: "STALE_RECORD"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, stale, step_up)
+
+    assert {:error, %{code: "REFUND_EXCEEDS_REFUNDABLE"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(attempt_id, remaining + 1, remaining),
+               step_up
+             )
+
+    assert {:ok, %{replayed?: false}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               super_admin,
+               late_refund_input(attempt_id, remaining, remaining),
+               step_up
+             )
+
+    assert [
+             %{
+               "outstanding_minor" => ^amount,
+               "reserved_minor" => ^amount,
+               "available_minor" => 0
+             }
+           ] = reviews(support, checkout)
+  end
+
+  test "reservations follow charge identity across recertification and leave other charges independent" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    amount = checkout.grand_total_minor
+    admin = reservation_staff!(:admin)
+    staff = review_staff!()
+    input = late_refund_input(attempt_id, div(amount, 2), amount)
+
+    assert {:ok, %{id: id, replayed?: false}} =
+             PaymentsFacade.reserve_late_refund_for_admin(admin, input, recent_step_up())
+
+    intent = Repo.get_by!(PaymentIntent, order_id: checkout.order_id)
+    configure_paystack!(amount, "success")
+    verification = %ObservePaymentIntentInput{payment_intent_id: intent.id}
+    assert {:ok, success} = PaymentsFacade.observe_payment_intent_for_system(verification)
+
+    assert {:error, %{meta: %{late_checkout_review: true}}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+    assert {:ok, %{id: ^id, replayed?: true}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               %{input | payment_attempt_id: success.evidence.id},
+               recent_step_up()
+             )
+
+    configure_paystack!(amount, {:card, 123_456_790, "AUTH_fixture"})
+
+    assert :ok =
+             ProcessWebhookReceiptWorker.perform(
+               checkout_receipt_job!(intent.provider_request_reference, amount, 123_456_790)
+             )
+
+    rows = reviews(staff, checkout)
+    first = Enum.find(rows, &(&1["provider_transaction_id"] == "123456789"))
+    second = Enum.find(rows, &(&1["provider_transaction_id"] == "123456790"))
+    assert first["reserved_minor"] == div(amount, 2)
+    assert second["reserved_minor"] == 0
+    assert second["available_minor"] == amount
+
+    assert {:ok, %{replayed?: false}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(second["payment_attempt_id"], amount, amount),
+               recent_step_up()
+             )
+
+    first_after =
+      Enum.find(reviews(staff, checkout), &(&1["provider_transaction_id"] == "123456789"))
+
+    assert first_after == first
+  end
+
+  test "a pending review hold and an ordinary cancelled attempt cannot be reserved" do
+    {_, checkout, _, success, _} = expired_checkout_observation!()
+
+    assert {:error, %{meta: %{late_checkout_review: true}}} =
+             PaymentsFacade.apply_observed_payment_outcome_for_system(success)
+
+    admin = reservation_staff!(:admin)
+    amount = checkout.grand_total_minor
+
+    assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(success.evidence.id, amount, amount),
+               recent_step_up()
+             )
+
+    fetch_order!(checkout.order_id)
+    |> Ash.Changeset.for_update(:cancel, %{}, context: %{system?: true})
+    |> Ash.update!(domain: Store.Orders, authorize?: false, context: %{system?: true})
+
+    assert [%{"provenance" => "cancellation_unconfirmed"}] = reviews(review_staff!(), checkout)
+
+    assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+             PaymentsFacade.reserve_late_refund_for_admin(
+               admin,
+               late_refund_input(success.evidence.id, amount, amount),
+               recent_step_up()
+             )
+  end
+
+  @tag real_connections: true, jc284_reservation_race: true
+  test "competing reservations serialize and the second sees a stale balance" do
+    {checkout, attempt_id} = cancelled_late_checkout!()
+    amount = checkout.grand_total_minor
+    admin = reservation_staff!(:admin)
+    first = late_refund_input(attempt_id, div(amount, 2), amount)
+    second = late_refund_input(attempt_id, div(amount, 2), amount)
+
+    {:ok, competitor} =
+      Repo.transaction(fn ->
+        assert {:ok, %{replayed?: false}} =
+                 PaymentsFacade.reserve_late_refund_for_admin(admin, first, recent_step_up())
+
+        [[holder]] = Repo.query!("SELECT pg_backend_pid()").rows
+
+        {competitor, _} =
+          start_blocked_checkout(holder, fn ->
+            PaymentsFacade.reserve_late_refund_for_admin(admin, second, recent_step_up())
+          end)
+
+        competitor
+      end)
+
+    assert {:error, %{code: "STALE_RECORD"}} = checkout_result(competitor)
+    reserved = div(amount, 2)
+    available = amount - reserved
+
+    assert [%{"reserved_minor" => ^reserved, "available_minor" => ^available}] =
+             reviews(review_staff!(), checkout)
+  end
+
+  defp cancelled_late_checkout! do
+    {_, checkout, _, job} = interrupted_checkout!()
+    order = fetch_order!(checkout.order_id)
+    future = DateTime.add(order.provider_setup_started_at, 61, :second)
+
+    assert {:ok, %{swept_count: 1}} =
+             ExpirePendingProviderSetupOrdersWorker.sweep(future, ttl_seconds: 60)
+
+    intent = Repo.get!(PaymentIntent, job.args["payment_intent_id"])
+    configure_paystack!(checkout.grand_total_minor, "success")
+
+    assert :ok =
+             ProcessWebhookReceiptWorker.perform(
+               checkout_receipt_job!(
+                 intent.provider_request_reference,
+                 checkout.grand_total_minor,
+                 123_456_789
+               )
+             )
+
+    assert [%{"payment_attempt_id" => attempt_id}] = reviews(review_staff!(), checkout)
+    {checkout, attempt_id}
+  end
+
+  defp reservation_staff!(role) do
+    staff = TestFixtures.register_user!(email: TestFixtures.unique_email("late_reservation"))
+    TestFixtures.assign_role!(staff, role)
+    staff
+  end
+
+  defp recent_step_up, do: %{step_up_at_mono_usec: Store.Support.Time.now_mono_usec()}
+
+  defp late_refund_input(attempt_id, amount, expected) do
+    struct(Store.Payments.Inputs.ReserveLateRefundInput,
+      payment_attempt_id: attempt_id,
+      request_id: Ash.UUIDv7.generate(),
+      amount_minor: amount,
+      currency: "ZAR",
+      expected_available_minor: expected,
+      reason: "Customer requested a refund",
+      customer_confirmed?: true,
+      confirmed?: true
+    )
   end
 
   defp review_staff! do

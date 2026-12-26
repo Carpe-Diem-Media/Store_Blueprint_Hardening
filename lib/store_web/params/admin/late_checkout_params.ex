@@ -1,5 +1,6 @@
 defmodule StoreWeb.Params.Admin.LateCheckoutParams do
   @moduledoc false
+  alias Store.Payments.Inputs.ReserveLateRefundInput
   alias Store.Payments.Queries.LateCheckoutQuery
 
   def query(params) when is_map(params) do
@@ -8,6 +9,28 @@ defmodule StoreWeb.Params.Admin.LateCheckoutParams do
       {:ok, %LateCheckoutQuery{order_ref: ref, before_id: cursor, limit: 26}}
     end
   end
+
+  def reservation(%{"amount_minor" => value} = params, row)
+      when is_binary(value) and byte_size(value) <= 19 do
+    case Integer.parse(value) do
+      {amount, ""} ->
+        ReserveLateRefundInput.validate(%ReserveLateRefundInput{
+          payment_attempt_id: row["payment_attempt_id"],
+          request_id: row["request_id"],
+          expected_available_minor: row["available_minor"],
+          currency: row["currency"],
+          amount_minor: amount,
+          reason: params["reservation_reason"],
+          customer_confirmed?: params["customer_confirmed"] == "true",
+          confirmed?: params["confirmed"] == "true"
+        })
+
+      _ ->
+        :error
+    end
+  end
+
+  def reservation(_, _), do: :error
 
   defp order_ref(nil), do: {:ok, nil}
 

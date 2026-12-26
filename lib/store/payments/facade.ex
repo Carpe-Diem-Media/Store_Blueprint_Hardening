@@ -13,11 +13,22 @@ defmodule Store.Payments.Facade do
   alias Store.Payments.Inputs.RenewalPaymentApplicationInput
   alias Store.Payments.Inputs.WebhookReceiptIngestInput
   alias Store.Payments.Interlocks
+  alias Store.Payments.LateRefundReservations
   alias Store.Payments.ObservationReconciliation
   alias Store.Payments.{PaymentIntent, Providers, WebhookReceipt}
   alias Store.Payments.Queries.{PaymentIntentIndexQuery, PaymentIntentShowQuery}
   alias Store.Payments.Refunds
   alias Store.Support.Errors.{Error, Normalize}
+
+  @doc "Checks current refund approval access with trusted session context."
+  defdelegate late_refund_access_for_admin(actor, context),
+    to: LateRefundReservations,
+    as: :authorize
+
+  @doc "Reserves a local amount for a late checkout refund without contacting the provider."
+  defdelegate reserve_late_refund_for_admin(actor, input, context),
+    to: LateRefundReservations,
+    as: :reserve
 
   @doc "Lists verified, unapplied Paystack late checkout transactions for authorized staff."
   defdelegate list_late_paystack_checkouts_for_admin(actor, query),

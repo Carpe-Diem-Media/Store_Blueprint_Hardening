@@ -258,6 +258,7 @@ config :logger, :default_formatter,
   ]
 
 config :phoenix, :filter_parameters, [
+  "reservation_reason",
   "password",
   "token",
   "secret",

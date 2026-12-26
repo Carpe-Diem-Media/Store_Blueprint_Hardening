@@ -1,5 +1,5 @@
 defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
-  @moduledoc "Read-only queue of late checkout payments for staff review."
+  @moduledoc "Staff review and local refund approvals for late checkout payments."
   use StoreWeb, :live_view
 
   alias Store.Payments.Facade
@@ -7,28 +7,83 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
 
   @impl true
   def handle_params(params, _uri, socket) do
-    with {:ok, query} <- LateCheckoutParams.query(params),
-         {:ok, rows} <-
-           Facade.list_late_paystack_checkouts_for_admin(socket.assigns.current_user, query) do
-      {visible, more} = Enum.split(rows, query.limit - 1)
-      next = if more != [], do: List.last(visible)["payment_attempt_id"]
-
-      display =
-        Enum.map(
-          visible,
-          &Map.take(&1, ~w(order_ref amount_minor currency observed_at provenance))
-        )
-
-      {:noreply,
-       assign(socket, rows: display, order_ref: query.order_ref || "", next: next, error: nil)}
-    else
+    case LateCheckoutParams.query(params) do
+      {:ok, query} -> load_page(socket, query)
       :error -> queue_error(socket, "Invalid filter or page cursor.")
-      {:error, _} -> queue_error(socket, "Unable to load the queue.")
+    end
+  end
+
+  defp load_page(socket, query) do
+    actor = socket.assigns.current_user
+
+    case Facade.list_late_paystack_checkouts_for_admin(actor, query) do
+      {:ok, rows} ->
+        {visible, more} = Enum.split(rows, query.limit - 1)
+        next = if more != [], do: List.last(visible)["payment_attempt_id"]
+        access = Facade.late_refund_access_for_admin(actor, proof(socket))
+        display = Enum.map(visible, &display_row(&1, access))
+
+        {:noreply,
+         assign(socket,
+           rows: display,
+           order_ref: query.order_ref || "",
+           next: next,
+           query: query,
+           error: nil,
+           needs_proof: match?({:error, %{code: "STEP_UP_REQUIRED"}}, access)
+         )}
+
+      {:error, _} ->
+        queue_error(socket, "Unable to load the queue.")
+    end
+  end
+
+  defp display_row(row, access) do
+    visible =
+      Map.take(
+        row,
+        ~w(order_ref payment_attempt_id outstanding_minor reserved_minor available_minor currency observed_at provenance)
+      )
+
+    if access == :ok and row["provenance"] == "setup_expired" and row["available_minor"] > 0 do
+      Map.put(visible, "request_id", Ash.UUIDv7.generate())
+    else
+      visible
+    end
+  end
+
+  defp proof(socket), do: %{step_up_at_mono_usec: socket.assigns.step_up_at_mono_usec}
+
+  @impl true
+  def handle_event("reserve_refund", params, socket) do
+    with key when is_binary(key) <- params["request_id"],
+         %{} = row <- Enum.find(socket.assigns.rows, &(&1["request_id"] == key)),
+         {:ok, input} <- LateCheckoutParams.reservation(params, row),
+         {:ok, _} <-
+           Facade.reserve_late_refund_for_admin(socket.assigns.current_user, input, proof(socket)) do
+      socket
+      |> put_flash(:info, "Refund reserved. No funds have been sent.")
+      |> load_page(socket.assigns.query)
+    else
+      {:error, %{code: code}}
+      when code in ["STALE_RECORD", "REFUND_NOT_ALLOWED", "FORBIDDEN", "STEP_UP_REQUIRED"] ->
+        socket
+        |> put_flash(:error, "Approval unavailable. Check your access and the latest balance.")
+        |> load_page(socket.assigns.query)
+
+      _ ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Check the amount, reason and both confirmations. Reload if the payment has changed."
+         )}
     end
   end
 
   defp queue_error(socket, message) do
-    {:noreply, assign(socket, rows: [], order_ref: "", next: nil, error: message)}
+    {:noreply,
+     assign(socket, rows: [], needs_proof: false, order_ref: "", next: nil, error: message)}
   end
 
   defp reason("setup_expired"), do: "Checkout expired"
@@ -47,6 +102,12 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
       <section id="late-checkouts" class="rounded-xl border border-neutral-700 bg-neutral-900/80 p-6">
         <h1 class="text-2xl font-semibold text-neutral-100">Late payment review</h1>
         <p class="mt-2 text-sm text-neutral-300">Verified checkout payments awaiting staff review.</p>
+        <p class="mt-2 text-sm text-neutral-300">
+          Reservations are pending. The outstanding balance changes only after settlement.
+        </p>
+        <p :if={@needs_proof} id="refund-step-up" class="mt-3 text-sm text-amber-200">
+          Refund approvals are unavailable. Recent reauthentication is required and this console cannot start it yet.
+        </p>
         <form
           id="late-checkout-filter"
           action={~p"/admin/late-checkouts"}
@@ -93,7 +154,9 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
             <thead>
               <tr>
                 <th scope="col" class="p-2">Order reference</th>
-                <th scope="col" class="p-2">Amount</th>
+                <th scope="col" class="p-2">Outstanding</th>
+                <th scope="col" class="p-2">Reserved</th>
+                <th scope="col" class="p-2">Available</th>
                 <th scope="col" class="p-2">Observed (UTC)</th>
                 <th scope="col" class="p-2">Review reason</th>
               </tr>
@@ -102,12 +165,21 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
               <tr :for={row <- @rows} class="border-t border-neutral-700">
                 <th scope="row" class="p-2 font-mono">{row["order_ref"]}</th>
                 <td class="whitespace-nowrap p-2 tabular-nums">
-                  {amount(row["amount_minor"], row["currency"])}
+                  {amount(row["outstanding_minor"], row["currency"])}
                 </td>
                 <td class="whitespace-nowrap p-2">
-                  {Calendar.strftime(row["observed_at"], "%Y-%m-%d %H:%M:%S")}
+                  {amount(row["reserved_minor"], row["currency"])}
                 </td>
-                <td class="p-2">{reason(row["provenance"])}</td>
+                <td class="whitespace-nowrap p-2 tabular-nums">
+                  {amount(row["available_minor"], row["currency"])}
+                </td>
+                <td class="whitespace-nowrap p-2">
+                  {Calendar.strftime(row["observed_at"], "%Y-%m-%d %H:%M:%S.%f")}
+                </td>
+                <td class="p-2">
+                  {reason(row["provenance"])}
+                  <.approval :if={row["request_id"]} row={row} />
+                </td>
               </tr>
             </tbody>
           </table>
@@ -120,6 +192,57 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         >Next page</.link>
       </section>
     </Layouts.app>
+    """
+  end
+
+  defp approval(assigns) do
+    ~H"""
+    <details class="mt-2 min-w-52">
+      <summary class="cursor-pointer py-3 underline hover:decoration-2 focus-visible:outline-2">
+        Reserve refund
+      </summary>
+      <form
+        id={"reserve-#{@row["request_id"]}"}
+        method="post"
+        phx-submit="reserve_refund"
+        class="grid w-64 gap-3 py-3"
+      >
+        <input type="hidden" name="request_id" value={@row["request_id"]} />
+        <label>
+          Amount in ZAR cents
+          <input
+            type="number"
+            min="1"
+            max={@row["available_minor"]}
+            step="1"
+            required
+            name="amount_minor"
+            class="mt-1 block min-h-11 w-full rounded border border-neutral-500 bg-neutral-950 p-2 focus-visible:outline-2"
+          />
+        </label>
+        <label>
+          Reason (omit personal and card details) <textarea
+            required
+            name="reservation_reason"
+            maxlength="500"
+            class="mt-1 block w-full rounded border border-neutral-500 bg-neutral-950 p-2 focus-visible:outline-2"
+          ></textarea>
+        </label>
+        <label>
+          <input type="checkbox" required name="customer_confirmed" value="true" />
+          I contacted the customer and confirmed they want this refund.
+        </label>
+        <label>
+          <input type="checkbox" required name="confirmed" value="true" />
+          I approve reserving this amount for this charge. No funds will be sent.
+        </label>
+        <button
+          type="submit"
+          phx-disable-with="Reserving…"
+          class="min-h-11 rounded bg-neutral-100 p-2 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+        >Confirm reservation</button>
+      </form>
+    </details>
     """
   end
 end

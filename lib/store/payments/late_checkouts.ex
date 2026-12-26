@@ -21,13 +21,24 @@ defmodule Store.Payments.LateCheckouts do
       result =
         Repo.query!(
           """
+          SELECT page.*, amount_minor AS outstanding_minor, reserved_minor,
+                 amount_minor - reserved_minor AS available_minor
+          FROM (
           SELECT order_ref, order_id::text, payment_intent_id::text, payment_attempt_id::text,
                  provider_reference, provider_transaction_id, amount_minor, currency, observed_at,
                  provenance, setup_started_at, expired_at, released_count, deadline_at
           FROM paystack_late_checkouts
           WHERE ($1::text IS NULL OR order_ref = $1)
             AND ($2::text IS NULL OR payment_attempt_id < $2::text::uuid)
-          ORDER BY payment_attempt_id DESC LIMIT $3
+          ORDER BY paystack_late_checkouts.payment_attempt_id DESC LIMIT $3
+          ) page
+          CROSS JOIN LATERAL (
+            SELECT COALESCE(SUM(r.amount_minor), 0)::bigint AS reserved_minor
+            FROM late_refund_reservations r
+            WHERE r.payment_intent_id = page.payment_intent_id::uuid
+              AND r.provider_transaction_id = page.provider_transaction_id
+          ) balance
+          ORDER BY page.payment_attempt_id::uuid DESC
           """,
           [ref, before_id, limit]
         )
