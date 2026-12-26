@@ -99,7 +99,7 @@ Cancellation preserves the encrypted original payer snapshot. Only explicit inte
 
 Verify outside the transaction. Lock the original order then its intent and recheck expiry, cancellation, certification, balance, allocation and terms. Acquire the owner binding gate then the global method gate. A first purchase may have no stored identity. An existing identity must be active and belong to the same owner. Encrypt the authorization separately for this owner, intent and transaction. Repeated certification reuses the same evidence. Never overwrite conflicting evidence.
 
-Preparation creates no reusable payment method or authority to charge. It neither reserves funds nor records consent. A future replacement must recheck eligibility under locks and require explicit recurring consent and an agreed start date before allocation. Keep the physical action closed to subscriptions.
+Preparation creates no reusable payment method or authority to charge. It neither reserves funds nor records consent. A subscription replacement must recheck eligibility under locks and require explicit recurring consent and an agreed start date before allocation. Keep the physical action closed to subscriptions.
 
 ### 4.6 Recurring consent for a replacement
 
@@ -109,7 +109,15 @@ Lock the original order and intent, verify the intact charge and stored evidence
 
 Each line has one initial agreement across all charges. A revised agreement needs a fresh request ID and must explicitly name its current predecessor. Retain both records. Repeating the current request with the same actor and terms returns the original receipt after eligibility checks. Reject changed requests and superseded records.
 
-Consent creates no entitlement, payment, stock hold, subscription or instruction to charge. Future allocation must name and revalidate current agreements for every subscription line against the same funding charge under lock. Check the agreed start, method, available funds, customer wishes and stock again. A historical receipt alone cannot authorize allocation.
+Consent creates no entitlement, payment, stock hold, subscription or instruction to charge. Allocation must name and revalidate current agreements for every subscription line against the same funding charge under lock. Check the agreed start, method, available funds, customer wishes and stock again. A historical receipt alone cannot authorize allocation.
+
+### 4.7 Subscription-only replacement allocation
+
+The internal admin command accepts only finalized subscription-only orders with no shipping adjustment, standalone membership purchase or digital line. Ordinary fulfillment includes every nondigital line in a shipment, so mixed orders remain ineligible. The physical web action cannot invoke this command.
+
+Use the physical replacement lock order, step-up, confirmations, full balance, stock, application and audit rules. Revalidate the exact owner, charge, encrypted binding and method under the same gates as consent. Copy the frozen lines and revisions. After inventory waits, recheck staff authority and require the exact set of current agreements for that binding, one per original line. Each start must still be at or after the decision time. Roll back the entire replacement on any mismatch. Replay requires the same actor, request, transaction, owner, binding and consent set. A replay returns the existing order without rescheduling it.
+
+Commit one late_subscription_starts row per line with the allocation, consent, original and replacement lines and agreed UTC instant. Only the receipt enters paid handoffs. Recovery replays those recorded handoffs. No activation, access, shipment or renewal follows from allocation. A future activation worker must use the individual schedule at or after its agreed start and revalidate authority before granting access. Never use ordinary same-order activation for the original intent.
 
 ## 5) Side effects exactly-once (MUST)
 All “paid” side effects must be guarded by a durable idempotency record:

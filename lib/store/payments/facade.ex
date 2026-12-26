@@ -40,6 +40,11 @@ defmodule Store.Payments.Facade do
     to: Store.Payments.LateSubscriptionConsent,
     as: :record
 
+  @doc "Allocates an intact late charge and schedules the agreed subscription starts."
+  defdelegate replace_late_subscription_for_admin(actor, input, context),
+    to: Store.Payments.LateCheckoutReplacement,
+    as: :replace_subscription
+
   @doc "Applies an intact late charge to a new physical order under the original terms."
   defdelegate replace_late_checkout_for_admin(actor, input, context),
     to: Store.Payments.LateCheckoutReplacement,
