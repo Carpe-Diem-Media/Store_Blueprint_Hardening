@@ -2,13 +2,12 @@ defmodule Store.Orders.MembershipTaxEvaluation do
   @moduledoc """
   Provisional, read-only tax evidence for a constructing membership occurrence.
 
-  The caller must run this inside the constructing transaction. This function
-  neither acquires acceptance locks nor establishes acceptance or payment proof.
+  Both operations require a constructing transaction. Neither acquires locks
+  or establishes acceptance or payment proof.
 
-  The membership-tax-v1 fields as_of, starts_at and ends_at retain their
-  DateTime values (or nil for an open rate window). Do not encode this map
-  directly as accepted tax_context. The future acceptance transaction must
-  freeze timestamps in PostgreSQL's JSON representation.
+  `evaluate_for_system/2` retains typed DateTime values and nullable rate windows.
+  Use `freeze_for_system/2` under the acceptance locks to obtain a tax_context
+  with PostgreSQL's native JSON timestamps for binding as JSONB.
   """
 
   require Ash.Query
@@ -37,6 +36,73 @@ defmodule Store.Orders.MembershipTaxEvaluation do
          {:ok, output} <- TaxShippingEvaluator.evaluate(input),
          true <- snapshots_match?(lines, output.line_taxes) do
       evidence(order, occurrence_key, lines, output.line_taxes, rates)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_membership_tax_evidence}
+    end
+  end
+
+  # The comment is a stable telemetry marker for the single freeze query.
+  @freeze_query """
+  /* membership_tax_freeze_v1 */
+  WITH input AS (SELECT $1::jsonb AS evidence),
+  source AS (
+    SELECT o.id, o.tax_as_of, i.evidence,
+      jsonb_build_object(
+        'version', 'membership-tax-v1', 'tax_enabled', true,
+        'order_id', o.id, 'occurrence_key', i.evidence->>'occurrence_key',
+        'currency', o.currency_code, 'country', upper(btrim(o.shipping_country_code)),
+        'region', upper(btrim(o.shipping_region_code)), 'as_of', o.tax_as_of
+      ) AS header
+    FROM input i JOIN public.orders o ON o.id = (i.evidence->>'order_id')::uuid
+  ), entries AS (
+    SELECT s.id AS order_id, l.id AS line_id,
+      jsonb_build_object(
+        'line_id', l.id, 'category', l.tax_category_snapshot,
+        'rate_id', l.tax_rate_id_snapshot, 'rate_code', l.tax_rate_code_snapshot,
+        'rate_bps', l.tax_rate_bps_snapshot, 'tax_minor', l.tax_minor,
+        'net_minor', l.net_line_total_minor,
+        'source', jsonb_build_object(
+          'id', r.id, 'code', r.code, 'country_code', r.country_code,
+          'region_code', r.region_code, 'product_tax_category', r.product_tax_category,
+          'rate_basis_points', r.rate_basis_points, 'active', r.active,
+          'starts_at', r.starts_at, 'ends_at', r.ends_at,
+          'precedence_rank', r.precedence_rank, 'shipping_taxable', r.shipping_taxable)
+      ) AS entry, r.starts_at, r.ends_at, supplied.item
+    FROM source s
+    JOIN public.order_line_items l ON l.order_id = s.id
+      AND l.membership_occurrence_key_snapshot = (s.evidence->>'occurrence_key')::uuid
+    LEFT JOIN public.tax_rates r ON r.id = l.tax_rate_id_snapshot
+    LEFT JOIN LATERAL (
+      SELECT item FROM jsonb_array_elements(s.evidence->'lines') item
+      WHERE item->>'line_id' = l.id::text
+    ) supplied ON true
+  )
+  SELECT s.header || jsonb_build_object('lines', jsonb_agg(e.entry ORDER BY e.line_id))
+  FROM source s JOIN entries e ON e.order_id = s.id
+  WHERE (s.evidence - 'lines' - 'as_of') = (s.header - 'as_of')
+    AND ((s.evidence->>'as_of')::timestamptz AT TIME ZONE 'UTC') = s.tax_as_of
+  GROUP BY s.header, s.evidence
+  HAVING count(*) = jsonb_array_length(s.evidence->'lines')
+    AND count(DISTINCT e.line_id) = count(*)
+    AND bool_and(coalesce(
+      e.item IS NOT NULL AND (e.item - 'source') = (e.entry - 'source')
+      AND ((e.item->'source') - 'starts_at' - 'ends_at') =
+          ((e.entry->'source') - 'starts_at' - 'ends_at')
+      AND ((e.item->'source'->>'starts_at')::timestamptz AT TIME ZONE 'UTC') IS NOT DISTINCT FROM e.starts_at
+      AND ((e.item->'source'->>'ends_at')::timestamptz AT TIME ZONE 'UTC') IS NOT DISTINCT FROM e.ends_at
+    , false))
+  """
+
+  @doc """
+  Freezes the provisional evaluation against the current database sources.
+  Must be called in the constructing transaction with acceptance locks held.
+  """
+  @spec freeze_for_system(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def freeze_for_system(order_id, occurrence_key) do
+    with {:ok, evidence} <- evaluate_for_system(order_id, occurrence_key),
+         {:ok, %{rows: [[frozen]]}} <- Repo.query(@freeze_query, [evidence], log: false) do
+      {:ok, frozen}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_membership_tax_evidence}

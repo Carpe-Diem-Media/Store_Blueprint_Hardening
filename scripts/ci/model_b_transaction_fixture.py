@@ -78,10 +78,12 @@ def provision(pg, runner, sql, runtime):
     owner("""
         INSERT INTO public.orders(id,order_ref,currency_code,totals_finalized_at,
           shipping_country_code,tax_as_of,items_subtotal_minor,grand_total_minor,tax_total_minor)
-          VALUES('01940000-0000-7000-8000-000000000001','JC274ROLLBACK','USD',now(),'US',now(),100,100,0);
+          VALUES('01940000-0000-7000-8000-000000000001','JC274ROLLBACK','USD',now(),'US',
+                 timestamp '2026-01-01 00:00:00.123400',100,100,0);
         INSERT INTO public.tax_rates(id,code,country_code,product_tax_category,rate_basis_points,
-          active,shipping_taxable,precedence_rank,inserted_at,updated_at)
-          VALUES('01940000-0000-7000-8000-000000000004','JC274ZERO','US','STANDARD',0,true,true,100,now(),now());
+          active,shipping_taxable,precedence_rank,starts_at,ends_at,inserted_at,updated_at)
+          VALUES('01940000-0000-7000-8000-000000000004','JC274ZERO','US','STANDARD',0,true,true,100,
+                 timestamp '2026-01-01 00:00:00.123400',timestamp '2026-01-02 00:00:00.000001',now(),now());
         INSERT INTO public.membership_offer_revisions(id,offer_key,revision,currency)
           VALUES('01940000-0000-7000-8000-000000000002','JC274',1,'USD');
         INSERT INTO public.membership_offer_revision_components(id,revision_id,definition_key,

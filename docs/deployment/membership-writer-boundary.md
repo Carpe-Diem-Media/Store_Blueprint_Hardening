@@ -84,7 +84,11 @@ timeouts to 1, 5, 5 and 10 seconds before reading the manifest.
 The probe verifies the login, role flags, database, backend PID and transaction
 ID. It checks Postgrex connection IDs across the actual manifest reads, one
 explicit lock helper call, reread, one non-discounted line insert and Pricing
-evaluation. The line trigger can reacquire locks. Only the explicit rollback
+evaluation. The same backend constructs the `membership-tax-v1` object from
+the selected rate and stored Order and line fields. PostgreSQL supplies the
+JSON timestamps for the Order and rate window. A read-only bind of that object
+checks the timestamp and full rate source against the fixture before rollback.
+The line trigger can reacquire locks. Only the explicit rollback
 result can pass. The caller restores the previous Repo and stops the pool.
 An independent connection checks the ten fixture tables and writer sessions.
 The fixture rejects surviving processes and removes its disposable resources.
@@ -99,7 +103,9 @@ index or public endpoint. Fixture checks and file scans run only during the
 isolated proof. The output consists of bounded status markers.
 
 The rollback profile adds one short-lived pool, two manifest reads, a lock
-call and one Pricing evaluation for a fixed occurrence. The observer retains
+call and one Pricing evaluation for a fixed occurrence. One additional query
+builds and checks the evidence for all marked lines together. The fixture adds
+one read to check the JSONB round trip. The observer retains
 only query categories and backend identifiers. It adds no production queries,
 caches, workers or indexes.
 
