@@ -353,7 +353,11 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
              queue_plan_change(customer, canceled, plan_a)
 
     assert {:ok, rescinded} =
-             Facade.cancel_subscription_for_user(customer, subscription.id, :rescind_period_end)
+             Facade.rescind_cancellation_for_user(
+               customer,
+               subscription.id,
+               canceled.aggregate_version
+             )
 
     contract_c = fetch_contract_change!(Map.get(rescinded, :current_contract_change_id))
 
@@ -387,11 +391,15 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
 
     effective_replacement = SubscriptionsFixtures.create_plan_revision!(live_plan)
 
-    assert {:ok, _canceled} =
+    assert {:ok, canceled} =
              Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
 
     assert {:ok, rescinded} =
-             Facade.cancel_subscription_for_user(customer, subscription.id, :rescind_period_end)
+             Facade.rescind_cancellation_for_user(
+               customer,
+               subscription.id,
+               canceled.aggregate_version
+             )
 
     contract = fetch_contract_change!(Map.get(rescinded, :current_contract_change_id))
     assert Map.get(contract, :target_plan_revision_id) == live_revision.id

@@ -76,10 +76,10 @@ defmodule Store.Subscriptions.Sbh4003StaleRescissionReEvaluationTest do
     rescission_task =
       Task.async(fn ->
         Sandbox.unboxed_run(Repo, fn ->
-          Facade.cancel_subscription_for_user(
+          Facade.rescind_cancellation_for_user(
             fixture.customer,
             scheduled.id,
-            :rescind_period_end
+            scheduled.aggregate_version
           )
         end)
       end)
@@ -190,10 +190,10 @@ defmodule Store.Subscriptions.Sbh4003StaleRescissionReEvaluationTest do
     rescission_task =
       Task.async(fn ->
         Sandbox.unboxed_run(Repo, fn ->
-          Facade.cancel_subscription_for_user(
+          Facade.rescind_cancellation_for_user(
             fixture.customer,
             scheduled.id,
-            :rescind_period_end
+            scheduled.aggregate_version
           )
         end)
       end)
@@ -317,10 +317,10 @@ defmodule Store.Subscriptions.Sbh4003StaleRescissionReEvaluationTest do
     rescission_task =
       Task.async(fn ->
         Sandbox.unboxed_run(Repo, fn ->
-          Facade.cancel_subscription_for_user(
+          Facade.rescind_cancellation_for_user(
             fixture.customer,
             scheduled.id,
-            :rescind_period_end
+            scheduled.aggregate_version
           )
         end)
       end)
@@ -360,10 +360,10 @@ defmodule Store.Subscriptions.Sbh4003StaleRescissionReEvaluationTest do
     {result, stats} =
       Sandbox.unboxed_run(Repo, fn ->
         RepoStats.capture(fn ->
-          Facade.cancel_subscription_for_user(
+          Facade.rescind_cancellation_for_user(
             fixture.customer,
             scheduled.id,
-            :rescind_period_end
+            scheduled.aggregate_version
           )
         end)
       end)

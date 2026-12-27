@@ -127,10 +127,10 @@ defmodule Store.Subscriptions.Jc247CAcceptanceMatrixTest do
     assert_active_grant_unchanged!(grant)
 
     assert {:ok, rescinded} =
-             Facade.cancel_subscription_for_user(
+             Facade.rescind_cancellation_for_user(
                fixture.customer,
                fixture.subscription_id,
-               :rescind_period_end
+               scheduled.aggregate_version
              )
 
     assert rescinded.status == :active
@@ -140,10 +140,10 @@ defmodule Store.Subscriptions.Jc247CAcceptanceMatrixTest do
     assert_active_grant_unchanged!(grant)
 
     assert {:error, _reason} =
-             Facade.cancel_subscription_for_user(
+             Facade.rescind_cancellation_for_user(
                fixture.customer,
                fixture.subscription_id,
-               :rescind_period_end
+               scheduled.aggregate_version
              )
 
     assert fetch_subscription!(rescinded.id).status == :active
@@ -170,6 +170,9 @@ defmodule Store.Subscriptions.Jc247CAcceptanceMatrixTest do
 
     assert {:error, %{code: "STALE_RECORD"}} =
              Facade.rescind_cancellation_for_user(actor, id, version_a)
+
+    assert {:error, %{code: "VALIDATION_ERROR"}} =
+             Facade.cancel_subscription_for_user(actor, id, :rescind_period_end)
 
     assert fetch_subscription!(id).cancel_at_period_end
 
@@ -247,14 +250,14 @@ defmodule Store.Subscriptions.Jc247CAcceptanceMatrixTest do
           )
 
         try do
-          Facade.cancel_subscription_for_user(actor, id, :rescind_period_end)
+          Facade.rescind_cancellation_for_user(actor, id, first.aggregate_version)
         after
           :telemetry.detach(handler)
         end
       end)
 
     assert_receive :rescission_paused, 10_000
-    assert {:ok, _} = Facade.cancel_subscription_for_user(actor, id, :rescind_period_end)
+    assert {:ok, _} = Facade.rescind_cancellation_for_user(actor, id, first.aggregate_version)
     assert {:ok, replacement} = Facade.cancel_subscription_for_user(actor, id, :period_end)
     assert replacement.cancel_at_period_end_at == first.cancel_at_period_end_at
     send(task.pid, :resume_rescission)
@@ -278,10 +281,10 @@ defmodule Store.Subscriptions.Jc247CAcceptanceMatrixTest do
              )
 
     assert {:error, _} =
-             Facade.cancel_subscription_for_user(
+             Facade.rescind_cancellation_for_user(
                fixture.customer,
                fixture.subscription_id,
-               :rescind_period_end
+               scheduled.aggregate_version
              )
 
     {:ok, uuid} = Ecto.UUID.dump(fixture.subscription_id)

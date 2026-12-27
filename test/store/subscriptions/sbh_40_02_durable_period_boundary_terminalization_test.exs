@@ -920,7 +920,11 @@ defmodule Store.Subscriptions.Sbh4002DurablePeriodBoundaryTerminalizationTest do
     assert scheduled.cancel_at_period_end_at == boundary_at
 
     assert {:ok, rescinded} =
-             Facade.cancel_subscription_for_user(customer, subscription.id, :rescind_period_end)
+             Facade.rescind_cancellation_for_user(
+               customer,
+               subscription.id,
+               scheduled.aggregate_version
+             )
 
     refute rescinded.cancel_at_period_end
     assert is_nil(rescinded.cancel_at_period_end_at)

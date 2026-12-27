@@ -3512,15 +3512,10 @@ defmodule Store.Subscriptions.Facade do
   @spec cancel_subscription_for_user(
           map(),
           Ecto.UUID.t(),
-          :now | :period_end | :rescind_period_end
+          :now | :period_end
         ) ::
           {:ok, Subscription.t()} | {:error, Error.t() | term()}
   def cancel_subscription_for_user(actor, subscription_id, mode \\ :period_end)
-
-  def cancel_subscription_for_user(actor, subscription_id, :rescind_period_end)
-      when is_map(actor) and is_binary(subscription_id) do
-    rescind_for_owner(actor, subscription_id, :current)
-  end
 
   def cancel_subscription_for_user(actor, subscription_id, mode)
       when is_map(actor) and is_binary(subscription_id) and
@@ -3569,13 +3564,6 @@ defmodule Store.Subscriptions.Facade do
   def rescind_cancellation_for_user(actor, subscription_id, expected_version)
       when is_map(actor) and is_binary(subscription_id) and is_integer(expected_version) and
              expected_version >= 0 do
-    rescind_for_owner(actor, subscription_id, expected_version)
-  end
-
-  def rescind_cancellation_for_user(_, _, _),
-    do: {:error, Error.new("VALIDATION_ERROR", "invalid rescission request")}
-
-  defp rescind_for_owner(actor, subscription_id, expected_version) do
     with {:ok, %Subscription{} = subscription} <- read_owned_subscription(actor, subscription_id),
          {:ok, version} <- cancellation_instruction_version(subscription),
          :ok <- ensure_cancellation_instruction_version(expected_version, version) do
@@ -3585,6 +3573,9 @@ defmodule Store.Subscriptions.Facade do
       {:error, reason} -> {:error, Normalize.normalize(reason)}
     end
   end
+
+  def rescind_cancellation_for_user(_, _, _),
+    do: {:error, Error.new("VALIDATION_ERROR", "invalid rescission request")}
 
   @spec cancel_subscription_for_admin(map(), Ecto.UUID.t(), :now | :period_end) ::
           {:ok, Subscription.t()} | {:error, Error.t() | term()}
@@ -6240,7 +6231,6 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp ensure_cancellation_instruction_version(:current, _), do: :ok
   defp ensure_cancellation_instruction_version(version, version), do: :ok
 
   defp ensure_cancellation_instruction_version(_, _),

@@ -115,16 +115,16 @@ defmodule Store.Subscriptions.StoredPaymentMethodRevocationTest do
         provider_billing_ref: method.provider_payment_method_ref
       })
 
-    assert {:ok, _} =
+    assert {:ok, scheduled} =
              SubscriptionsFacade.cancel_subscription_for_user(user, subscription.id, :period_end)
 
     assert {:ok, _} = mark_revoked!(method)
 
     assert {:ok, _} =
-             SubscriptionsFacade.cancel_subscription_for_user(
+             SubscriptionsFacade.rescind_cancellation_for_user(
                user,
                subscription.id,
-               :rescind_period_end
+               scheduled.aggregate_version
              )
 
     StripeAPIStub.stub_unexpected!("revoked method cannot be submitted")
