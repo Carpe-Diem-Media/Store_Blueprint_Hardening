@@ -2325,6 +2325,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         context[:fixed_term] ->
           %{term_mode: :fixed_end_at, term_end_at: DateTime.add(DateTime.utc_now(), 3 * 86_400)}
 
+        context[:daily_fixed_anchor] ->
+          %{interval_unit: :day, anchor_mode: :fixed_day_of_month, anchor_day_of_month: 31}
+
         context[:replacement_renewal] ->
           %{interval_unit: :day}
 
@@ -2371,6 +2374,27 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       admin = reservation_staff!(:admin)
       path = "/admin/late-checkouts?order_ref=#{fetch_order!(ctx.checkout.order_id).order_ref}"
       %{admin: admin, path: path, session: queue_session(admin)}
+    end
+
+    @tag :staff_consent
+    @tag :daily_fixed_anchor
+    test "daily consent follows the agreed start even with a fixed calendar day", ctx do
+      revision = Repo.get_by!(PlanRevision, subscription_plan_id: ctx.plan.id)
+
+      assert %{interval_unit: :day, anchor_mode: :fixed_day_of_month, anchor_day_of_month: 31} =
+               revision
+
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      {:ok, view, _} = live(recycle(verified), ctx.path)
+      view |> element(@prepare) |> render_click()
+      assert has_element?(view, @consent_form, "every day")
+      refute has_element?(view, @consent_form, "Billing falls on day 31")
+      refute has_element?(view, @consent_form, "shorter month")
+      assert has_element?(view, @consent_form, "Billing follows the agreed start.")
     end
 
     @tag :staff_consent

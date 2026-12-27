@@ -423,10 +423,10 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
   defp term({"fixed_cycles", cycles, _}), do: "Fixed term of #{cycles} billing cycles"
   defp term({"fixed_end_at", _, stop}), do: "Ends #{utc(stop)}"
 
-  defp anchor({"start_anniversary", _}), do: "Billing follows the agreed start."
-
-  defp anchor({"fixed_day_of_month", day}),
+  defp anchor(unit, {"fixed_day_of_month", day}) when unit in [:month, :year],
     do: "Billing falls on day #{day} or the last day of a shorter month."
+
+  defp anchor(_, _), do: "Billing follows the agreed start."
 
   defp utc(time), do: Calendar.strftime(time, "%Y-%m-%d %H:%M:%S.%f UTC")
   defp cadence(1, unit), do: "every #{unit}"
@@ -467,7 +467,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
               line.input.currency
             )} per unit <strong>{cadence(line.input.interval_count, line.input.interval_unit)}</strong>. {term(
               line.term
-            )}. {anchor(line.anchor)} Billing timezone {line.input.billing_timezone}.
+            )}. {anchor(line.input.interval_unit, line.anchor)} Billing timezone {line.input.billing_timezone}.
           </p>
           <p :if={line.current_start} class="text-amber-200">
             Current agreement starts {utc(line.current_start)}.
