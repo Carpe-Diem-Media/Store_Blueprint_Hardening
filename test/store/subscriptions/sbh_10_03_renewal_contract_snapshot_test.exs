@@ -705,7 +705,15 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
   end
 
   test "a compatibility-unbound attempt fails closed and stays unbound" do
-    %{subscription: subscription, revision: revision, now: now} =
+    assert_unbound_rescission!(:pending)
+  end
+
+  test "rescinding a legacy failed attempt cannot authorize a collection" do
+    assert_unbound_rescission!(:failed)
+  end
+
+  defp assert_unbound_rescission!(status) do
+    %{subscription: subscription, revision: revision, customer: customer, now: now} =
       create_due_live_fixture!("sbh_10_03_compat")
 
     orders_before = Store.Repo.aggregate(Order, :count, :id)
@@ -723,7 +731,8 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
           period_start_at: subscription.current_period_end_at,
           period_end_at: next_period.current_period_end_at,
           renewal_key: renewal_key,
-          status: :pending
+          status: status,
+          failure_code: if(status == :failed, do: "PAYMENT_METHOD_REQUIRED")
         },
         context: %{system?: true}
       )
@@ -732,6 +741,36 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
         authorize?: false,
         context: %{system?: true}
       )
+
+    if status == :failed do
+      subscription
+      |> Ash.Changeset.for_update(
+        :mark_past_due_transition,
+        %{
+          billing_status_reason: "PAYMENT_METHOD_REQUIRED",
+          failed_payment_boundary_at: DateTime.add(now, 86_400, :second)
+        },
+        context: %{system?: true}
+      )
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+    end
+
+    assert {:ok, scheduled} =
+             Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
+
+    assert scheduled.cancel_after_renewal_attempt_id == legacy_attempt.id
+
+    assert {:ok, rescinded} =
+             Facade.rescind_cancellation_for_user(
+               customer,
+               subscription.id,
+               scheduled.aggregate_version
+             )
+
+    refute rescinded.cancel_at_period_end
+    target = fetch_contract_change!(rescinded.current_contract_change_id)
+    assert target.target_plan_revision_id == revision.id
+    assert target.effective_at == subscription.next_renewal_at
 
     StripeAPIStub.stub_unexpected!("compatibility attempt must fail before provider work")
 

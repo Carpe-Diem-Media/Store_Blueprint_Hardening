@@ -1,5 +1,6 @@
 defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
   use Store.DataCase, async: false
+  use Oban.Testing, repo: Store.DirectRepo
 
   import Ash.Expr
   require Ash.Query
@@ -17,6 +18,7 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
 
   alias Store.Subscriptions.{
     AccessEffect,
+    CancellationEvent,
     PlanRevision,
     RenewalAttempt,
     RenewalCollectionAttempt,
@@ -26,8 +28,10 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
 
   alias Store.SubscriptionsFixtures
   alias Store.Support.Errors.Error
+  alias Store.TestFixtures
   alias Store.TestSupport.ReachedRenewalFixtures
   alias Store.TestSupport.StripeAPIStub
+  alias Store.Workers.ProcessSubscriptionRenewalWorker
 
   setup context do
     StripeAPIStub.setup_default(context)
@@ -316,9 +320,30 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
   test "cancellation and rescission create a new unchanged instruction without resurrection" do
     customer = SubscriptionsFixtures.create_customer!("sbh_10_06_rescind")
     %{variant: variant} = SubscriptionsFixtures.create_subscription_sellable!()
-    live_plan = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 1_800})
-    plan_a = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 2_800})
-    plan_b = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 3_800})
+
+    live_plan =
+      SubscriptionsFixtures.create_subscription_plan!(%{
+        interval_unit: :month,
+        interval_count: 1,
+        amount_minor: 3_800,
+        entitlement_scope_key: "membership:higher"
+      })
+
+    plan_a =
+      SubscriptionsFixtures.create_subscription_plan!(%{
+        interval_unit: :month,
+        interval_count: 1,
+        amount_minor: 1_800,
+        entitlement_scope_key: "membership:lower"
+      })
+
+    plan_b =
+      SubscriptionsFixtures.create_subscription_plan!(%{
+        interval_unit: :year,
+        interval_count: 1,
+        amount_minor: 18_000,
+        entitlement_scope_key: "membership:lower"
+      })
 
     for plan <- [live_plan, plan_a, plan_b] do
       SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
@@ -329,9 +354,10 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
         quantity: 2
       })
 
-    SubscriptionsFixtures.create_plan_revision!(plan_a)
-    SubscriptionsFixtures.create_plan_revision!(plan_b)
+    revision_a = SubscriptionsFixtures.create_plan_revision!(plan_a)
+    revision_b = SubscriptionsFixtures.create_plan_revision!(plan_b)
 
+    assert revision_a.entitlement_scope_key == revision_b.entitlement_scope_key
     assert {:ok, after_a} = queue_plan_change(customer, subscription, plan_a)
     contract_a = fetch_contract_change!(Map.get(after_a, :current_contract_change_id))
 
@@ -339,6 +365,11 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
              queue_plan_change(customer, fetch_subscription!(subscription.id), plan_b)
 
     contract_b = fetch_contract_change!(Map.get(after_b, :current_contract_change_id))
+    assert contract_a.target_plan_revision_id == revision_a.id
+    assert contract_b.target_plan_revision_id == revision_b.id
+    assert contract_a.effective_at == contract_b.effective_at
+    assert contract_b.predecessor_contract_change_id == contract_a.id
+    assert contract_b.ordering_version > contract_a.ordering_version
 
     assert {:ok, canceled} =
              Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
@@ -371,6 +402,26 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
     assert Map.get(contract_c, :target_currency) == subscription.renewal_currency
     assert Map.get(contract_c, :predecessor_contract_change_id) == contract_b.id
     assert Map.get(contract_c, :supersedes_contract_change_id) == nil
+    assert contract_c.effective_at == contract_b.effective_at
+    assert contract_c.ordering_version > contract_b.ordering_version
+    subscription_id = subscription.id
+
+    assert [scheduled, rescission] =
+             CancellationEvent
+             |> Ash.Query.filter(expr(subscription_id == ^subscription_id))
+             |> Ash.Query.sort(aggregate_version: :asc)
+             |> Ash.read!(
+               domain: Store.Subscriptions,
+               authorize?: false,
+               context: %{system?: true}
+             )
+
+    assert scheduled.event == "scheduled"
+    assert scheduled.aggregate_version == canceled.aggregate_version
+    assert scheduled.aggregate_version > contract_b.ordering_version
+    assert rescission.event == "rescinded"
+    assert rescission.aggregate_version == contract_c.ordering_version
+    assert rescission.aggregate_version > scheduled.aggregate_version
     refute rescinded.cancel_at_period_end
     assert Map.get(fetch_contract_change!(contract_a.id), :status) == :superseded
     assert Map.get(fetch_contract_change!(contract_b.id), :status) == :canceled
@@ -549,6 +600,120 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
     assert after_subscription.subscription_plan_id == current_plan.id
     assert Map.get(after_subscription, :current_contract_change_id) != nil
     assert fetch_attempt!(attempt.id).status == :processing
+  end
+
+  test "rescission after binding retains the charged contract for the next boundary" do
+    assert_bound_rescission!(:current)
+  end
+
+  test "a pre-history cancellation after binding permits paid reconciliation after rescission" do
+    assert_bound_rescission!(:legacy)
+  end
+
+  defp assert_bound_rescission!(history) do
+    customer = SubscriptionsFixtures.create_customer!("sbh_10_06_bound_rescission")
+    %{variant: variant} = SubscriptionsFixtures.create_subscription_sellable!()
+
+    live_plan =
+      SubscriptionsFixtures.create_subscription_plan!(%{
+        interval_unit: :day,
+        interval_count: 1,
+        amount_minor: 1_100
+      })
+
+    charged_plan = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 2_200})
+    later_plan = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 3_300})
+
+    for plan <- [live_plan, charged_plan, later_plan] do
+      SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+    end
+
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    %{subscription: subscription} =
+      SubscriptionsFixtures.create_subscription_fixture!(customer.id, variant, live_plan, %{
+        provider_billing_ref: "pm_sbh_10_06_bound_rescission",
+        started_at: DateTime.add(now, -86_410, :second),
+        next_renewal_at: DateTime.add(now, -10, :second)
+      })
+
+    charged_revision = SubscriptionsFixtures.create_plan_revision!(charged_plan)
+    SubscriptionsFixtures.create_plan_revision!(later_plan)
+    assert {:ok, _} = queue_plan_change(customer, subscription, charged_plan)
+    reached = ReachedRenewalFixtures.prepare_reached!(subscription.id, now)
+    attempt = reached.attempt
+    assert attempt.plan_revision_id == charged_revision.id
+
+    assert {:ok, later} =
+             queue_plan_change(customer, fetch_subscription!(subscription.id), later_plan)
+
+    later_id = later.current_contract_change_id
+
+    expected_version =
+      case history do
+        :current ->
+          assert {:ok, canceled} =
+                   Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
+
+          assert canceled.cancel_after_renewal_attempt_id == attempt.id
+          canceled.aggregate_version
+
+        :legacy ->
+          # Reproduce a schedule committed before cancellation events existed.
+          Store.Repo.query!(
+            "UPDATE contract_changes SET status = 'canceled' WHERE id = $1",
+            [Ecto.UUID.dump!(later_id)]
+          )
+
+          Store.Repo.query!(
+            """
+            UPDATE subscriptions SET cancel_at_period_end = true, cancel_after_renewal_attempt_id = $1,
+              current_contract_change_id = NULL, pending_subscription_plan_id = NULL,
+              pending_variant_id = NULL, pending_renewal_amount_minor = NULL,
+              pending_renewal_currency = NULL, change_effective_at = NULL,
+              aggregate_version = aggregate_version + 1 WHERE id = $2
+            """,
+            [Ecto.UUID.dump!(attempt.id), Ecto.UUID.dump!(subscription.id)]
+          )
+
+          0
+      end
+
+    assert {:ok, ^expected_version} =
+             Facade.cancellation_instruction_version_for_user(customer, subscription.id)
+
+    assert {:ok, rescinded} =
+             Facade.rescind_cancellation_for_user(customer, subscription.id, expected_version)
+
+    target = fetch_contract_change!(rescinded.current_contract_change_id)
+    assert target.target_plan_revision_id == attempt.plan_revision_id
+    assert target.target_variant_id == attempt.variant_id
+    assert target.target_quantity == attempt.quantity
+    assert target.target_amount_minor == attempt.amount_minor
+    assert target.target_currency == attempt.currency
+    assert target.effective_at == attempt.period_end_at
+    assert target.predecessor_contract_change_id == later_id
+    assert fetch_contract_change!(later_id).status == :canceled
+
+    mark_collection_successful!(reached)
+
+    assert {:ok, :reconciled} =
+             Facade.reconcile_paid_subscription_renewal_for_system(
+               attempt.order_id,
+               exact_reconciliation_opts!(attempt)
+             )
+
+    applied = fetch_subscription!(subscription.id)
+    assert applied.current_plan_revision_id == attempt.plan_revision_id
+    assert applied.current_contract_change_id == target.id
+    assert applied.pending_subscription_plan_id == nil
+    assert applied.pending_variant_id == nil
+
+    assert {:ok, :noop} =
+             Facade.reconcile_paid_subscription_renewal_for_system(
+               attempt.order_id,
+               exact_reconciliation_opts!(attempt)
+             )
   end
 
   test "a bound ContractChange renewal applies its exact charged AccessEffect target" do
@@ -869,6 +1034,114 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
 
     assert queued_contract.supersedes_contract_change_id == superseded_contract.id
     assert length(list_contract_changes(fixture.subscription_id)) == 2
+  end
+
+  test "overlapping owner and admin changes rebase around the queued renewal worker" do
+    customer = SubscriptionsFixtures.create_customer!("jc267_worker_owner")
+    admin = TestFixtures.register_user!(email: TestFixtures.unique_email("jc267_worker_admin"))
+    TestFixtures.assign_role!(admin, :admin)
+    %{variant: variant} = SubscriptionsFixtures.create_subscription_sellable!()
+
+    live_plan =
+      SubscriptionsFixtures.create_subscription_plan!(%{interval_unit: :day, interval_count: 1})
+
+    owner_plan = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 2_200})
+    admin_plan = SubscriptionsFixtures.create_subscription_plan!(%{amount_minor: 3_300})
+
+    for plan <- [live_plan, owner_plan, admin_plan],
+        do: SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    %{subscription: subscription} =
+      SubscriptionsFixtures.create_subscription_fixture!(customer.id, variant, live_plan, %{
+        provider_billing_ref: "pm_jc267_worker",
+        started_at: DateTime.add(now, -86_410, :second),
+        next_renewal_at: DateTime.add(now, -10, :second)
+      })
+
+    owner_revision = SubscriptionsFixtures.create_plan_revision!(owner_plan)
+    admin_revision = SubscriptionsFixtures.create_plan_revision!(admin_plan)
+    assert {:ok, jobs} = Facade.list_due_renewal_jobs_for_system(now: now, limit: 100)
+    job = Enum.find(jobs, &(&1.subscription_id == subscription.id))
+    assert job
+
+    assert {:ok, :inserted} =
+             ProcessSubscriptionRenewalWorker.enqueue(subscription.id, job.renewal_key)
+
+    assert [queued_job] =
+             all_enqueued(
+               worker: ProcessSubscriptionRenewalWorker,
+               args: %{subscription_id: subscription.id}
+             )
+
+    parent = self()
+    handler = "jc267-owner-#{System.unique_integer([:positive])}"
+    subscription_id = subscription.id
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:store, :subscriptions, :contract_change, :before_persist],
+        fn _, _, metadata, _ ->
+          if metadata.subscription_id == subscription_id and Process.get(:jc267_owner) do
+            count = Process.get(:jc267_count, 0) + 1
+            Process.put(:jc267_count, count)
+            send(parent, {:owner_attempt, count, self(), metadata.intent_kind})
+
+            if count == 1 do
+              receive do
+                :resume -> :ok
+              after
+                10_000 -> raise "owner barrier timeout"
+              end
+            end
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    owner =
+      Task.async(fn ->
+        Process.put(:jc267_owner, true)
+        queue_plan_change(customer, subscription, owner_plan)
+      end)
+
+    assert_receive {:owner_attempt, 1, owner_pid, :plan_change}, 10_000
+    admin_input = plan_change_input(subscription, admin_plan)
+
+    assert {:ok, admin_queued} =
+             Facade.queue_subscription_plan_change_for_admin(admin, subscription.id, admin_input)
+
+    bound_id = admin_queued.current_contract_change_id
+
+    Oban.drain_queue(queue: :subscriptions, with_scheduled: true)
+    assert Store.DirectRepo.get!(Oban.Job, queued_job.id).state == "cancelled"
+
+    attempt =
+      RenewalAttempt
+      |> Ash.Query.filter(expr(subscription_id == ^subscription_id))
+      |> Ash.read_one!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+
+    assert attempt.contract_change_id == bound_id
+    assert attempt.plan_revision_id == admin_revision.id
+    send(owner_pid, :resume)
+    assert_receive {:owner_attempt, 2, ^owner_pid, :plan_change}, 10_000
+    assert {:ok, owner_queued} = Task.await(owner, 10_000)
+    current = fetch_contract_change!(owner_queued.current_contract_change_id)
+    assert current.target_plan_revision_id == owner_revision.id
+    assert current.effective_at == attempt.period_end_at
+    assert current.predecessor_contract_change_id == bound_id
+    assert current.ordering_version > fetch_contract_change!(bound_id).ordering_version
+
+    assert {:ok, history} =
+             Task.async(fn -> {:ok, list_contract_changes(subscription_id)} end)
+             |> Task.await(10_000)
+
+    assert Enum.map(history, & &1.id) == [bound_id, current.id]
+    assert Enum.map(history, & &1.status) == [:bound_to_renewal, :queued]
   end
 
   test "PostgreSQL rejects competing current queued targets for one Subscription" do

@@ -6297,23 +6297,8 @@ defmodule Store.Subscriptions.Facade do
          {:ok, revision} <- fetch_plan_revision(subscription.current_plan_revision_id),
          :ok <- ensure_revision_belongs_to_plan(revision, subscription.subscription_plan_id),
          true <- not ReplacementStarts.fixed_end?(subscription, revision),
-         {:ok, effective_at} <- contract_change_effective_at(subscription) do
-      target = %{
-        instruction_kind: :renew_unchanged,
-        target_plan_revision_id: revision.id,
-        target_variant_id: subscription.variant_id,
-        target_quantity: subscription.quantity,
-        target_amount_minor: subscription.renewal_amount_minor,
-        target_currency: subscription.renewal_currency,
-        effective_at: effective_at
-      }
-
-      projection =
-        contract_change_projection(
-          subscription,
-          target,
-          subscription.subscription_plan_id
-        )
+         {:ok, target, target_plan_id} <- rescission_target(subscription, revision) do
+      projection = contract_change_projection(subscription, target, target_plan_id)
 
       persist_contract_change(
         subscription,
@@ -6332,6 +6317,72 @@ defmodule Store.Subscriptions.Facade do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp rescission_target(
+         %Subscription{cancel_after_renewal_attempt_id: nil} = subscription,
+         revision
+       ),
+       do: live_rescission_target(subscription, revision)
+
+  defp rescission_target(
+         %Subscription{cancel_after_renewal_attempt_id: id} = subscription,
+         revision
+       ) do
+    case current_bound_renewal_attempt(subscription) do
+      # An unpaid legacy attempt never committed a charged contract. Undoing
+      # its schedule cannot supply the binding required for dispatch.
+      {:ok,
+       %RenewalAttempt{
+         id: ^id,
+         status: status,
+         charged_contract_version: nil,
+         order_id: nil,
+         payment_intent_id: nil
+       }}
+      when status in [:pending, :failed] ->
+        live_rescission_target(subscription, revision)
+
+      {:ok, %RenewalAttempt{id: ^id} = attempt} ->
+        bound_rescission_target(attempt)
+
+      {:ok, _} ->
+        {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp live_rescission_target(subscription, revision) do
+    with {:ok, effective_at} <- contract_change_effective_at(subscription) do
+      {:ok,
+       %{
+         instruction_kind: :renew_unchanged,
+         target_plan_revision_id: revision.id,
+         target_variant_id: subscription.variant_id,
+         target_quantity: subscription.quantity,
+         target_amount_minor: subscription.renewal_amount_minor,
+         target_currency: subscription.renewal_currency,
+         effective_at: effective_at
+       }, subscription.subscription_plan_id}
+    end
+  end
+
+  defp bound_rescission_target(attempt) do
+    with :ok <- ensure_complete_bound_renewal_attempt(attempt),
+         {:ok, revision} <- fetch_plan_revision(attempt.plan_revision_id) do
+      {:ok,
+       %{
+         instruction_kind: :renew_unchanged,
+         target_plan_revision_id: attempt.plan_revision_id,
+         target_variant_id: attempt.variant_id,
+         target_quantity: attempt.quantity,
+         target_amount_minor: attempt.amount_minor,
+         target_currency: attempt.currency,
+         effective_at: attempt.period_end_at
+       }, revision.subscription_plan_id}
     end
   end
 
@@ -9227,8 +9278,10 @@ defmodule Store.Subscriptions.Facade do
   defp apply_first_reconciliation(subscription, contract_change, attempt, revision, target) do
     with :ok <- ensure_reconciliation_period_boundary(subscription, attempt),
          :ok <- ensure_reconciliation_no_future_target(subscription, contract_change, attempt),
-         {:ok, updated, subscription_notifications} <-
+         {:ok, renewed, subscription_notifications} <-
            update_reconciled_subscription(subscription, attempt, revision, target),
+         {:ok, updated, projection_notifications} <-
+           rebase_reconciled_projection(subscription, renewed),
          {:ok, change_notifications} <- apply_reconciliation_contract_change(contract_change),
          {:ok, outcome, terminal_subscription, terminal_notifications,
           scheduled_boundary_access_effect} <-
@@ -9250,7 +9303,8 @@ defmodule Store.Subscriptions.Facade do
         renewal_access_effect_id: effect_id,
         grant_writer_lane: grant_writer_lane,
         notifications:
-          subscription_notifications ++ change_notifications ++ terminal_notifications
+          subscription_notifications ++
+            projection_notifications ++ change_notifications ++ terminal_notifications
       }
     else
       {:error, reason} -> Repo.rollback(reason)
@@ -9647,7 +9701,8 @@ defmodule Store.Subscriptions.Facade do
            ensure_reconciliation_future_target_predecessor(
              target,
              bound_change,
-             subscription.id
+             subscription.id,
+             attempt.id
            ),
          {:ok, revision} <- fetch_plan_revision(target.target_plan_revision_id),
          true <- reconciliation_target_projection_matches?(subscription, target, revision) do
@@ -9661,7 +9716,8 @@ defmodule Store.Subscriptions.Facade do
   defp ensure_reconciliation_future_target_predecessor(
          %ContractChange{} = target,
          %ContractChange{} = bound_change,
-         subscription_id
+         subscription_id,
+         attempt_id
        ) do
     query =
       ContractChange
@@ -9680,7 +9736,8 @@ defmodule Store.Subscriptions.Facade do
           changes,
           bound_change,
           target,
-          subscription_id
+          subscription_id,
+          attempt_id
         )
 
       {:error, reason} ->
@@ -9691,7 +9748,8 @@ defmodule Store.Subscriptions.Facade do
   defp ensure_reconciliation_future_target_predecessor(
          %ContractChange{} = target,
          nil,
-         subscription_id
+         subscription_id,
+         _attempt_id
        ) do
     case latest_contract_change_before(subscription_id, target.ordering_version) do
       {:ok, nil} when is_nil(target.predecessor_contract_change_id) ->
@@ -9713,25 +9771,28 @@ defmodule Store.Subscriptions.Facade do
          [first | _] = changes,
          %ContractChange{} = bound_change,
          %ContractChange{} = target,
-         subscription_id
+         subscription_id,
+         attempt_id
        ) do
     last = List.last(changes)
 
     valid_lineage? =
       reconciliation_lineage_endpoints_match?(first, last, bound_change, target, subscription_id) and
-        reconciliation_lineage_links_match?(changes, subscription_id) and
-        reconciliation_lineage_statuses_valid?(changes)
+        reconciliation_lineage_links_match?(changes, subscription_id)
 
-    if valid_lineage?,
-      do: :ok,
-      else: {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
+    if valid_lineage? do
+      validate_lineage_statuses(changes, subscription_id, attempt_id)
+    else
+      {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
+    end
   end
 
   defp validate_reconciliation_contract_change_lineage(
          _changes,
          %ContractChange{},
          %ContractChange{},
-         _subscription_id
+         _subscription_id,
+         _attempt_id
        ),
        do: {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
 
@@ -9755,14 +9816,64 @@ defmodule Store.Subscriptions.Facade do
       end)
   end
 
-  defp reconciliation_lineage_statuses_valid?(changes) do
-    last_index = length(changes) - 1
+  defp validate_lineage_statuses(changes, subscription_id, attempt_id) do
+    # The endpoints are already checked. Only a documented rescission may
+    # follow a canceled intermediate target in this renewal's history.
+    pairs = changes |> Enum.drop(1) |> Enum.chunk_every(2, 1, :discard)
 
-    Enum.all?(Enum.with_index(changes), fn
-      {_change, 0} -> true
-      {change, ^last_index} -> change.status == :queued
-      {change, _index} -> change.status == :superseded
-    end)
+    with {:ok, schedules} <- rescinded_schedules(pairs, subscription_id, attempt_id) do
+      if Enum.all?(pairs, &valid_lineage_step?(&1, schedules)),
+        do: :ok,
+        else: {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
+    end
+  end
+
+  defp valid_lineage_step?([%{status: :superseded}, _], _), do: true
+
+  defp valid_lineage_step?(
+         [%{status: :canceled} = previous, %{instruction_kind: :renew_unchanged} = current],
+         schedules
+       ) do
+    case Map.fetch(schedules, current.ordering_version) do
+      {:ok, :legacy} -> true
+      {:ok, version} -> version > previous.ordering_version
+      :error -> false
+    end
+  end
+
+  defp valid_lineage_step?(_, _), do: false
+
+  defp rescinded_schedules(pairs, subscription_id, attempt_id) do
+    if Enum.any?(pairs, fn [previous, _] -> previous.status == :canceled end) do
+      query =
+        CancellationEvent
+        |> Ash.Query.filter(
+          expr(subscription_id == ^subscription_id and renewal_attempt_id == ^attempt_id)
+        )
+        |> Ash.Query.sort(aggregate_version: :asc)
+
+      case Ash.read(query, domain: Subscriptions, authorize?: false, context: %{system?: true}) do
+        {:ok, events} -> {:ok, schedule_versions_by_rescission(events)}
+        {:error, reason} -> {:error, Normalize.normalize(reason)}
+      end
+    else
+      {:ok, %{}}
+    end
+  end
+
+  defp schedule_versions_by_rescission(events) do
+    # A version-zero schedule predates event history. Its first recorded
+    # rescission still identifies the exact attempt and successor version.
+    legacy =
+      case events do
+        [%{event: "rescinded"} = first | _] -> %{first.aggregate_version => :legacy}
+        _ -> %{}
+      end
+
+    for [%{event: "scheduled"} = schedule, %{event: "rescinded"} = rescission] <-
+          Enum.chunk_every(events, 2, 1, :discard),
+        into: legacy,
+        do: {rescission.aggregate_version, schedule.aggregate_version}
   end
 
   defp latest_contract_change_before(subscription_id, ordering_version) do
@@ -9867,6 +9978,35 @@ defmodule Store.Subscriptions.Facade do
       {:ok, updated, notifications} -> {:ok, updated, notifications}
       {:ok, updated} -> {:ok, updated, []}
       {:error, reason} -> {:error, Normalize.normalize(reason)}
+    end
+  end
+
+  defp rebase_reconciled_projection(%Subscription{current_contract_change_id: nil}, renewed),
+    do: {:ok, renewed, []}
+
+  defp rebase_reconciled_projection(previous, renewed) do
+    plan_id = previous.pending_subscription_plan_id || previous.subscription_plan_id
+    variant_id = previous.pending_variant_id || previous.variant_id
+
+    attrs = %{
+      pending_subscription_plan_id:
+        if(plan_id == renewed.subscription_plan_id, do: nil, else: plan_id),
+      pending_variant_id: if(variant_id == renewed.variant_id, do: nil, else: variant_id)
+    }
+
+    if attrs.pending_subscription_plan_id == renewed.pending_subscription_plan_id and
+         attrs.pending_variant_id == renewed.pending_variant_id do
+      {:ok, renewed, []}
+    else
+      renewed
+      |> Ash.Changeset.for_update(:queue_change, attrs, context: %{system?: true})
+      |> Ash.update(
+        domain: Subscriptions,
+        authorize?: false,
+        context: %{system?: true},
+        return_notifications?: true
+      )
+      |> normalize_subscription_update_with_notifications(renewed)
     end
   end
 

@@ -1534,6 +1534,10 @@ defmodule Store.Subscriptions.Sbh1005ChargedContractReconciliationTest do
     assert_corrupted_n_plus_one_lineage_fails!(:intermediate_lifecycle)
   end
 
+  test "a canceled predecessor needs matching schedule and rescission evidence" do
+    assert_corrupted_n_plus_one_lineage_fails!(:missing_cancellation_events)
+  end
+
   test "paid renewal reconciliation rejects a wrong N+1 target boundary" do
     assert_corrupted_n_plus_one_lineage_fails!(:wrong_boundary)
   end
@@ -1955,6 +1959,19 @@ defmodule Store.Subscriptions.Sbh1005ChargedContractReconciliationTest do
     ])
   end
 
+  defp corrupt_n_plus_one_lineage!(:missing_cancellation_events, _fixture, y, z) do
+    Store.Repo.query!("UPDATE contract_changes SET status = 'canceled' WHERE id = $1", [
+      Ecto.UUID.dump!(y.id)
+    ])
+
+    Store.Repo.query!(
+      "UPDATE contract_changes SET instruction_kind = 'renew_unchanged' WHERE id = $1",
+      [
+        Ecto.UUID.dump!(z.id)
+      ]
+    )
+  end
+
   defp corrupt_n_plus_one_lineage!(:wrong_boundary, fixture, _y, z) do
     Store.Repo.query!("UPDATE contract_changes SET effective_at = $1 WHERE id = $2", [
       fixture.attempt.period_start_at,
@@ -1981,8 +1998,14 @@ defmodule Store.Subscriptions.Sbh1005ChargedContractReconciliationTest do
     assert before_subscription.current_contract_change_id == z.id
     assert before_x.status == :bound_to_renewal
 
-    assert before_y.status ==
-             if(corruption == :intermediate_lifecycle, do: :applied, else: :superseded)
+    expected_status =
+      case corruption do
+        :intermediate_lifecycle -> :applied
+        :missing_cancellation_events -> :canceled
+        _ -> :superseded
+      end
+
+    assert before_y.status == expected_status
 
     assert before_z.status == :queued
 
