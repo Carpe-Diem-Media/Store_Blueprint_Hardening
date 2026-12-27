@@ -8,6 +8,11 @@ on:
     paths:
       - .github/workflows/model-b-role-security.yml
       - scripts/ci/model_b*.py
+      - scripts/ci/model_b_writer_build.sh
+      - lib/store/release.ex
+      - rel/membership_writer/**
+      - mix.exs
+      - mix.lock
       - scripts/ci/model_b*.exs
       - lib/store/orders/**
       - priv/resource_snapshots/**
@@ -21,7 +26,7 @@ jobs:
   role_security:
     name: model_b_role_security
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:18
@@ -85,3 +90,7 @@ jobs:
           PGPASSWORD: postgres
           MODEL_B_CI_DISPOSABLE: "true"
         run: python3 scripts/ci/model_b_role_security.py
+      - name: Verify protected operator launch in disposable containers
+        run: |
+          mix local.hex 2.6.0 --force
+          python3 scripts/ci/model_b_writer_fixture.py
