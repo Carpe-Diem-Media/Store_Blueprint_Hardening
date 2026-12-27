@@ -3333,8 +3333,11 @@ defmodule Store.Subscriptions.Facade do
         else: period.current_period_end_at
 
     if DateTime.compare(DateTime.utc_now(), period_end) == :lt do
-      # An allocation funds only this period. It cannot authorize ordinary collection.
-      funded = %{period | current_period_end_at: period_end, next_renewal_at: nil}
+      next_renewal_at =
+        if revision.term_mode == :until_canceled and ReplacementStarts.renewals_enabled?(),
+          do: period_end
+
+      funded = %{period | current_period_end_at: period_end, next_renewal_at: next_renewal_at}
 
       funded =
         if revision.term_mode == :fixed_end_at and period_end == revision.term_end_at,
@@ -3570,6 +3573,7 @@ defmodule Store.Subscriptions.Facade do
 
     case Ash.read(query, domain: Subscriptions, authorize?: false, context: %{system?: true}) do
       {:ok, due_subscriptions} ->
+        due_subscriptions = ReplacementStarts.eligible_renewals(due_subscriptions, false)
         result = count_due_renewal_results(due_subscriptions, now)
         emit_subscription_tick_telemetry(started_at, length(due_subscriptions), result)
 
@@ -3895,7 +3899,8 @@ defmodule Store.Subscriptions.Facade do
   defp read_due_renewal_job_page(query, now) do
     with {:ok, due_subscriptions} <-
            Ash.read(query, domain: Subscriptions, authorize?: false, context: %{system?: true}),
-         {:ok, jobs} <- build_due_renewal_jobs(due_subscriptions, now) do
+         eligible = ReplacementStarts.eligible_renewals(due_subscriptions, true),
+         {:ok, jobs} <- build_due_renewal_jobs(eligible, now) do
       {:ok,
        %{
          jobs: Enum.reverse(jobs),
@@ -4003,8 +4008,11 @@ defmodule Store.Subscriptions.Facade do
   end
 
   defp process_loaded_subscription_renewal(subscription, renewal_key, now, worker?) do
-    case ensure_subscription_due(subscription, now) do
-      :ok -> process_due_subscription_at_due(subscription, renewal_key, now, worker?)
+    with :ok <- ensure_subscription_due(subscription, now),
+         [_] <- ReplacementStarts.eligible_renewals([subscription], worker?) do
+      process_due_subscription_at_due(subscription, renewal_key, now, worker?)
+    else
+      [] -> {:ok, :noop}
       :not_due -> recover_reached_renewal_collection(subscription.id, now)
     end
   end

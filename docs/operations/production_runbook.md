@@ -322,8 +322,12 @@ Subscription replacement remains internal to Test Mode. The minute worker claims
 
 - `period_elapsed` means the original paid window closed before activation. Escalate for an owner decision. Do not backdate access, change the start or collect a catch-up charge.
 - `evidence_unavailable` means the allocation, consent, terms or payment authority could not be verified. Escalate without selecting another card or clearing the marker.
-- If activation committed but access is missing, inspect ordinary access-effect recovery for the replacement line. Do not replay checkout. Access expires at the original period end. No renewal is scheduled for these subscriptions.
+- If activation committed but access is missing, inspect ordinary access-effect recovery for the replacement line. Do not replay checkout. Access expires at the funded boundary unless a verified renewal extends it.
 - For a fixed term ending at or before the funded boundary, verify the scheduled cancellation time and the existing cancellation worker. The tier becomes available once the subscription closes. Do not bypass a duplicate membership error while another checkout, scheduled line or open subscription holds that tier.
+
+Replacement billing defaults off. The DEV-only `STORE_PAYSTACK_SANDBOX_REPLACEMENT_RENEWALS=1` setting requires the existing Paystack sandbox checkout, subscription and renewal controls plus the enabled Test Mode adapter. Keep it off outside separately authorized qualification. No production dispatch or automatic backfill is available.
+
+For a newly activated until-canceled line, compare the first due date with the period end calculated from its agreed start and purchased billing zone. A line activated with the switch off or on a fixed term has no renewal date. Leave missing dates unset. Pausing the switch skips fresh submissions without clearing existing dates. For a committed claim, retain the original reference and let verification finish. Never resend a charge. If the target period has elapsed or the contract changed, escalate for review. Do not advance dates or collect missed periods manually.
 
 ## Paystack Test Mode renewal exceptions
 
