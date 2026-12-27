@@ -65,6 +65,7 @@ defmodule Store.Subscriptions.Facade do
     AccessEffectTargetOrder,
     AccessRepairDelivery,
     CompositionSnapshot,
+    CancellationEvent,
     ContractChange,
     MembershipAdmission,
     PaymentMethodAuthorityGate,
@@ -1112,11 +1113,7 @@ defmodule Store.Subscriptions.Facade do
           {:ok, Subscription.t() | nil} | {:error, Error.t() | term()}
   def get_subscription_for_user(actor, subscription_id)
       when is_map(actor) and is_binary(subscription_id) do
-    ash_query =
-      Subscription
-      |> Ash.Query.for_read(:get_for_user, %{id: subscription_id}, actor: actor)
-
-    case Ash.read_one(ash_query, domain: Subscriptions, actor: actor) do
+    case read_owned_subscription(actor, subscription_id) do
       {:ok, nil} ->
         {:ok, nil}
 
@@ -1139,6 +1136,12 @@ defmodule Store.Subscriptions.Facade do
 
   def get_subscription_for_user(_actor, _subscription_id) do
     {:error, Error.new("VALIDATION_ERROR", "actor and subscription_id are required")}
+  end
+
+  defp read_owned_subscription(actor, subscription_id) do
+    Subscription
+    |> Ash.Query.for_read(:get_for_user, %{id: subscription_id}, actor: actor)
+    |> Ash.read_one(domain: Subscriptions, actor: actor)
   end
 
   @spec list_subscriptions_for_admin(map(), AdminSubscriptionIndexQuery.t()) ::
@@ -2237,12 +2240,17 @@ defmodule Store.Subscriptions.Facade do
              subscription_action,
              attrs,
              actor
-           ) do
+           ),
+         {:ok, event_notifications} <-
+           maybe_record_rescission(subscription_action, subscription, updated_subscription) do
       {:ok,
        %{
          subscription: updated_subscription,
          notifications:
-           transition_notifications ++ contract_change_notifications ++ subscription_notifications
+           transition_notifications ++
+             contract_change_notifications ++
+             subscription_notifications ++
+             event_notifications
        }}
     else
       {:error, reason} -> Repo.rollback(reason)
@@ -3509,16 +3517,17 @@ defmodule Store.Subscriptions.Facade do
           {:ok, Subscription.t()} | {:error, Error.t() | term()}
   def cancel_subscription_for_user(actor, subscription_id, mode \\ :period_end)
 
+  def cancel_subscription_for_user(actor, subscription_id, :rescind_period_end)
+      when is_map(actor) and is_binary(subscription_id) do
+    rescind_for_owner(actor, subscription_id, :current)
+  end
+
   def cancel_subscription_for_user(actor, subscription_id, mode)
       when is_map(actor) and is_binary(subscription_id) and
-             mode in [:now, :period_end, :rescind_period_end] do
+             mode in [:now, :period_end] do
     with {:ok, %Subscription{} = subscription} <-
            get_subscription_for_user(actor, subscription_id),
-         {:ok, updated} <-
-           if(mode == :rescind_period_end,
-             do: run_rescind_cancellation_with_authorized_reload(subscription, actor),
-             else: run_cancel_with_authorized_retry(subscription, mode, actor, :user)
-           ) do
+         {:ok, updated} <- run_cancel_with_authorized_retry(subscription, mode, actor, :user) do
       {:ok, updated}
     else
       {:ok, nil} ->
@@ -3531,6 +3540,50 @@ defmodule Store.Subscriptions.Facade do
 
   def cancel_subscription_for_user(_actor, _subscription_id, _mode) do
     {:error, Error.new("VALIDATION_ERROR", "invalid cancel subscription request")}
+  end
+
+  @doc "Returns the identity of the cancellation instruction visible to its owner."
+  def cancellation_instruction_version_for_user(actor, subscription_id)
+      when is_map(actor) and is_binary(subscription_id) do
+    with {:ok, %Subscription{} = subscription} <-
+           read_owned_subscription(actor, subscription_id),
+         true <- subscription.cancel_at_period_end do
+      cancellation_instruction_version(subscription)
+    else
+      {:ok, nil} ->
+        {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
+
+      false ->
+        {:error,
+         Error.new("VALIDATION_ERROR", "only a current scheduled cancellation can be rescinded")}
+
+      {:error, reason} ->
+        {:error, Normalize.normalize(reason)}
+    end
+  end
+
+  def cancellation_instruction_version_for_user(_, _),
+    do: {:error, Error.new("VALIDATION_ERROR", "invalid cancellation instruction request")}
+
+  @doc "Rescinds only the cancellation instruction identified by the owner."
+  def rescind_cancellation_for_user(actor, subscription_id, expected_version)
+      when is_map(actor) and is_binary(subscription_id) and is_integer(expected_version) and
+             expected_version >= 0 do
+    rescind_for_owner(actor, subscription_id, expected_version)
+  end
+
+  def rescind_cancellation_for_user(_, _, _),
+    do: {:error, Error.new("VALIDATION_ERROR", "invalid rescission request")}
+
+  defp rescind_for_owner(actor, subscription_id, expected_version) do
+    with {:ok, %Subscription{} = subscription} <- read_owned_subscription(actor, subscription_id),
+         {:ok, version} <- cancellation_instruction_version(subscription),
+         :ok <- ensure_cancellation_instruction_version(expected_version, version) do
+      rescind_with_authorized_reload(subscription, actor, version)
+    else
+      {:ok, nil} -> {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
+      {:error, reason} -> {:error, Normalize.normalize(reason)}
+    end
   end
 
   @spec cancel_subscription_for_admin(map(), Ecto.UUID.t(), :now | :period_end) ::
@@ -5824,14 +5877,19 @@ defmodule Store.Subscriptions.Facade do
          {:ok, canceled, subscription_notifications} <-
            update_subscription_contract_change(subscription, action, attrs, actor),
          {:ok, cancellation_access} <-
-           maybe_establish_immediate_cancellation_access_effect(effective_mode, canceled) do
+           maybe_establish_immediate_cancellation_access_effect(effective_mode, canceled),
+         {:ok, event_notifications} <-
+           record_cancellation_transition(subscription, canceled, effective_mode) do
       {:ok,
        %{
          subscription: canceled,
          effective_mode: effective_mode,
          cancellation_access: cancellation_access,
          notifications:
-           attempt_notifications ++ transition_notifications ++ subscription_notifications,
+           attempt_notifications ++
+             transition_notifications ++
+             subscription_notifications ++
+             event_notifications,
          inventory_variant_ids:
            (Enum.map(released_inventory.reservations, & &1.variant_id) ++
               released_inventory.collection_variant_ids)
@@ -6153,6 +6211,88 @@ defmodule Store.Subscriptions.Facade do
   defp normalize_attempt_update_with_notifications({:error, reason}),
     do: {:error, Normalize.normalize(reason)}
 
+  # The latest schedule at or before the observed aggregate version identifies the
+  # instruction even when unrelated updates advance the subscription. Zero means
+  # a schedule that predates this history, without inventing a past event.
+  defp cancellation_instruction_version(%Subscription{} = subscription) do
+    subscription_id = subscription.id
+    version = subscription.aggregate_version
+
+    CancellationEvent
+    |> Ash.Query.filter(
+      expr(
+        subscription_id == ^subscription_id and event == "scheduled" and
+          aggregate_version <= ^version
+      )
+    )
+    |> Ash.Query.sort(aggregate_version: :desc)
+    |> Ash.Query.limit(1)
+    |> Ash.read(domain: Subscriptions, authorize?: false, context: %{system?: true})
+    |> case do
+      {:ok, [%CancellationEvent{aggregate_version: instruction_version}]} ->
+        {:ok, instruction_version}
+
+      {:ok, []} ->
+        {:ok, 0}
+
+      {:error, reason} ->
+        {:error, Normalize.normalize(reason)}
+    end
+  end
+
+  defp ensure_cancellation_instruction_version(:current, _), do: :ok
+  defp ensure_cancellation_instruction_version(version, version), do: :ok
+
+  defp ensure_cancellation_instruction_version(_, _),
+    do: {:error, Error.new("STALE_RECORD", "cancellation instruction has changed")}
+
+  defp record_cancellation_transition(previous, updated, :period_end) do
+    if previous.cancel_at_period_end,
+      do: {:ok, []},
+      else: record_cancellation_event(previous, updated, "scheduled")
+  end
+
+  defp record_cancellation_transition(
+         %Subscription{cancel_at_period_end: true} = previous,
+         updated,
+         :now
+       ),
+       do: record_cancellation_event(previous, updated, "terminated")
+
+  defp record_cancellation_transition(_, _, :now), do: {:ok, []}
+
+  defp maybe_record_rescission(:rescind_cancel_at_period_end_transition, previous, updated),
+    do: record_cancellation_event(previous, updated, "rescinded")
+
+  defp maybe_record_rescission(_, _, _), do: {:ok, []}
+
+  defp record_cancellation_event(previous, updated, event) do
+    target = if event == "scheduled", do: updated, else: previous
+
+    CancellationEvent
+    |> Ash.Changeset.for_create(
+      :record,
+      %{
+        subscription_id: updated.id,
+        renewal_attempt_id: target.cancel_after_renewal_attempt_id,
+        aggregate_version: updated.aggregate_version,
+        event: event,
+        boundary_at: target.cancel_at_period_end_at
+      },
+      context: %{system?: true}
+    )
+    |> Ash.create(
+      domain: Subscriptions,
+      authorize?: false,
+      context: %{system?: true},
+      return_notifications?: true
+    )
+    |> case do
+      {:ok, _, notifications} -> {:ok, notifications}
+      {:error, reason} -> {:error, Normalize.normalize(reason)}
+    end
+  end
+
   defp run_rescind_cancellation(%Subscription{} = subscription, actor) do
     with true <- subscription.cancel_at_period_end,
          true <- subscription.status in [:active, :past_due],
@@ -6198,7 +6338,7 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp run_rescind_cancellation_with_authorized_reload(%Subscription{} = subscription, actor) do
+  defp rescind_with_authorized_reload(%Subscription{} = subscription, actor, version) do
     case run_rescind_cancellation(subscription, actor) do
       {:error,
        %Error{
@@ -6206,9 +6346,12 @@ defmodule Store.Subscriptions.Facade do
          message:
            "subscription changed while the command was in progress; reload and re-evaluate it"
        }} ->
-        case get_subscription_for_user(actor, subscription.id) do
+        case read_owned_subscription(actor, subscription.id) do
           {:ok, %Subscription{} = fresh_subscription} ->
-            run_rescind_cancellation(fresh_subscription, actor)
+            with {:ok, fresh_version} <- cancellation_instruction_version(fresh_subscription),
+                 :ok <- ensure_cancellation_instruction_version(version, fresh_version) do
+              run_rescind_cancellation(fresh_subscription, actor)
+            end
 
           {:ok, nil} ->
             {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
@@ -9897,14 +10040,16 @@ defmodule Store.Subscriptions.Facade do
              contract_change_id: canceled.current_contract_change_id,
              plan_revision_id: canceled.current_plan_revision_id
            }),
-         {:ok, effect} <- establish_access_effect_for_system(input) do
+         {:ok, effect} <- establish_access_effect_for_system(input),
+         {:ok, event_notifications} <-
+           record_cancellation_event(subscription, canceled, "terminated") do
       access_handoff = %{
         access_effect: %{id: effect.id, disposition: effect.disposition},
         membership_access_ended_email?:
           membership_access_ended_email_eligible?(canceled.current_plan_revision_id)
       }
 
-      {:canceled, canceled, notifications, access_handoff}
+      {:canceled, canceled, notifications ++ event_notifications, access_handoff}
     else
       {:error, reason} -> Repo.rollback(Normalize.normalize(reason))
     end

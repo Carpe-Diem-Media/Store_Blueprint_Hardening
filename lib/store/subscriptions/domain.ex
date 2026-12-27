@@ -9,6 +9,7 @@ defmodule Store.Subscriptions do
     resource(Store.Subscriptions.SubscriptionPlan)
     resource(Store.Subscriptions.PlanRevision)
     resource(Store.Subscriptions.ContractChange)
+    resource(Store.Subscriptions.CancellationEvent)
     resource(Store.Subscriptions.VariantSubscriptionPlan)
     resource(Store.Subscriptions.StoredPaymentMethod)
     resource(Store.Subscriptions.Subscription)

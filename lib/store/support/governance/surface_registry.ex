@@ -170,6 +170,8 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:get_subscription_detail_for_user, 2},
         {:cancel_subscription_for_user, 2},
         {:cancel_subscription_for_user, 3},
+        {:cancellation_instruction_version_for_user, 2},
+        {:rescind_cancellation_for_user, 3},
         {:queue_subscription_plan_change_for_user, 3},
         {:queue_subscription_variant_change_for_user, 3},
         {:start_subscription_payment_method_update_for_user, 3},

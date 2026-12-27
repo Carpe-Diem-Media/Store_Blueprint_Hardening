@@ -151,6 +151,148 @@ defmodule Store.Subscriptions.Jc247CAcceptanceMatrixTest do
     assert_active_grant_unchanged!(grant)
   end
 
+  test "schedule history and pinned rescission distinguish replacement at the same boundary" do
+    fixture = create_cancel_fixture!("schedule_history", :active, :remove_immediately)
+    id = fixture.subscription_id
+    actor = fixture.customer
+
+    assert {:ok, first} = Facade.cancel_subscription_for_user(actor, id, :period_end)
+    assert {:ok, version_a} = Facade.cancellation_instruction_version_for_user(actor, id)
+    other = SubscriptionsFixtures.create_customer!("other_schedule_owner")
+    assert {:error, _} = Facade.cancellation_instruction_version_for_user(other, id)
+    assert {:error, _} = Facade.rescind_cancellation_for_user(other, id, version_a)
+    assert {:ok, _} = Facade.rescind_cancellation_for_user(actor, id, version_a)
+    assert {:error, _} = Facade.rescind_cancellation_for_user(actor, id, version_a)
+    assert {:ok, second} = Facade.cancel_subscription_for_user(actor, id, :period_end)
+    assert first.cancel_at_period_end_at == second.cancel_at_period_end_at
+    assert {:ok, version_b} = Facade.cancellation_instruction_version_for_user(actor, id)
+    refute version_a == version_b
+
+    assert {:error, %{code: "STALE_RECORD"}} =
+             Facade.rescind_cancellation_for_user(actor, id, version_a)
+
+    assert fetch_subscription!(id).cancel_at_period_end
+
+    {:ok, uuid} = Ecto.UUID.dump(id)
+
+    for statement <- [
+          "UPDATE subscription_cancellation_events SET event = 'terminated' WHERE subscription_id = $1",
+          "DELETE FROM subscription_cancellation_events WHERE subscription_id = $1"
+        ] do
+      assert {:error, %Postgrex.Error{postgres: %{code: :check_violation}}} =
+               Repo.query(statement, [uuid], mode: :savepoint)
+    end
+
+    assert %{rows: [["scheduled"], ["rescinded"], ["scheduled"]]} =
+             Repo.query!(
+               "SELECT event FROM subscription_cancellation_events WHERE subscription_id = $1 ORDER BY aggregate_version",
+               [uuid]
+             )
+  end
+
+  test "a pre-history pending cancellation can be rescinded without inventing its schedule" do
+    fixture = create_cancel_fixture!("legacy_schedule", :active, :remove_immediately)
+    id = Ecto.UUID.dump!(fixture.subscription_id)
+
+    Repo.query!(
+      "UPDATE subscriptions SET cancel_at_period_end = true, cancel_at_period_end_at = current_period_end_at WHERE id = $1",
+      [id]
+    )
+
+    assert {:ok, 0} =
+             Facade.cancellation_instruction_version_for_user(
+               fixture.customer,
+               fixture.subscription_id
+             )
+
+    assert {:ok, _} =
+             Facade.rescind_cancellation_for_user(fixture.customer, fixture.subscription_id, 0)
+
+    assert %{rows: [["rescinded"]]} =
+             Repo.query!(
+               "SELECT event FROM subscription_cancellation_events WHERE subscription_id = $1",
+               [id]
+             )
+  end
+
+  test "stale rescission cannot withdraw a replacement schedule with the same boundary" do
+    fixture = create_cancel_fixture!("stale_schedule", :active, :remove_immediately)
+    id = fixture.subscription_id
+    actor = fixture.customer
+    assert {:ok, first} = Facade.cancel_subscription_for_user(actor, id, :period_end)
+    owner = self()
+    handler = {__MODULE__, make_ref()}
+
+    task =
+      Task.async(fn ->
+        pid = self()
+
+        :ok =
+          :telemetry.attach(
+            handler,
+            [:store, :subscriptions, :contract_change, :before_persist],
+            fn _, _, metadata, _ ->
+              if self() == pid and metadata.subscription_id == id and
+                   metadata.intent_kind == :materialized do
+                send(owner, :rescission_paused)
+
+                receive do
+                  :resume_rescission -> :ok
+                after
+                  10_000 -> raise "rescission barrier timed out"
+                end
+              end
+            end,
+            nil
+          )
+
+        try do
+          Facade.cancel_subscription_for_user(actor, id, :rescind_period_end)
+        after
+          :telemetry.detach(handler)
+        end
+      end)
+
+    assert_receive :rescission_paused, 10_000
+    assert {:ok, _} = Facade.cancel_subscription_for_user(actor, id, :rescind_period_end)
+    assert {:ok, replacement} = Facade.cancel_subscription_for_user(actor, id, :period_end)
+    assert replacement.cancel_at_period_end_at == first.cancel_at_period_end_at
+    send(task.pid, :resume_rescission)
+    assert {:error, %{code: "STALE_RECORD"}} = Task.await(task, 10_000)
+    assert fetch_subscription!(id).cancel_at_period_end
+  end
+
+  test "terminal cancellation is recorded after its schedule" do
+    fixture = create_cancel_fixture!("terminal_history", :active, :remove_immediately)
+
+    assert {:ok, scheduled} =
+             Facade.cancel_subscription_for_user(
+               fixture.customer,
+               fixture.subscription_id,
+               :period_end
+             )
+
+    assert {:ok, %{canceled_count: 1}} =
+             Facade.run_due_scheduled_cancellations_for_system(
+               now: DateTime.add(scheduled.cancel_at_period_end_at, 1, :microsecond)
+             )
+
+    assert {:error, _} =
+             Facade.cancel_subscription_for_user(
+               fixture.customer,
+               fixture.subscription_id,
+               :rescind_period_end
+             )
+
+    {:ok, uuid} = Ecto.UUID.dump(fixture.subscription_id)
+
+    assert %{rows: [["scheduled"], ["terminated"]]} =
+             Repo.query!(
+               "SELECT event FROM subscription_cancellation_events WHERE subscription_id = $1 ORDER BY aggregate_version",
+               [uuid]
+             )
+  end
+
   test "funded non-membership suppresses email after mutable Plan changes to membership" do
     fixture =
       create_cancel_fixture!("immutable_email", :active, :remove_immediately,
