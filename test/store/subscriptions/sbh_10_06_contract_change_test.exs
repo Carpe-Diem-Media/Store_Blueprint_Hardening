@@ -603,6 +603,14 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
   end
 
   test "rescission after binding retains the charged contract for the next boundary" do
+    assert_bound_rescission!(:current)
+  end
+
+  test "a pre-history cancellation after binding permits paid reconciliation after rescission" do
+    assert_bound_rescission!(:legacy)
+  end
+
+  defp assert_bound_rescission!(history) do
     customer = SubscriptionsFixtures.create_customer!("sbh_10_06_bound_rescission")
     %{variant: variant} = SubscriptionsFixtures.create_subscription_sellable!()
 
@@ -641,17 +649,41 @@ defmodule Store.Subscriptions.Sbh1006ContractChangeTest do
 
     later_id = later.current_contract_change_id
 
-    assert {:ok, canceled} =
-             Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
+    expected_version =
+      case history do
+        :current ->
+          assert {:ok, canceled} =
+                   Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
 
-    assert canceled.cancel_after_renewal_attempt_id == attempt.id
+          assert canceled.cancel_after_renewal_attempt_id == attempt.id
+          canceled.aggregate_version
+
+        :legacy ->
+          # Reproduce a schedule committed before cancellation events existed.
+          Store.Repo.query!(
+            "UPDATE contract_changes SET status = 'canceled' WHERE id = $1",
+            [Ecto.UUID.dump!(later_id)]
+          )
+
+          Store.Repo.query!(
+            """
+            UPDATE subscriptions SET cancel_at_period_end = true, cancel_after_renewal_attempt_id = $1,
+              current_contract_change_id = NULL, pending_subscription_plan_id = NULL,
+              pending_variant_id = NULL, pending_renewal_amount_minor = NULL,
+              pending_renewal_currency = NULL, change_effective_at = NULL,
+              aggregate_version = aggregate_version + 1 WHERE id = $2
+            """,
+            [Ecto.UUID.dump!(attempt.id), Ecto.UUID.dump!(subscription.id)]
+          )
+
+          0
+      end
+
+    assert {:ok, ^expected_version} =
+             Facade.cancellation_instruction_version_for_user(customer, subscription.id)
 
     assert {:ok, rescinded} =
-             Facade.rescind_cancellation_for_user(
-               customer,
-               subscription.id,
-               canceled.aggregate_version
-             )
+             Facade.rescind_cancellation_for_user(customer, subscription.id, expected_version)
 
     target = fetch_contract_change!(rescinded.current_contract_change_id)
     assert target.target_plan_revision_id == attempt.plan_revision_id

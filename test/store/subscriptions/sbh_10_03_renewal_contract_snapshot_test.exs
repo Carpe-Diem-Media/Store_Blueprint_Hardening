@@ -705,7 +705,7 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
   end
 
   test "a compatibility-unbound attempt fails closed and stays unbound" do
-    %{subscription: subscription, revision: revision, now: now} =
+    %{subscription: subscription, revision: revision, customer: customer, now: now} =
       create_due_live_fixture!("sbh_10_03_compat")
 
     orders_before = Store.Repo.aggregate(Order, :count, :id)
@@ -732,6 +732,23 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
         authorize?: false,
         context: %{system?: true}
       )
+
+    assert {:ok, scheduled} =
+             Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
+
+    assert scheduled.cancel_after_renewal_attempt_id == legacy_attempt.id
+
+    assert {:ok, rescinded} =
+             Facade.rescind_cancellation_for_user(
+               customer,
+               subscription.id,
+               scheduled.aggregate_version
+             )
+
+    refute rescinded.cancel_at_period_end
+    target = fetch_contract_change!(rescinded.current_contract_change_id)
+    assert target.target_plan_revision_id == revision.id
+    assert target.effective_at == subscription.next_renewal_at
 
     StripeAPIStub.stub_unexpected!("compatibility attempt must fail before provider work")
 

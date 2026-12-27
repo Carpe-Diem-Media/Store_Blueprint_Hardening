@@ -6323,7 +6323,38 @@ defmodule Store.Subscriptions.Facade do
   defp rescission_target(
          %Subscription{cancel_after_renewal_attempt_id: nil} = subscription,
          revision
+       ),
+       do: live_rescission_target(subscription, revision)
+
+  defp rescission_target(
+         %Subscription{cancel_after_renewal_attempt_id: id} = subscription,
+         revision
        ) do
+    case current_bound_renewal_attempt(subscription) do
+      # An unpaid legacy attempt never committed a charged contract. Undoing
+      # its schedule cannot supply the binding required for dispatch.
+      {:ok,
+       %RenewalAttempt{
+         id: ^id,
+         status: :pending,
+         charged_contract_version: nil,
+         order_id: nil,
+         payment_intent_id: nil
+       }} ->
+        live_rescission_target(subscription, revision)
+
+      {:ok, %RenewalAttempt{id: ^id} = attempt} ->
+        bound_rescission_target(attempt)
+
+      {:ok, _} ->
+        {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp live_rescission_target(subscription, revision) do
     with {:ok, effective_at} <- contract_change_effective_at(subscription) do
       {:ok,
        %{
@@ -6338,10 +6369,8 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp rescission_target(%Subscription{} = subscription, _revision) do
-    with {:ok, %RenewalAttempt{} = attempt} <- current_bound_renewal_attempt(subscription),
-         true <- attempt.id == subscription.cancel_after_renewal_attempt_id,
-         :ok <- ensure_complete_bound_renewal_attempt(attempt),
+  defp bound_rescission_target(attempt) do
+    with :ok <- ensure_complete_bound_renewal_attempt(attempt),
          {:ok, revision} <- fetch_plan_revision(attempt.plan_revision_id) do
       {:ok,
        %{
@@ -6353,10 +6382,6 @@ defmodule Store.Subscriptions.Facade do
          target_currency: attempt.currency,
          effective_at: attempt.period_end_at
        }, revision.subscription_plan_id}
-    else
-      false -> {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
-      {:ok, nil} -> {:error, Error.new("VALIDATION_ERROR", @unresolved_contract_message)}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -9808,7 +9833,11 @@ defmodule Store.Subscriptions.Facade do
          [%{status: :canceled} = previous, %{instruction_kind: :renew_unchanged} = current],
          schedules
        ) do
-    Map.get(schedules, current.ordering_version, 0) > previous.ordering_version
+    case Map.fetch(schedules, current.ordering_version) do
+      {:ok, :legacy} -> true
+      {:ok, version} -> version > previous.ordering_version
+      :error -> false
+    end
   end
 
   defp valid_lineage_step?(_, _), do: false
@@ -9832,9 +9861,17 @@ defmodule Store.Subscriptions.Facade do
   end
 
   defp schedule_versions_by_rescission(events) do
+    # A version-zero schedule predates event history. Its first recorded
+    # rescission still identifies the exact attempt and successor version.
+    legacy =
+      case events do
+        [%{event: "rescinded"} = first | _] -> %{first.aggregate_version => :legacy}
+        _ -> %{}
+      end
+
     for [%{event: "scheduled"} = schedule, %{event: "rescinded"} = rescission] <-
           Enum.chunk_every(events, 2, 1, :discard),
-        into: %{},
+        into: legacy,
         do: {rescission.aggregate_version, schedule.aggregate_version}
   end
 
