@@ -131,6 +131,7 @@ defmodule Store.Orders.OrderLineComponentAllocationSet do
   policies do
     policy action_type(:read) do
       authorize_if(context_equals(:system?, true))
+      forbid_if(actor_absent())
       authorize_if({Store.Admin.Checks.HasRole, roles: [:super_admin, :admin, :support]})
       authorize_if(expr(order.user_id == ^actor(:id)))
     end

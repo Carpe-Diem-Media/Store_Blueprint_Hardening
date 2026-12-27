@@ -71,6 +71,18 @@ defmodule Store.Payments.LateSubscriptionBinding do
 
   @doc false
   def activation_method_locked(owner, charge, binding_id) do
+    with {:ok, auth} <- authorization_locked(owner, charge, binding_id),
+         :ok <- method_available(owner, auth),
+         true <- enabled?() do
+      {:ok, auth.provider_customer_ref,
+       PaystackCredential.method_ref(auth.provider_payment_method_ref)}
+    else
+      _ -> :unavailable
+    end
+  end
+
+  @doc false
+  def authorization_locked(owner, charge, binding_id) do
     with true <- Repo.in_transaction?() and enabled?(),
          [[snapshot, sealed]] <-
            Repo.query!(
@@ -84,11 +96,8 @@ defmodule Store.Payments.LateSubscriptionBinding do
              [binding_id, owner, charge.intent_id, charge.transaction]
            ).rows,
          {:ok, email} <- PaystackCredential.open_email(snapshot, owner, charge.intent_id),
-         {:ok, auth} <- resolve(%{user_id: owner}, charge, email, {binding_id, sealed}),
-         :ok <- method_available(owner, auth),
-         true <- enabled?() do
-      {:ok, auth.provider_customer_ref,
-       PaystackCredential.method_ref(auth.provider_payment_method_ref)}
+         {:ok, auth} <- resolve(%{user_id: owner}, charge, email, {binding_id, sealed}) do
+      {:ok, auth}
     else
       _ -> :unavailable
     end

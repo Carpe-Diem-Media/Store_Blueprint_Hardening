@@ -3,7 +3,7 @@ defmodule Store.Payments.PaystackPurchaseBinding do
   Freezes the payer before initialization and replaces the encrypted email with
   the verified authorization for the exact paid subscription purchase.
   """
-  alias Store.Payments.{PaymentIntent, PaystackCredential, Providers}
+  alias Store.Payments.{LateSubscriptionBinding, PaymentIntent, PaystackCredential, Providers}
   alias Store.Payments.Providers.Paystack
   alias Store.Repo
   alias Store.Support.Errors.Error
@@ -145,7 +145,7 @@ defmodule Store.Payments.PaystackPurchaseBinding do
   def for_renewal(subscription, %PaymentIntent{provider: :paystack} = intent) do
     source = Map.get(subscription, :paystack_purchase_intent_id)
 
-    with {:ok, authorization} <- renewal_authorization(subscription, source),
+    with {:ok, authorization} <- renewal_authorization(subscription, source, intent.id),
          true <- authorization.provider_customer_ref == intent.provider_customer_ref,
          true <-
            PaystackCredential.method_ref(authorization.provider_payment_method_ref) ==
@@ -156,11 +156,12 @@ defmodule Store.Payments.PaystackPurchaseBinding do
     end
   end
 
-  defp renewal_authorization(subscription, nil) do
+  defp renewal_authorization(subscription, nil, renewal_id) do
     case Repo.query!(
            """
            SELECT b.payment_intent_id::text, b.encrypted_authorization
            FROM payment_applications a
+           JOIN payment_intents i ON i.id=a.payment_intent_id AND i.order_id=a.order_id
            JOIN paystack_purchase_bindings b ON b.payment_intent_id=a.payment_intent_id
            WHERE a.order_id=$1::text::uuid AND b.user_id=$2::text::uuid
              AND a.application_key='paid_apply:order:' || a.order_id::text
@@ -171,12 +172,15 @@ defmodule Store.Payments.PaystackPurchaseBinding do
       %{rows: [[source_id, encrypted]]} ->
         PaystackCredential.open(encrypted, subscription.user_id, source_id)
 
+      %{rows: []} ->
+        replacement_authorization(subscription, renewal_id)
+
       _ ->
         :error
     end
   end
 
-  defp renewal_authorization(subscription, source) do
+  defp renewal_authorization(subscription, source, _renewal_id) do
     with true <- valid_id?(source),
          [row] <- eligible_purchases(subscription.user_id, source),
          {:ok, option, authorization} <-
@@ -185,6 +189,30 @@ defmodule Store.Payments.PaystackPurchaseBinding do
       {:ok, authorization}
     else
       _ -> :error
+    end
+  end
+
+  defp replacement_authorization(subscription, renewal_id) do
+    case Repo.query!(
+           """
+           SELECT k.paystack_purchase_intent_id::text,l.transaction_id,l.binding_id::text
+           FROM renewal_collection_attempts k
+           JOIN renewal_attempts r ON r.id=k.renewal_attempt_id AND r.subscription_id=$2::text::uuid
+           JOIN late_renewal_claims l ON l.collection_id=k.id
+           JOIN late_subscription_starts s ON s.id=l.start_id AND s.replacement_line_id=$3::text::uuid
+           WHERE k.payment_intent_id=$1::text::uuid
+           """,
+           [renewal_id, subscription.id, subscription.source_order_line_item_id]
+         ).rows do
+      [[intent, transaction, binding]] ->
+        LateSubscriptionBinding.authorization_locked(
+          subscription.user_id,
+          %{intent_id: intent, transaction: transaction},
+          binding
+        )
+
+      _ ->
+        :error
     end
   end
 
