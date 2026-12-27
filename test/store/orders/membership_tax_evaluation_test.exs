@@ -199,27 +199,16 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
     # Exercise the accepted read guard with complete, rollback-only fixtures.
     id = dump(UUIDv7.generate())
 
+    assert {:ok, frozen} = freeze(f.order.id, f.occurrence)
+
     sql!(
       """
       INSERT INTO order_line_component_allocation_sets
         (id,order_id,offer_revision_id,occurrence_key,target_fingerprint,allocation_fingerprint,
          pricing_fingerprint,allocation_rule_version,currency,tax_context)
-      VALUES ($1,$2,$3,$4,'target','allocation','pricing','v1','USD',(
-        SELECT jsonb_build_object(
-          'version','membership-tax-v1','tax_enabled',true,
-          'order_id',o.id,'occurrence_key',$4::uuid,'currency','USD',
-          'country','US','region',NULL,'as_of',o.tax_as_of,
-          'lines',jsonb_build_array(jsonb_build_object(
-            'line_id',l.id,'category',l.tax_category_snapshot,
-            'rate_id',l.tax_rate_id_snapshot,'rate_code',l.tax_rate_code_snapshot,
-            'rate_bps',l.tax_rate_bps_snapshot,'tax_minor',l.tax_minor,
-            'net_minor',l.net_line_total_minor,
-            'source',to_jsonb(r)-'inserted_at'-'updated_at')))
-          FROM public.orders o JOIN public.order_line_items l ON l.order_id=o.id
-          JOIN public.tax_rates r ON r.id=l.tax_rate_id_snapshot WHERE l.id=$5
-        ))
+      VALUES ($1,$2,$3,$4,'target','allocation','pricing','v1','USD',$5::jsonb)
       """,
-      [id, dump(f.order.id), dump(f.revision), dump(f.occurrence), dump(f.line_id)]
+      [id, dump(f.order.id), dump(f.revision), dump(f.occurrence), frozen]
     )
 
     assert {:ok, _} = evaluate(f.order.id, f.occurrence)
@@ -291,6 +280,86 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
 
     sql!("UPDATE orders SET currency_code='EUR' WHERE id=$1", [dump(f.order.id)])
     assert {:error, _} = evaluate(f.order.id, f.occurrence)
+  end
+
+  test "freezes multiple lines using database timestamp JSON and binary UUID order", f do
+    at = ~U[2026-01-01 00:00:00.123456Z]
+
+    sql!("UPDATE orders SET tax_as_of='2026-01-01T00:00:00.123456' WHERE id=$1", [
+      dump(f.order.id)
+    ])
+
+    rate =
+      rate!(%{
+        code: "POSITIVE_FREEZE",
+        country_code: "US",
+        product_tax_category: "REDUCED",
+        rate_basis_points: 1250,
+        starts_at: at,
+        ends_at: ~U[2026-01-02 00:00:00.654321Z]
+      })
+
+    second = insert_line!(f.order.id, f.revision, f.occurrence, 2, rate, 13)
+
+    assert {:ok, {:ok, frozen}} =
+             Repo.transaction(fn ->
+               sql!("SET LOCAL TIME ZONE 'Pacific/Auckland'", [])
+               MembershipTaxEvaluation.freeze_for_system(f.order.id, f.occurrence)
+             end)
+
+    assert frozen["as_of"] == "2026-01-01T00:00:00.123456"
+
+    assert Enum.map(frozen["lines"], & &1["line_id"]) ==
+             Enum.sort_by([f.line_id, second], &dump/1)
+
+    positive = Enum.find(frozen["lines"], &(&1["line_id"] == second))
+    assert positive["tax_minor"] == 13
+    assert positive["source"]["starts_at"] == frozen["as_of"]
+    assert positive["source"]["ends_at"] == "2026-01-02T00:00:00.654321"
+    zero = Enum.find(frozen["lines"], &(&1["line_id"] == f.line_id))
+    assert zero["tax_minor"] == 0
+    assert zero["source"]["starts_at"] == nil
+  end
+
+  test "freeze fails when a selected source changes after evaluation reads it", f do
+    handler = "membership-tax-change-#{System.unique_integer([:positive])}"
+    pid = self()
+
+    :telemetry.attach(
+      handler,
+      [:store, :repo, :query],
+      fn _, _, metadata, _ ->
+        if self() == pid and String.contains?(metadata.query, "tax_rates") and
+             String.starts_with?(String.trim_leading(metadata.query), "SELECT") do
+          :telemetry.detach(handler)
+
+          Repo.query!(
+            "UPDATE tax_rates SET shipping_taxable = NOT shipping_taxable WHERE id=$1",
+            [dump(f.rate.id)],
+            log: false
+          )
+
+          send(pid, :source_changed)
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    assert {:error, :invalid_membership_tax_evidence} = freeze(f.order.id, f.occurrence)
+    assert_received :source_changed
+  end
+
+  test "freeze rejects invalid occurrences", f do
+    assert {:error, _} = freeze(f.order.id, UUIDv7.generate())
+    assert {:error, _} = MembershipTaxEvaluation.freeze_for_system(f.order.id, f.occurrence)
+  end
+
+  defp freeze(order, occurrence) do
+    {:ok, result} =
+      Repo.transaction(fn -> MembershipTaxEvaluation.freeze_for_system(order, occurrence) end)
+
+    result
   end
 
   defp evaluate(order, occurrence) do

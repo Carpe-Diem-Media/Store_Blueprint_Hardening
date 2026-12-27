@@ -67,11 +67,26 @@ defmodule Store.MembershipTransactionProof do
           ]
         )
 
-      {:ok, %{lines: [%{line_id: ^line, rate_id: ^rate_id, tax_minor: 0}]}} =
-        MembershipTaxEvaluation.evaluate_for_system(order, proposal.occurrence_key)
+      {:ok,
+       %{"lines" => [%{"line_id" => ^line, "rate_id" => ^rate_id, "tax_minor" => 0}]} = context} =
+        MembershipTaxEvaluation.freeze_for_system(order, proposal.occurrence_key)
+
+      # Round-trip the actual bind value without creating an allocation header.
+      %{rows: [[true]]} =
+        Repo.query!(
+          """
+          /* membership_tax_roundtrip */
+          SELECT $1::jsonb->'as_of' = to_jsonb(o.tax_as_of)
+            AND $1::jsonb#>'{lines,0,source}' = (to_jsonb(r) - 'inserted_at' - 'updated_at')
+          FROM public.orders o JOIN public.order_line_items l ON l.order_id=o.id
+          JOIN public.tax_rates r ON r.id=l.tax_rate_id_snapshot
+          WHERE o.id=$2 AND l.id=$3
+          """,
+          [context, Ecto.UUID.dump!(order), Ecto.UUID.dump!(line)]
+        )
 
       ^identity = transaction_identity()
-      verify!(ref, backend, [:insert, :orders, :lines, :headers, :rates])
+      verify!(ref, backend, [:insert, :orders, :lines, :headers, :rates, :freeze, :roundtrip])
       {:ok, identity}
     after
       :telemetry.detach(ref)
@@ -87,22 +102,26 @@ defmodule Store.MembershipTransactionProof do
   @doc false
   def observe(_, _, %{result: {:ok, %Postgrex.Result{connection_id: pid}}} = meta, {owner, ref})
       when owner == self() do
-    operation =
-      cond do
-        String.contains?(meta.query, "lock_membership_acceptance_manifest") -> :lock
-        String.starts_with?(meta.query, "INSERT INTO public.order_line_items") -> :insert
-        String.contains?(meta.query, "order_line_component_allocation_sets") -> :headers
-        String.contains?(meta.query, "order_line_items") -> :lines
-        String.contains?(meta.query, "membership_offer_revisions") -> :offers
-        String.contains?(meta.query, "tax_rates") -> :rates
-        String.contains?(meta.query, "orders") -> :orders
-        true -> :other
-      end
-
-    send(owner, {ref, pid, operation})
+    send(owner, {ref, pid, operation(meta.query)})
   end
 
   def observe(_, _, _, _), do: :ok
+
+  defp operation("/* membership_tax_freeze_v1 */" <> _), do: :freeze
+  defp operation("/* membership_tax_roundtrip */" <> _), do: :roundtrip
+  defp operation("INSERT INTO public.order_line_items" <> _), do: :insert
+
+  defp operation(query) do
+    cond do
+      String.contains?(query, "lock_membership_acceptance_manifest") -> :lock
+      String.contains?(query, "order_line_component_allocation_sets") -> :headers
+      String.contains?(query, "order_line_items") -> :lines
+      String.contains?(query, "membership_offer_revisions") -> :offers
+      String.contains?(query, "tax_rates") -> :rates
+      String.contains?(query, "orders") -> :orders
+      true -> :other
+    end
+  end
 
   defp verify!(ref, backend, expected) do
     receive do
