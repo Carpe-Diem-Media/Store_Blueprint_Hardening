@@ -151,10 +151,10 @@ defmodule Store.Subscriptions.Sbh4003ScheduledCancellationRaceTest do
 
     assert {:ok, rescinded} =
              unboxed(fn ->
-               Facade.cancel_subscription_for_user(
+               Facade.rescind_cancellation_for_user(
                  fixture.customer,
                  fixture.subscription_id,
-                 :rescind_period_end
+                 scheduled.aggregate_version
                )
              end)
 
@@ -534,10 +534,10 @@ defmodule Store.Subscriptions.Sbh4003ScheduledCancellationRaceTest do
 
     assert {:ok, rescinded} =
              unboxed(fn ->
-               Facade.cancel_subscription_for_user(
+               Facade.rescind_cancellation_for_user(
                  fixture.customer,
                  fixture.subscription_id,
-                 :rescind_period_end
+                 scheduled.aggregate_version
                )
              end)
 
@@ -656,10 +656,10 @@ defmodule Store.Subscriptions.Sbh4003ScheduledCancellationRaceTest do
         receive do
           :start_rescind ->
             unboxed(fn ->
-              Facade.cancel_subscription_for_user(
+              Facade.rescind_cancellation_for_user(
                 fixture.customer,
                 fixture.subscription_id,
-                :rescind_period_end
+                scheduled.aggregate_version
               )
             end)
         after

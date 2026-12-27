@@ -3944,10 +3944,10 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert is_nil(sub.next_renewal_at)
 
       assert {:error, _} =
-               SubscriptionsFacade.cancel_subscription_for_user(
+               SubscriptionsFacade.rescind_cancellation_for_user(
                  ctx.user,
                  sub.id,
-                 :rescind_period_end
+                 0
                )
 
       before = DateTime.add(boundary, -1, :microsecond)

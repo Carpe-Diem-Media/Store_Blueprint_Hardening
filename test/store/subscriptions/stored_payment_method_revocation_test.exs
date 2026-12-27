@@ -103,6 +103,41 @@ defmodule Store.Subscriptions.StoredPaymentMethodRevocationTest do
     |> Ash.count!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
   end
 
+  test "rescission does not restore a revoked method during renewal", %{user: user} do
+    %{variant: variant} = SubscriptionsFixtures.create_subscription_sellable!()
+    plan = SubscriptionsFixtures.create_subscription_plan!()
+    SubscriptionsFixtures.attach_variant_plan!(variant.id, plan.id)
+    method = create_spm!(user)
+
+    %{subscription: subscription} =
+      SubscriptionsFixtures.create_subscription_fixture!(user.id, variant, plan, %{
+        stored_payment_method_id: method.id,
+        provider_billing_ref: method.provider_payment_method_ref
+      })
+
+    assert {:ok, scheduled} =
+             SubscriptionsFacade.cancel_subscription_for_user(user, subscription.id, :period_end)
+
+    assert {:ok, _} = mark_revoked!(method)
+
+    assert {:ok, _} =
+             SubscriptionsFacade.rescind_cancellation_for_user(
+               user,
+               subscription.id,
+               scheduled.aggregate_version
+             )
+
+    StripeAPIStub.stub_unexpected!("revoked method cannot be submitted")
+    now = DateTime.add(subscription.current_period_end_at, 1, :second)
+    assert {:ok, result} = SubscriptionsFacade.run_due_renewals_for_system(now: now, limit: 20)
+    assert result.due_count == 1
+    assert result.failed_count == 1
+    assert reload_spm!(method.id).status == :revoked
+
+    assert reload_subscription!(subscription.id).billing_status_reason ==
+             "PAYMENT_METHOD_REQUIRED"
+  end
+
   describe "legal transitions" do
     test "ACTIVE -> INACTIVE succeeds", %{user: user} do
       spm = create_spm!(user, %{status: :active})
