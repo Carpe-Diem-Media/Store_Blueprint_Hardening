@@ -35,6 +35,11 @@ defmodule Store.Payments.Facade do
     to: Store.Payments.LateCheckoutReplacement,
     as: :authorize
 
+  @doc "Prepares a single verified subscription payment for staff consent review."
+  defdelegate prepare_late_subscription_for_admin(actor, input, context),
+    to: Store.Payments.LateSubscriptionPreparation,
+    as: :prepare
+
   @doc "Records recurring consent for one original subscription line without allocating funds."
   defdelegate record_late_subscription_consent_for_admin(actor, input, context),
     to: Store.Payments.LateSubscriptionConsent,

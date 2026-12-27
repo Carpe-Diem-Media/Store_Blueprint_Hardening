@@ -1,9 +1,10 @@
 defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
-  @moduledoc "Staff review and physical replacement and refund approvals for late checkout payments."
+  @moduledoc "Staff review of late checkout payments, refunds and replacements."
   use StoreWeb, :live_view
 
   alias Store.Accounts.LateRefundStepUp
   alias Store.Payments.Facade
+  alias Store.Payments.LateSubscriptionPreparation
   alias StoreWeb.Params.Admin.LateCheckoutParams
 
   @impl true
@@ -50,13 +51,14 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         {:noreply,
          assign(socket,
            rows: display,
+           preparation: nil,
            order_ref: query.order_ref || "",
            next: next,
            query: query,
            error: nil,
            needs_replacement_proof:
              match?({:error, %{code: "STEP_UP_REQUIRED"}}, replacement_access) and
-               Enum.any?(visible, & &1["replacement_eligible"]),
+               Enum.any?(visible, &(&1["replacement_eligible"] || &1["subscription_eligible"])),
            needs_proof: match?({:error, %{code: "STEP_UP_REQUIRED"}}, access)
          )}
 
@@ -73,10 +75,18 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
       )
 
     visible =
-      if replacement_access == :ok and row["replacement_eligible"] do
-        Map.put(visible, "replacement_request_id", Ash.UUIDv7.generate())
-      else
-        visible
+      cond do
+        replacement_access != :ok ->
+          visible
+
+        row["replacement_eligible"] ->
+          Map.put(visible, "replacement_request_id", Ash.UUIDv7.generate())
+
+        row["subscription_eligible"] ->
+          Map.put(visible, "prepare_id", Ash.UUIDv7.generate())
+
+        true ->
+          visible
       end
 
     if access == :ok and row["provenance"] == "setup_expired" and row["available_minor"] > 0 do
@@ -92,6 +102,52 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     do: %{late_replacement_step_up: socket.assigns.replacement_proof}
 
   @impl true
+  def handle_event("prepare_subscription", params, socket) do
+    with key when is_binary(key) <- params["request_id"],
+         %{} = row <- Enum.find(socket.assigns.rows, &(&1["prepare_id"] == key)),
+         input = %LateSubscriptionPreparation{payment_attempt_id: row["payment_attempt_id"]},
+         {:ok, lines} <-
+           Facade.prepare_late_subscription_for_admin(
+             socket.assigns.current_user,
+             input,
+             replacement_proof(socket)
+           ) do
+      {:noreply, assign(socket, preparation: %{row: row, lines: lines})}
+    else
+      _ -> preparation_error(socket)
+    end
+  end
+
+  def handle_event("record_consent", params, socket) do
+    with %{lines: lines} = preparation <- socket.assigns.preparation,
+         index when is_integer(index) <-
+           Enum.find_index(lines, &(&1.input.request_id == params["request_id"])),
+         line = Enum.at(lines, index),
+         {:ok, input} <- LateCheckoutParams.consent(params, line.input),
+         {:ok, receipt} <-
+           Facade.record_late_subscription_consent_for_admin(
+             socket.assigns.current_user,
+             input,
+             replacement_proof(socket)
+           ) do
+      next = %{line.input | supersedes_id: receipt.id, request_id: Ash.UUIDv7.generate()}
+      updated = %{line | input: next, current_start: input.starts_at, other_charge?: false}
+      lines = List.replace_at(lines, index, updated)
+
+      {:noreply,
+       socket
+       |> assign(preparation: %{preparation | lines: lines})
+       |> put_flash(
+         :info,
+         "Consent recorded for line #{line.number}. No replacement was created."
+       )}
+    else
+      :error -> consent_error(socket)
+      {:error, %{code: "VALIDATION_ERROR"}} -> consent_error(socket)
+      _ -> preparation_error(socket)
+    end
+  end
+
   def handle_event("replace_checkout", params, socket) do
     with key when is_binary(key) <- params["request_id"],
          %{} = row <- Enum.find(socket.assigns.rows, &(&1["replacement_request_id"] == key)),
@@ -152,10 +208,25 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     end
   end
 
+  defp consent_error(socket) do
+    {:noreply,
+     put_flash(socket, :error, "Enter a future UTC start and check all four confirmations.")}
+  end
+
+  defp preparation_error(socket) do
+    socket
+    |> put_flash(
+      :error,
+      "Subscription review unavailable. Check access, payment and current consent before preparing again."
+    )
+    |> load_page(socket.assigns.query)
+  end
+
   defp queue_error(socket, message) do
     {:noreply,
      assign(socket,
        rows: [],
+       preparation: nil,
        needs_replacement_proof: false,
        needs_proof: false,
        order_ref: "",
@@ -194,7 +265,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
           :if={@needs_replacement_proof}
           id="replacement-step-up"
           action={~p"/admin/late-checkouts/replacement-step-up"}
-          description="Unlock physical replacements for 15 minutes. Review and approve each order separately."
+          description="Unlock physical replacements and subscription consent for 15 minutes. Review each payment separately."
           label="Confirm for replacements"
         />
         <form
@@ -232,6 +303,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         >
           No late payments found.
         </p>
+        <.subscription_review :if={@preparation} review={@preparation} />
         <div
           :if={@rows != []}
           tabindex="0"
@@ -283,6 +355,16 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
                     Manual review required. Do not resubmit.
                   </p>
                   <p :if={row["replacement_ref"]}>Replacement {row["replacement_ref"]}</p>
+                  <button
+                    :if={row["prepare_id"]}
+                    type="button"
+                    phx-click="prepare_subscription"
+                    phx-value-request_id={row["prepare_id"]}
+                    phx-disable-with="Verifying payment…"
+                    class="min-h-11 py-2 underline hover:decoration-2 focus-visible:outline-2 active:opacity-80"
+                  >
+                    Prepare subscription
+                  </button>
                   <.replacement :if={row["replacement_request_id"]} row={row} />
                   <.approval :if={row["request_id"]} row={row} />
                 </td>
@@ -334,6 +416,103 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         If your account has no password, ask another authorized administrator to review the charge.
       </p>
     </form>
+    """
+  end
+
+  defp term({"until_canceled", _, _}), do: "Until cancelled"
+  defp term({"fixed_cycles", cycles, _}), do: "Fixed term of #{cycles} billing cycles"
+  defp term({"fixed_end_at", _, stop}), do: "Ends #{utc(stop)}"
+
+  defp anchor({"start_anniversary", _}), do: "Billing follows the agreed start."
+
+  defp anchor({"fixed_day_of_month", day}),
+    do: "Billing falls on day #{day} or the last day of a shorter month."
+
+  defp utc(time), do: Calendar.strftime(time, "%Y-%m-%d %H:%M:%S.%f UTC")
+  defp cadence(1, unit), do: "every #{unit}"
+  defp cadence(count, unit), do: "every #{count} #{unit}s"
+
+  defp subscription_review(assigns) do
+    ~H"""
+    <section
+      id={"subscription-review-#{@review.row["prepare_id"]}"}
+      tabindex="-1"
+      phx-mounted={JS.focus()}
+      class="mt-6 rounded-lg border border-neutral-600 bg-neutral-950 p-4 text-sm text-neutral-200 shadow-lg focus-visible:outline-2"
+    >
+      <h2 class="text-lg font-semibold">Subscription consent · {@review.row["order_ref"]}</h2>
+      <p class="mt-1 tabular-nums">
+        Test Mode payment of {amount(@review.row["available_minor"], @review.row["currency"])} observed {utc(
+          @review.row["observed_at"]
+        )}.
+      </p>
+      <p class="my-3">
+        Confirm each line with the customer. Recording consent leaves the original order cancelled. It creates no replacement, stock hold, access or charge.
+      </p>
+      <form
+        :for={line <- @review.lines}
+        id={"consent-#{line.input.request_id}"}
+        method="post"
+        phx-submit="record_consent"
+        class="border-t border-neutral-700 py-4"
+      >
+        <input type="hidden" name="request_id" value={line.input.request_id} />
+        <fieldset class="grid min-w-0 gap-3">
+          <legend class="mb-2 break-words font-semibold">
+            Line {line.number} · {line.title} {line.variant} · Revision {line.version}
+          </legend>
+          <p class="tabular-nums">
+            Quantity {line.input.quantity} × {amount(
+              line.input.unit_amount_minor,
+              line.input.currency
+            )} per unit <strong>{cadence(line.input.interval_count, line.input.interval_unit)}</strong>. {term(
+              line.term
+            )}. {anchor(line.anchor)} Billing timezone {line.input.billing_timezone}.
+          </p>
+          <p :if={line.current_start} class="text-amber-200">
+            Current agreement starts {utc(line.current_start)}.
+            <span :if={line.other_charge?}>This agreement is for a different payment.</span>
+            Saving a revision supersedes that agreement.
+          </p>
+          <label class="grid min-w-0 gap-1">
+            Agreed start in UTC
+            <input
+              type="datetime-local"
+              name="starts_at"
+              required
+              class="min-h-11 min-w-0 max-w-full justify-self-start rounded border border-neutral-500 bg-neutral-900 px-2 focus-visible:outline-2"
+            />
+          </label>
+          <label
+            :for={
+              {name, label} <- [
+                {"customer_confirmed", "The original customer wants this replacement."},
+                {"availability_confirmed", "I verified availability for this quantity."},
+                {"recurring_confirmed",
+                 "The customer agreed to the recurring price, quantity and billing schedule."},
+                {"start_confirmed", "The customer confirmed this exact UTC start."}
+              ]
+            }
+            class="flex items-start gap-2 py-1"
+          >
+            <input
+              type="checkbox"
+              name={name}
+              value="true"
+              required
+              class="mt-1 focus-visible:outline-2"
+            />{label}
+          </label>
+          <button
+            type="submit"
+            phx-disable-with="Saving…"
+            class="min-h-11 justify-self-start rounded bg-neutral-100 px-4 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+          >
+            {if line.current_start, do: "Revise consent", else: "Record consent"}
+          </button>
+        </fieldset>
+      </form>
+    </section>
     """
   end
 
