@@ -1,5 +1,5 @@
 defmodule Store.Payments.ReplacementRefund do
-  @moduledoc "Resolves a physical replacement's exact payment without moving the checkout intent."
+  @moduledoc "Resolves a linked replacement's exact payment without moving the checkout intent."
 
   alias Store.Payments.LateRefundReservations
   alias Store.Repo
@@ -19,7 +19,11 @@ defmodule Store.Payments.ReplacementRefund do
 
   def route(_), do: {:ok, :ordinary}
 
-  def capture(order_id, intent_id) do
+  # Provider lookup and settlement retain physical-only authority.
+  def capture(order_id, intent_id), do: capture(order_id, intent_id, :provider)
+  def capture_for_request(order_id, intent_id), do: capture(order_id, intent_id, :request)
+
+  defp capture(order_id, intent_id, purpose) do
     result =
       Repo.query!(
         """
@@ -36,11 +40,23 @@ defmodule Store.Payments.ReplacementRefund do
           AND a.order_id=replacement.id AND a.payment_intent_id=i.id
           AND a.application_key='paid_apply:order:' || replacement.id::text
         WHERE l.replacement_order_id=$1::text::uuid AND l.payment_intent_id=$2::text::uuid
-          AND l.currency='ZAR' AND NOT EXISTS (
-            SELECT 1 FROM order_line_items line WHERE line.order_id=replacement.id
-              AND line.subscription_plan_id_snapshot IS NOT NULL)
+          AND l.currency='ZAR' AND (
+            SELECT bool_and(line.subscription_plan_id_snapshot IS NULL)
+              OR ($3::boolean AND bool_and(
+                line.subscription_plan_id_snapshot IS NOT NULL AND b.id IS NOT NULL
+              ))
+            FROM order_line_items line
+            LEFT JOIN late_subscription_starts s ON s.replacement_line_id=line.id
+              AND s.allocation_id=l.id
+            LEFT JOIN late_subscription_consents c ON c.id=s.consent_id
+              AND c.order_line_item_id=s.original_line_id AND c.user_id=replacement.user_id
+            LEFT JOIN late_subscription_bindings b ON b.id=c.binding_id
+              AND b.payment_intent_id=i.id AND b.user_id=c.user_id
+              AND b.transaction_id=l.provider_transaction_id
+            WHERE line.order_id=replacement.id
+          )
         """,
-        [order_id, intent_id]
+        [order_id, intent_id, purpose == :request]
       )
 
     with [[original, attempt, transaction, gross, reference]] <- result.rows,

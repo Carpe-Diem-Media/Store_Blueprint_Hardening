@@ -27,16 +27,18 @@ A refund is allowed only when:
 Forbidden:
 - refunds based on a pending, failed or cancelled intent alone
 
-### 3.3 Paid physical replacement
+### 3.3 Paid linked replacements
 
-The only cross-order refund exception is the [linked physical replacement](checkout_interlocks.md#44-linked-physical-replacement). Its paid application and full allocation of a certified Test Mode charge establish payment. The intent stays on the cancelled original and does not transition. Require current stepped-up admin or super admin authority under the intent lock, even for local recording. System requests and refund-reservation-only proof cannot use this exception.
+Cross-order requests are limited to [physical](checkout_interlocks.md#44-linked-physical-replacement) and [subscription-only](checkout_interlocks.md#47-subscription-only-replacement-allocation) replacements. The paid application and full allocation of a certified Test Mode charge establish payment. The intent stays on the cancelled original and does not transition. Require current stepped-up admin or super admin authority under the intent lock, even for local recording. System requests and refund-reservation-only proof cannot use this exception.
 
 Match the original setup expiry, cancellation, owner, exact successful certification, transaction, reference, ZAR amount and intent to the allocation and the replacement's canonical application, owner and finalized total. Reject missing or conflicting evidence. Use the replacement's existing refundable base and reservation rules. An additional charge on the same reference remains independent.
 
-The ordinary default-off Test Mode dispatch freezes the allocated transaction. Verify that identity on claim and receipt recovery. Apply a successful adjustment only to the replacement. Serialize the final balance check on that order and commit its full-refund transition with the refund and adjustment. Never release the allocation into the late-charge balance.
+For subscription-only replacements, every line must have a start on this allocation with consent bound to the same owner, original intent and funded transaction. Staff may record partial or full requests before or after activation. A request reserves the amount under §4. It cannot authorize dispatch, provider lookup or settlement, even when ordinary dispatch is enabled. Recording leaves the paid order, activation schedule, access and renewal terms unchanged.
+
+For physical replacements, the ordinary default-off Test Mode dispatch freezes the allocated transaction. Verify that identity on claim and receipt recovery. Apply a successful adjustment only to the replacement. Serialize the final balance check on that order and commit its full-refund transition with the refund and adjustment. Never release the allocation into the late-charge balance.
 
 ## 4) Refundable amount definition (MUST)
-For finalized orders, including physical replacements, use the lesser of the captured amount and the finalized grand total. Requested, submitted and successful refunds reserve against that base. Only successful refunds count toward the final order transition.
+For finalized orders, including linked replacements, use the lesser of the captured amount and the finalized grand total. Requested, submitted and successful refunds reserve against that base. Only successful refunds count toward the final order transition.
 
 For orders without finalized totals, the Phase-12 fallback uses immutable snapshot evidence:
 - `snapshot_total_minor_excl_tax_shipping = sum(order_line_items.net_line_total_minor) + sum(order_adjustments.amount_minor)`
@@ -141,7 +143,8 @@ If refund is line-item scoped:
 7) A Paystack subscription purchase refund persists with zero dispatch rows. A system request and replay cannot initiate dispatch.
 8) Cancellation before claim suppresses the POST. A stale cancellation after claim fails. Lost responses, empty lookups and missing events permit no second POST.
 9) Exact lookup can settle full and partial refunds once without a receipt. A mismatched integration cannot settle. Exhaustion stops polling and preserves the reservation.
-10) Replacement requests reject missing or mismatched allocations and scoped proof. Partial and full settlement, retry, receipt replay and additional charges preserve the cancelled original and one adjustment per success.
+10) Replacement requests reject missing or mismatched allocations and scoped proof. For physical replacements, partial and full settlement, retry, receipt replay and additional charges preserve the cancelled original and one adjustment per success.
+11) Subscription replacement requests share one balance under contention. Replay cannot dispatch, settle, or affect access or renewal. A different transaction on the same reference cannot fund the request.
 
 ### 11.1) Verified late Paystack Test Mode checkout charges
 
@@ -155,7 +158,7 @@ An unapplied charge has a separate refund ledger. Refund approval and settlement
 - Commit one dispatch row per approved reservation in the reservation transaction. Freeze integration, certified provider transaction and ZAR amount. Derive the reference from the reservation UUID. The first committed claim alone permits a POST outside the transaction. A crash before or after the POST permits lookup only. The independent Oban sweep takes at most ten due rows per minute, with delays doubling from one minute and ten claims maximum per row.
 - Use the adapter's exact GET by reference without requiring a webhook. Require a single Test Mode result for the frozen integration, transaction, reference, amount and currency. Pin the first verified refund ID even on pending status. A conflicting ID or one already assigned to a different reservation on the integration cannot settle. Missing, ambiguous and nonterminal observations keep funds reserved. Escalate exhausted claims for manual review.
 - Under the same order and intent locks, a verified `processed` result records a unique negative adjustment on the dispatch row. A verified `failed` records zero and releases the reservation. Commit the terminal state, UTC time and audit together. Neither terminal state can be overwritten. No manual release or resubmission command exists.
-- A [physical](checkout_interlocks.md#44-linked-physical-replacement) or [subscription-only replacement](checkout_interlocks.md#47-subscription-only-replacement-allocation) requires the entire locked balance. Allocated funds cannot enter the late refund ledger. Other charges remain independently refundable. Any pending reservation or settled partial refund prevents funding the original terms with that charge. No top-ups. The physical after-sale refund exception does not cover subscription replacements.
+- A [physical](checkout_interlocks.md#44-linked-physical-replacement) or [subscription-only replacement](checkout_interlocks.md#47-subscription-only-replacement-allocation) requires the entire locked balance. Allocated funds cannot enter the late refund ledger. Other charges remain independently refundable. Any pending reservation or settled partial refund prevents funding the original terms with that charge. No top-ups. After allocation, use the [replacement request rules](#33-paid-linked-replacements).
 - Regression gates cover authorization, step-up, eligibility, replay, distinct charges, stale balances, audit and competing connections in the checkout intent tests, plus staff queue submission in the cart checkout LiveView tests.
 
 ## 12) Drift protocol (MUST)

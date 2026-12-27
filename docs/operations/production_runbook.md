@@ -236,7 +236,7 @@ Use **Reserve refund** only on a confirmed expired checkout. Support stays read-
 
 **Local only** creates a reservation without provider work. It can never be promoted, including by replay or by later enabling dispatch. When the queue offers **Approve Test Mode submission**, check the exact charge again and explicitly authorize Store to submit and verify the amount. A new submission requires the separate `:paystack_late_refund_test_mode` application flag, the existing `:paystack_refund_test_mode` adapter flag, the matching positive `:paystack_refund_integration_id`, enabled Paystack and restricted Test Mode credentials. The late flag defaults off. This procedure authorizes no change to those controls and no provider operation.
 
-Refresh the queue after submission. **Settled** counts only verified processed amounts. **Applied to replacement** identifies money already used for a separate physical order. **Outstanding** is the original charge less verified refunds and that allocation. Do not refund allocated funds from this queue or count them as settled refunds. **Reserved** includes local and pending approvals. **Available** excludes reservations. Verified failure releases its reservation once. Never combine charges, use a reserved or partially refunded charge for a full replacement, or report a pending amount as refunded.
+Refresh the queue after submission. **Settled** counts only verified processed amounts. **Applied to replacement** identifies money already used for a replacement order. **Outstanding** is the original charge less verified refunds and that allocation. Do not refund allocated funds from this queue or count them as settled refunds. **Reserved** includes local and pending approvals. **Available** excludes reservations. Verified failure releases its reservation once. Never combine charges, use a reserved or partially refunded charge for a full replacement, or report a pending amount as refunded.
 
 The separate late refund sweep checks up to ten due approvals per minute. One committed claim allows one POST. Every later claim looks up the same reference even if Store stopped before sending the POST. After ten claims, unresolved amounts remain reserved for **Manual review**. A gate change or integration mismatch pauses work. To investigate a specific original order, use the authorized read-only database console with its reference as `$1`.
 
@@ -253,6 +253,10 @@ ORDER BY r.id DESC LIMIT 50;
 ```
 
 Escalate exhausted, delayed or conflicting cases to the payments owner with the original order and reservation references. Keep provider identifiers in the authorized record. Never reset attempts, manually release funds or submit again to resolve uncertainty. The cancelled order remains final. The following paid-order procedure does not apply to late charges.
+
+### Subscription replacement refund requests
+
+Use the paid replacement order and the original intent from its payment application. An admin or super admin needs recent ordinary refund step-up. Check the allocated transaction and remaining balance before recording a full or partial request. Reuse the request key on retry. A requested amount is reserved. Do not report it as refunded, start provider recovery or refund the allocation through Late Payment Review. Escalate execution questions to the payments owner. Recording does not stop activation, access or renewal.
 
 ### Paystack Test Mode refund recovery
 
