@@ -67,9 +67,7 @@ defmodule Store.Orders.MembershipWriterBoundary do
           receive do
             {^connection, [%Postgrex.Result{rows: [row]}]} ->
               true = valid_identity?(row)
-              assert_isolated!()
-              assert_no_listeners!()
-              {:ok, executable_maps!()}
+              {:ok, runtime_evidence!()}
           after
             5_000 -> raise "identity query failed"
           end
@@ -92,6 +90,13 @@ defmodule Store.Orders.MembershipWriterBoundary do
   def handle_result(result, caller) do
     send(caller, {self(), result})
     {:noreply, caller}
+  end
+
+  @doc false
+  def runtime_evidence! do
+    assert_isolated!()
+    assert_no_listeners!()
+    executable_maps!()
   end
 
   # Linux exposes the whole network namespace here. Filter by the dedicated

@@ -55,12 +55,53 @@ mapping or incomplete cleanup fails the proof. Stop and retain only sanitized
 failure categories. Never widen trusted paths or emit credentials, raw process
 arguments, environment values or database errors.
 
+## JC-274 rollback profile
+
+Run `python3 scripts/ci/model_b_writer_fixture.py --rollback` to include the
+transaction proof. The no-argument command still runs the identity proof alone.
+The Model B job runs the existing role and SQL suite first. The rollback profile
+uses a fresh internal PG18 cluster and the same grants as the role suite.
+A separate container stages migrations, applies the runtime grant files and
+verifies the migration contract. It exits before either protected launch.
+
+The harness first holds the synthetic Order row in another session. Only
+SQLSTATE `55P03` from the explicit manifest helper on the verified backend
+qualifies as `MANIFEST_LOCK_TIMEOUT` (exit 43). This refusal must leave no
+writer session or data changes. The harness then releases the row and runs
+the successful rollback case. Other timeout categories and generic failures
+cannot satisfy the contention check.
+
+The second operator command accepts no arguments. It starts only after the
+identity checks and negative controls pass. Its script and shared test module
+are installed under the protected release directory for this fixture alone.
+It rejects inherited Repo configuration, starts one unnamed single-connection
+pool and selects it in the calling process. The connection defaults to read-only
+with a ten-second transaction timeout. The proof needs READ WRITE for row locks
+and the synthetic line, and READ COMMITTED for a fresh snapshot after locking.
+The transaction sets lock, statement, idle-in-transaction and transaction
+timeouts to 1, 5, 5 and 10 seconds before reading the manifest.
+
+The probe verifies the login, role flags, database, backend PID and transaction
+ID. It checks Postgrex connection IDs across the actual manifest reads, one
+explicit lock helper call, reread, one non-discounted line insert and Pricing
+evaluation. The line trigger can reacquire locks. Only the explicit rollback
+result can pass. The caller restores the previous Repo and stops the pool.
+An independent connection checks the ten fixture tables and writer sessions.
+The fixture rejects surviving processes and removes its disposable resources.
+No allocation is accepted. The proof grants no authority to commit, collect,
+change a subscription or start a production writer.
+
 ## Performance & Scaling Review
 
-This cold operator path uses one bounded connection and one catalog query
+The cold identity path uses one bounded connection and one catalog query
 per successful invocation. It adds no application pool, recurring job, cache,
 index or public endpoint. Fixture checks and file scans run only during the
 isolated proof. The output consists of bounded status markers.
+
+The rollback profile adds one short-lived pool, two manifest reads, a lock
+call and one Pricing evaluation for a fixed occurrence. The observer retains
+only query categories and backend identifiers. It adds no production queries,
+caches, workers or indexes.
 
 ## Runtime Resource Safety Review
 

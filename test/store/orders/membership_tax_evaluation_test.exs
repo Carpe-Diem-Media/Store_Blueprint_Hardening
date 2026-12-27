@@ -1,14 +1,15 @@
 defmodule Store.Orders.MembershipTaxEvaluationTest do
   use Store.DataCase, async: false
 
-  alias Ecto.Adapters.SQL
+  alias Store.MembershipTransactionProof
+  alias Store.Orders.MembershipAcceptanceManifest.Proposal
   alias Store.Orders.{MembershipTaxEvaluation, Order}
   alias Store.Pricing.{MembershipOfferRevision, MembershipOfferRevisionComponent, TaxRate}
   alias Store.Support.ID.UUIDv7
 
   @system %{system?: true}
 
-  setup do
+  setup context do
     revision =
       MembershipOfferRevision
       |> Ash.Changeset.for_create(
@@ -55,8 +56,49 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
       })
 
     occurrence = UUIDv7.generate()
-    line = insert_line!(order.id, revision.id, occurrence, 1, rate, 0)
-    %{order: order, revision: revision.id, line_id: line, occurrence: occurrence, rate: rate}
+
+    line =
+      unless context[:defer_line],
+        do: insert_line!(order.id, revision.id, occurrence, 1, rate, 0)
+
+    %{
+      order: order,
+      revision: revision.id,
+      fingerprint: revision.fingerprint,
+      line_id: line,
+      occurrence: occurrence,
+      rate: rate
+    }
+  end
+
+  @tag :defer_line
+  test "routes manifest locking and tax evaluation through one rollback-only transaction", f do
+    proposal = %Proposal{
+      order_id: f.order.id,
+      occurrence_key: f.occurrence,
+      offer_revision_id: f.revision,
+      offer_fingerprint: f.fingerprint
+    }
+
+    assert {:error, :proof_complete} =
+             Repo.transaction(
+               fn ->
+                 MembershipTransactionProof.budgets!()
+
+                 {:ok, _identity} =
+                   MembershipTransactionProof.exercise!(proposal, f.rate.id, f.rate.code)
+
+                 Repo.rollback(:proof_complete)
+               end,
+               mode: :savepoint
+             )
+
+    assert %{rows: [[0]]} =
+             Repo.query!(
+               "SELECT count(*) FROM order_line_items WHERE order_id = $1",
+               [dump(f.order.id)],
+               log: false
+             )
   end
 
   defp insert_line!(order_id, revision, occurrence, number, rate, tax) do
@@ -265,7 +307,7 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
       |> Ash.create!(domain: Store.Pricing, authorize?: false, context: @system)
 
   defp dump(id), do: Ecto.UUID.dump!(id)
-  defp sql!(query, params), do: SQL.query!(Repo, query, params)
+  defp sql!(query, params), do: Repo.query!(query, params, log: false)
 
   defp collect_queries(acc) do
     receive do

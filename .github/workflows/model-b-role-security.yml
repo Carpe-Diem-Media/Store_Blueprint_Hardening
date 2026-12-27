@@ -18,6 +18,8 @@ on:
       - priv/resource_snapshots/**
       - priv/repo/migrations/**
       - test/store/orders/membership_allocation*.exs
+      - test/support/membership_transaction_proof.ex
+      - test/store/orders/membership_tax_evaluation_test.exs
 
 permissions:
   contents: read
@@ -90,7 +92,7 @@ jobs:
           PGPASSWORD: postgres
           MODEL_B_CI_DISPOSABLE: "true"
         run: python3 scripts/ci/model_b_role_security.py
-      - name: Verify protected operator launch in disposable containers
+      - name: Verify protected identity and rollback in disposable containers
         run: |
           mix local.hex 2.6.0 --force
-          python3 scripts/ci/model_b_writer_fixture.py
+          python3 scripts/ci/model_b_writer_fixture.py --rollback
