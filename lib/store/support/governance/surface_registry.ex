@@ -27,6 +27,7 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:late_refund_access_for_admin, 2},
         {:late_replacement_access_for_admin, 2},
         {:reserve_late_refund_for_admin, 3},
+        {:review_late_digital_for_admin, 3},
         {:replace_late_checkout_for_admin, 3},
         {:replace_late_subscription_for_admin, 3},
         {:prepare_late_subscription_for_admin, 3},
@@ -154,8 +155,10 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:issue_signed_download_url_for_user, 3},
         {:ensure_paid_order_download_grants_for_system, 1},
         {:enqueue_paid_order_download_grants_for_system, 1},
+        {:replacement_downloads_for_system, 1},
         {:order_has_digital_assets_for_system, 1},
         {:ensure_checkout_actor_allowed_for_system, 2},
+        {:apply_locked_refund_revocation_for_system, 2},
         {:apply_refund_revocation_for_system, 1}
       ]
     },

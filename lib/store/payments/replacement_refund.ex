@@ -19,7 +19,7 @@ defmodule Store.Payments.ReplacementRefund do
 
   def route(_), do: {:ok, :ordinary}
 
-  # Provider lookup and settlement retain physical-only authority.
+  # Provider lookup and settlement exclude subscription purchases.
   def capture(order_id, intent_id), do: capture(order_id, intent_id, :provider)
   def capture_for_request(order_id, intent_id), do: capture(order_id, intent_id, :request)
 

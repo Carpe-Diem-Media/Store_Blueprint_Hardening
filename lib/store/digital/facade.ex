@@ -14,6 +14,7 @@ defmodule Store.Digital.Facade do
     DownloadGrant,
     ProductDigitalLink,
     RedirectGuard,
+    ReplacementApproval,
     RevocationPolicy
   }
 
@@ -139,10 +140,13 @@ defmodule Store.Digital.Facade do
            {:ok, grant} <- fetch_download_grant_for_user(actor, grant_id),
            :ok <- ensure_downloadable(grant),
            :ok <- enforce_signed_url_rate_limit(grant.id, actor_id),
-           {:ok, asset} <- fetch_active_asset(grant.digital_asset_id),
+           approval = ReplacementApproval.lookup(grant.order_id),
+           :ok <- independent_signing(approval),
+           {:ok, asset} <- download_asset(grant, approval),
            {:ok, signed_url} <- sign_asset_url(asset, opts),
-           :ok <- RedirectGuard.validate_signed_url(signed_url) do
-        {:ok, %{grant: grant, signed_url: signed_url}}
+           :ok <- RedirectGuard.validate_signed_url(signed_url),
+           {:ok, authorized} <- authorize_signed_link(actor, grant, approval) do
+        {:ok, %{grant: authorized, signed_url: signed_url}}
       end
 
     :telemetry.execute(
@@ -170,12 +174,22 @@ defmodule Store.Digital.Facade do
     with {:ok, order} <- fetch_order(order_id, :lock),
          :ok <- ensure_order_state_paid(order),
          :ok <- ensure_order_has_user(order),
+         approval = ReplacementApproval.lookup(order_id),
+         :ok <- lock_replacement_catalog(approval, order_id),
          {:ok, line_items} <- fetch_order_line_items(order_id),
          {:ok, plan} <- resolve_grant_plan(line_items),
+         defaults = digital_config(),
+         :ok <-
+           ReplacementApproval.check(
+             approval,
+             line_items,
+             plan,
+             defaults
+           ),
          {:ok, refunds} <- succeeded_refunds(order_id),
          {eligible_lines, eligible_plan} = eligible_grants(order, line_items, plan, refunds),
          :ok <- ensure_digital_lines_have_assets(eligible_lines, eligible_plan),
-         {:ok, processed_count} <- persist_grants(order, eligible_plan) do
+         {:ok, processed_count} <- persist_grants(order, eligible_plan, defaults) do
       {:ok,
        %{
          order_id: order_id,
@@ -184,6 +198,9 @@ defmodule Store.Digital.Facade do
        }}
     end
   end
+
+  defp lock_replacement_catalog(:ordinary, _), do: :ok
+  defp lock_replacement_catalog(_, order_id), do: ReplacementApproval.lock_catalog(order_id)
 
   @doc "Queues grant issuance on Store.Repo so it commits with the payment application when called in that transaction."
   @spec enqueue_paid_order_download_grants_for_system(Ecto.UUID.t()) ::
@@ -196,6 +213,16 @@ defmodule Store.Digital.Facade do
       {:ok, %{grant_job: job}} -> {:ok, job}
       {:error, :grant_job, reason, _changes} -> {:error, reason}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Resolves every approved download against the frozen checkout lines."
+  def replacement_downloads_for_system(order_id) do
+    with :ok <- ReplacementApproval.lock_catalog(order_id),
+         {:ok, lines} <- fetch_order_line_items(order_id),
+         {:ok, plan} <- resolve_grant_plan(lines),
+         :ok <- ensure_digital_lines_have_assets(lines, plan) do
+      {:ok, ReplacementApproval.snapshot(lines, plan, digital_config())}
     end
   end
 
@@ -231,15 +258,25 @@ defmodule Store.Digital.Facade do
   def apply_refund_revocation_for_system(%Refund{} = refund) do
     # Share the order lock with issuance so a concurrent refund cannot miss a new grant.
     Repo.transact(fn ->
-      policy = RevocationPolicy.current()
-
-      with {:ok, order} <- fetch_order(refund.order_id, :lock),
-           {:ok, values} <- refund_values(policy, refund, order),
-           scope = revocation_scope(policy, refund, order, values),
-           {:ok, count} <- revoke_scope(scope, order.id, refund.id) do
-        {:ok, %{policy: policy, revoked_count: count}}
+      with {:ok, order} <- fetch_order(refund.order_id, :lock) do
+        apply_locked_refund_revocation_for_system(refund, order)
       end
     end)
+  end
+
+  @doc "Apply the ordinary policy while the caller holds the refunded order lock."
+  def apply_locked_refund_revocation_for_system(
+        %Refund{order_id: id} = refund,
+        %Order{id: id} = order
+      ) do
+    true = Repo.in_transaction?()
+    policy = RevocationPolicy.current()
+
+    with {:ok, values} <- refund_values(policy, refund, order),
+         scope = revocation_scope(policy, refund, order, values),
+         {:ok, count} <- revoke_scope(scope, order.id, refund.id) do
+      {:ok, %{policy: policy, revoked_count: count}}
+    end
   end
 
   defp succeeded_refunds(order_id) do
@@ -373,7 +410,9 @@ defmodule Store.Digital.Facade do
   end
 
   defp full_refund?(%Refund{} = refund, %Order{} = order) do
-    refund_scope_kind(refund) == :full_refund or order.state == :refunded
+    order.state == :refunded or
+      (refund_scope_kind(refund) == :full_refund and
+         ReplacementApproval.lookup(order.id) == :ordinary)
   end
 
   defp order_scoped_refund?(%Refund{} = refund) do
@@ -397,15 +436,10 @@ defmodule Store.Digital.Facade do
 
   defp refund_line_item_ids(_refund), do: []
 
-  defp persist_grants(%Order{} = order, plan) do
-    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
-    default_ttl_days = Keyword.get(digital_config(), :default_grant_ttl_days, 30)
-    default_max_downloads = Keyword.get(digital_config(), :default_max_downloads)
-
+  defp persist_grants(%Order{} = order, plan, defaults) do
     grant_context = %{
-      now: now,
-      default_ttl_days: default_ttl_days,
-      default_max_downloads: default_max_downloads
+      now: DateTime.utc_now() |> DateTime.truncate(:microsecond),
+      defaults: defaults
     }
 
     Enum.reduce_while(plan, {:ok, 0}, fn {line_item_id, entries}, {:ok, count} ->
@@ -429,12 +463,10 @@ defmodule Store.Digital.Facade do
          %Order{} = order,
          line_item_id,
          %{link: link, asset: asset},
-         %{
-           now: now,
-           default_ttl_days: default_ttl_days,
-           default_max_downloads: default_max_downloads
-         }
+         %{now: now, defaults: defaults}
        ) do
+    {days, max_downloads} = ReplacementApproval.limits(link, defaults)
+
     attrs = %{
       order_id: order.id,
       order_line_item_id: line_item_id,
@@ -442,8 +474,8 @@ defmodule Store.Digital.Facade do
       actor_user_id: order.user_id,
       status: :active,
       issued_at: now,
-      expires_at: grant_expires_at(link, default_ttl_days, now),
-      max_downloads: grant_max_downloads(link, default_max_downloads),
+      expires_at: if(days, do: DateTime.add(now, days * @seconds_per_day, :second)),
+      max_downloads: max_downloads,
       idempotency_key: grant_idempotency_key(line_item_id, asset.id)
     }
 
@@ -479,30 +511,6 @@ defmodule Store.Digital.Facade do
       %{asset_id: grant.digital_asset_id, order_id: order_id, grant_id: grant.id}
     )
   end
-
-  defp grant_expires_at(%ProductDigitalLink{} = link, default_ttl_days, now) do
-    expires_in_days =
-      case link.grant_expires_in_days do
-        value when is_integer(value) and value > 0 -> value
-        _ -> default_ttl_days
-      end
-
-    if is_integer(expires_in_days) and expires_in_days > 0 do
-      DateTime.add(now, expires_in_days * @seconds_per_day, :second)
-    else
-      nil
-    end
-  end
-
-  defp grant_max_downloads(%ProductDigitalLink{} = link, default_max_downloads) do
-    case link.grant_max_downloads do
-      value when is_integer(value) and value > 0 -> value
-      _ -> normalize_max_downloads(default_max_downloads)
-    end
-  end
-
-  defp normalize_max_downloads(value) when is_integer(value) and value > 0, do: value
-  defp normalize_max_downloads(_value), do: nil
 
   defp ensure_digital_lines_have_assets(line_items, plan) do
     entries_by_line_id = Map.new(plan)
@@ -658,12 +666,14 @@ defmodule Store.Digital.Facade do
     end
   end
 
-  defp fetch_download_grant_for_user(actor, grant_id) do
+  defp fetch_download_grant_for_user(actor, grant_id, mode \\ :read) do
     with {:ok, actor_id} <- extract_actor_id(actor) do
       query =
         DownloadGrant
         |> Ash.Query.filter(expr(id == ^grant_id and actor_user_id == ^actor_id))
         |> Ash.Query.limit(1)
+
+      query = if mode == :lock, do: Ash.Query.lock(query, "FOR UPDATE"), else: query
 
       case Ash.read(query, domain: Digital, authorize?: false, context: %{system?: true}) do
         {:ok, [grant]} ->
@@ -704,6 +714,67 @@ defmodule Store.Digital.Facade do
   end
 
   defp expired_at_runtime?(_expires_at), do: false
+
+  defp independent_signing(:ordinary), do: :ok
+
+  defp independent_signing(_) do
+    if Repo.in_transaction?(),
+      do:
+        {:error,
+         Error.new("DIGITAL_GRANT_DENIED", "Link issuance requires an independent commit")},
+      else: :ok
+  end
+
+  defp authorize_signed_link(_, grant, :ordinary), do: {:ok, grant}
+
+  # Signing and redirect checks precede the transaction. Release the URL only
+  # after the same approved asset and a fresh grant have passed the locked checks.
+  defp authorize_signed_link(actor, grant, approval) do
+    Repo.transact(fn ->
+      with {:ok, order} <- fetch_order(grant.order_id, :lock),
+           :ok <- ensure_order_state_paid(order),
+           true <- order.user_id == actor.id,
+           :ok <- ReplacementApproval.lock_catalog(order.id),
+           {:ok, current} <- fetch_download_grant_for_user(actor, grant.id, :lock),
+           true <- same_download?(grant, current),
+           ^approval <- ReplacementApproval.lookup(order.id),
+           {:ok, _asset} <- download_asset(current, approval),
+           :ok <- ensure_downloadable(current),
+           :ok <- ReplacementApproval.record_issuance(current) do
+        {:ok, current}
+      else
+        {:error, _} = error -> error
+        _ -> ReplacementApproval.paused()
+      end
+    end)
+  end
+
+  defp same_download?(before, current) do
+    fields = [:order_id, :order_line_item_id, :digital_asset_id, :max_downloads, :expires_at]
+    Map.take(before, fields) == Map.take(current, fields)
+  end
+
+  defp download_asset(grant, :ordinary), do: fetch_active_asset(grant.digital_asset_id)
+
+  defp download_asset(grant, approval) do
+    with {:ok, lines} <- fetch_order_line_items(grant.order_id),
+         {:ok, plan} <- resolve_grant_plan(lines),
+         defaults = digital_config(),
+         :ok <- ReplacementApproval.check(approval, lines, plan, defaults) do
+      # Sign the very asset compared above. A second locator lookup could select a changed file.
+      entries = Map.get(Map.new(plan), grant.order_line_item_id, [])
+
+      case Enum.find(entries, &(&1.asset.id == grant.digital_asset_id)) do
+        nil -> ReplacementApproval.paused()
+        entry -> approved_asset(grant, entry, defaults)
+      end
+    end
+  end
+
+  defp approved_asset(grant, entry, defaults) do
+    {_, cap} = ReplacementApproval.limits(entry.link, defaults)
+    if cap == grant.max_downloads, do: {:ok, entry.asset}, else: ReplacementApproval.paused()
+  end
 
   defp fetch_active_asset(digital_asset_id) when is_binary(digital_asset_id) do
     query = DigitalAsset |> Ash.Query.filter(expr(id == ^digital_asset_id and status == :active))

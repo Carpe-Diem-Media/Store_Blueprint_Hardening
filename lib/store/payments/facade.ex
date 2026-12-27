@@ -50,7 +50,12 @@ defmodule Store.Payments.Facade do
     to: Store.Payments.LateCheckoutReplacement,
     as: :replace_subscription
 
-  @doc "Applies an intact late charge to a new physical order under the original terms."
+  @doc "Reviews eligible downloads and effective limits without allocating a late payment."
+  defdelegate review_late_digital_for_admin(actor, input, context),
+    to: Store.Payments.LateCheckoutReplacement,
+    as: :review_digital
+
+  @doc "Applies an intact late charge to a physical or approved digital-only replacement."
   defdelegate replace_late_checkout_for_admin(actor, input, context),
     to: Store.Payments.LateCheckoutReplacement,
     as: :replace
