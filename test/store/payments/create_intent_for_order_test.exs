@@ -2364,6 +2364,11 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   @endpoint StoreWeb.Endpoint
   @prepare "button[phx-click=prepare_subscription]"
   @consent_form "form[phx-submit=record_consent]"
+  @approve_subscription "form[phx-submit=approve_subscription]"
+  @final_confirmations %{
+    "final_customer_confirmed" => "true",
+    "final_availability_confirmed" => "true"
+  }
 
   describe "late subscription staff queue" do
     import Phoenix.LiveViewTest
@@ -2374,6 +2379,180 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       admin = reservation_staff!(:admin)
       path = "/admin/late-checkouts?order_ref=#{fetch_order!(ctx.checkout.order_id).order_ref}"
       %{admin: admin, path: path, session: queue_session(admin)}
+    end
+
+    @tag :staff_approval
+    @tag extra_line: :subscription
+    test "only separate final approval schedules every saved line against the exact payment",
+         ctx do
+      {verified, view} = prepared_queue(ctx)
+      [one, two] = consent_forms(view)
+      refute has_element?(view, @approve_subscription)
+      view |> form(one, consent_params(1)) |> render_submit()
+      refute has_element?(view, @approve_subscription)
+      view |> form(two, consent_params(2)) |> render_submit()
+      assert has_element?(view, @approve_subscription, "first period only")
+      assert has_element?(view, @approve_subscription, "every month")
+      agreements = queue_consents(ctx)
+
+      for [_, _, start, _] <- agreements do
+        assert has_element?(
+                 view,
+                 @approve_subscription,
+                 Calendar.strftime(start, "%Y-%m-%d %H:%M:%S")
+               )
+      end
+
+      for field <- Map.keys(@final_confirmations) do
+        assert view
+               |> form(@approve_subscription, Map.delete(@final_confirmations, field))
+               |> render_submit() =~ "Confirm customer approval"
+      end
+
+      {:ok, other, _} = live(recycle(verified), ctx.path)
+      other |> element(@prepare) |> render_click()
+      assert has_element?(other, @approve_subscription)
+      assert_unallocated(ctx)
+
+      assert view
+             |> form(@approve_subscription, @final_confirmations)
+             |> render_submit(%{
+               "payment_attempt_id" => Ash.UUIDv7.generate(),
+               "binding_id" => Ash.UUIDv7.generate(),
+               "consent_ids" => []
+             }) =~ "Starts scheduled"
+
+      refute has_element?(view, @approve_subscription)
+
+      assert other |> form(@approve_subscription, @final_confirmations) |> render_submit() =~
+               "Subscription review unavailable"
+
+      [[order, attempt]] =
+        Repo.query!(
+          "SELECT replacement_order_id::text, payment_attempt_id::text FROM late_checkout_allocations WHERE order_id=$1::text::uuid",
+          [ctx.checkout.order_id]
+        ).rows
+
+      assert attempt == ctx.input.payment_attempt_id
+      assert fetch_order!(ctx.checkout.order_id).state == :cancelled
+      replacement = fetch_order!(order)
+      assert replacement.state == :paid
+      assert replacement.user_id == ctx.user.id
+      assert render(view) =~ replacement.order_ref
+      assert payment_application_count(order) == 1
+      assert Repo.get!(PaymentIntent, ctx.intent.id) == ctx.intent
+
+      assert Enum.map(agreements, fn [id, _, start, _] -> [id, start] end) ==
+               Repo.query!(
+                 """
+                 SELECT s.consent_id::text, s.starts_at FROM late_subscription_starts s
+                 JOIN order_line_items l ON l.id=s.replacement_line_id
+                 WHERE l.order_id=$1::text::uuid ORDER BY s.starts_at
+                 """,
+                 [order]
+               ).rows
+
+      refute Repo.get_by(Subscription, source_order_id: order)
+      refute_received {:recovery_verify, _, _}
+      refute_received {:renewal_charge, _}
+    end
+
+    @tag :staff_approval
+    test "revising consent invalidates both the previous form key and another tab's approval",
+         ctx do
+      {verified, view} = prepared_queue(ctx)
+      view |> form(@consent_form, consent_params(1)) |> render_submit()
+
+      [key] =
+        render(view)
+        |> LazyHTML.from_document()
+        |> LazyHTML.query(@approve_subscription <> " input[name=request_id]")
+        |> LazyHTML.attribute("value")
+
+      {:ok, stale, _} = live(recycle(verified), ctx.path)
+      stale |> element(@prepare) |> render_click()
+      assert has_element?(stale, @approve_subscription)
+      view |> form(@consent_form, consent_params(2)) |> render_submit()
+
+      assert render_submit(
+               view,
+               "approve_subscription",
+               Map.put(@final_confirmations, "request_id", key)
+             ) =~ "Subscription review unavailable"
+
+      assert stale |> form(@approve_subscription, @final_confirmations) |> render_submit() =~
+               "Subscription review unavailable"
+
+      assert_unallocated(ctx)
+    end
+
+    @tag :staff_approval
+    test "final approval rechecks a signed-out login and a competing refund", ctx do
+      {verified, view} = prepared_queue(ctx)
+      view |> form(@consent_form, consent_params(1)) |> render_submit()
+      assert redirected_to(delete(recycle(verified), "/sign-out")) == "/"
+
+      assert view |> form(@approve_subscription, @final_confirmations) |> render_submit() =~
+               "Subscription review unavailable"
+
+      assert_unallocated(ctx)
+
+      {_, fresh} =
+        prepared_queue(%{ctx | session: queue_session(reservation_staff!(:super_admin))})
+
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 ctx.admin,
+                 late_refund_input(ctx.input.payment_attempt_id, 100, ctx.amount),
+                 recent_step_up()
+               )
+
+      assert fresh |> form(@approve_subscription, @final_confirmations) |> render_submit() =~
+               "Subscription review unavailable"
+
+      refute has_element?(fresh, @prepare)
+      assert_unallocated(ctx)
+    end
+
+    @tag :staff_approval
+    test "a different payment on the same reference needs its own agreement", ctx do
+      {verified, view} = prepared_queue(ctx)
+      view |> form(@consent_form, consent_params(1)) |> render_submit()
+      assert has_element?(view, @approve_subscription)
+
+      configure_paystack!(ctx.amount, {:subscription, ctx.email, 831_765, true})
+
+      assert :ok =
+               ProcessWebhookReceiptWorker.perform(
+                 checkout_receipt_job!(ctx.intent.provider_request_reference, ctx.amount, 831_765)
+               )
+
+      assert_received {:recovery_verify, _, false}
+
+      position =
+        Enum.find_index(
+          reviews(ctx.admin, ctx.checkout),
+          &(&1["provider_transaction_id"] == "831765")
+        ) + 1
+
+      {:ok, other, _} = live(recycle(verified), ctx.path)
+      other |> element("tbody tr:nth-child(#{position}) " <> @prepare) |> render_click()
+      assert_received {:recovery_verify, _, false}
+      assert has_element?(other, @consent_form, "different payment")
+      refute has_element?(other, @approve_subscription)
+      assert_unallocated(ctx)
+    end
+
+    defp prepared_queue(ctx) do
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      {:ok, view, _} = live(recycle(verified), ctx.path)
+      view |> element(@prepare) |> render_click()
+      if queue_consents(ctx) == [], do: assert_received({:recovery_verify, _, false})
+      {verified, view}
     end
 
     @tag :staff_consent
@@ -2482,6 +2661,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         {:ok, reader, _} = live(conn, ctx.path)
         refute has_element?(reader, @prepare)
         refute has_element?(reader, @consent_form)
+        refute has_element?(reader, @approve_subscription)
       end
 
       verified =
