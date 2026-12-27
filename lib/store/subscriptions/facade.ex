@@ -6336,11 +6336,12 @@ defmodule Store.Subscriptions.Facade do
       {:ok,
        %RenewalAttempt{
          id: ^id,
-         status: :pending,
+         status: status,
          charged_contract_version: nil,
          order_id: nil,
          payment_intent_id: nil
-       }} ->
+       }}
+      when status in [:pending, :failed] ->
         live_rescission_target(subscription, revision)
 
       {:ok, %RenewalAttempt{id: ^id} = attempt} ->

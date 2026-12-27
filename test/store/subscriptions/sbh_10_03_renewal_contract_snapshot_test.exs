@@ -705,6 +705,14 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
   end
 
   test "a compatibility-unbound attempt fails closed and stays unbound" do
+    assert_unbound_rescission!(:pending)
+  end
+
+  test "rescinding a legacy failed attempt cannot authorize a collection" do
+    assert_unbound_rescission!(:failed)
+  end
+
+  defp assert_unbound_rescission!(status) do
     %{subscription: subscription, revision: revision, customer: customer, now: now} =
       create_due_live_fixture!("sbh_10_03_compat")
 
@@ -723,7 +731,8 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
           period_start_at: subscription.current_period_end_at,
           period_end_at: next_period.current_period_end_at,
           renewal_key: renewal_key,
-          status: :pending
+          status: status,
+          failure_code: if(status == :failed, do: "PAYMENT_METHOD_REQUIRED")
         },
         context: %{system?: true}
       )
@@ -732,6 +741,19 @@ defmodule Store.Subscriptions.Sbh1003RenewalContractSnapshotTest do
         authorize?: false,
         context: %{system?: true}
       )
+
+    if status == :failed do
+      subscription
+      |> Ash.Changeset.for_update(
+        :mark_past_due_transition,
+        %{
+          billing_status_reason: "PAYMENT_METHOD_REQUIRED",
+          failed_payment_boundary_at: DateTime.add(now, 86_400, :second)
+        },
+        context: %{system?: true}
+      )
+      |> Ash.update!(domain: Store.Subscriptions, authorize?: false, context: %{system?: true})
+    end
 
     assert {:ok, scheduled} =
              Facade.cancel_subscription_for_user(customer, subscription.id, :period_end)
