@@ -1995,6 +1995,267 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     }
   end
 
+  describe "digital-only late replacement" do
+    setup do
+      {variant, admin, _} = published_variant_with_admin!("ZAR", :digital)
+      {second, _, _} = published_variant_with_admin!("ZAR", :digital)
+      links = Enum.map([variant, second], &create_digital_link_for_variant!/1)
+      create_pricing_rules!("ZA", "WC", "ZAR")
+      {buyer, checkout} = start_paystack_checkout!(variant, nil, [{second, nil}])
+
+      {:ok, finalize} =
+        CheckoutFinalizeInput.new(%{billing_country_code: "ZA", billing_region_code: "WC"})
+
+      assert {:ok, %{shipping_required?: false} = finalized} =
+               Checkout.finalize_totals(buyer, checkout.checkout_key, finalize)
+
+      {_, attempt} =
+        cancelled_late_checkout!(
+          interrupted_checkout!({buyer, finalized}),
+          "success",
+          123_456_789
+        )
+
+      input = %{replacement_input(attempt) | delivery: :digital}
+
+      assert {:ok, approval} =
+               PaymentsFacade.review_late_digital_for_admin(admin, input, recent_step_up())
+
+      input = %{input | digital_approval: approval}
+
+      %{
+        buyer: buyer,
+        admin: admin,
+        input: input,
+        links: links,
+        original: fetch_order!(checkout.order_id),
+        intent: Repo.get_by!(PaymentIntent, order_id: checkout.order_id),
+        variants: [variant, second]
+      }
+    end
+
+    @tag :digital_replacement
+    test "staff approval binds the reviewed downloads, including effective defaults", ctx do
+      %{input: input, original: original, admin: admin, links: [link | _]} = ctx
+      approval = input.digital_approval
+      assert approval["order_ref"] == original.order_ref
+      assert approval["amount_minor"] == original.grand_total_minor
+      assert length(approval["lines"]) == 2
+      refute inspect(approval) =~ "downloads-bucket"
+      refute inspect(approval) =~ "assets/phase24.pdf"
+
+      for line <- approval["lines"] do
+        assert [%{"ttl_days" => 30, "max_downloads" => nil}] = line["assets"]
+      end
+
+      assert [] == grant_jobs(%{"order_id" => original.id})
+
+      assert {:error, %{code: "STALE_RECORD"}} =
+               replace_late(admin, %{input | request_id: Ash.UUIDv7.generate()})
+
+      change_download!(link, %{grant_max_downloads: 3, grant_expires_in_days: 5})
+      assert {:error, %{code: "STALE_RECORD"}} = replace_late(admin, input)
+
+      assert {:ok, revised} =
+               PaymentsFacade.review_late_digital_for_admin(admin, input, recent_step_up())
+
+      updated = %{input | digital_approval: revised}
+      stocks = Enum.map(ctx.variants, &replacement_stock/1)
+      assert {:ok, %{order_id: id, replayed?: false}} = replace_late(admin, updated)
+      assert {:ok, %{order_id: ^id, replayed?: true}} = replace_late(admin, updated)
+      assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} = replace_late(admin, input)
+      assert Enum.map(ctx.variants, &replacement_stock/1) == stocks
+      assert fetch_order!(original.id) == original
+      assert Repo.get!(PaymentIntent, ctx.intent.id) == ctx.intent
+      assert replacement_lines(original.id) == replacement_lines(id)
+
+      assert %{
+               state: :paid,
+               shipping_total_minor: 0,
+               billing_country_code: "ZA",
+               checkout_key: nil
+             } = fetch_order!(id)
+
+      assert payment_application_count(id) == 1
+      refute_enqueued(worker: EnsureFulfillmentForPaidOrderWorker, args: %{"order_id" => id})
+      refute_enqueued(worker: EnsureSubscriptionsForPaidOrderWorker, args: %{"order_id" => id})
+      assert [job] = grant_jobs(%{"order_id" => id})
+      assert [] == digital_grants(ctx.buyer)
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
+      assert [_, _] = grants = digital_grants(ctx.buyer)
+      grant = Enum.find(grants, &(&1.digital_asset_id == link.digital_asset_id))
+      assert grant.max_downloads == 3
+      assert DateTime.diff(grant.expires_at, grant.issued_at) == 5 * 86_400
+      assert [] == digital_grants(admin)
+      assert {:error, _} = DigitalFacade.issue_signed_download_url_for_user(admin, grant.id)
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
+      assert digital_grants(ctx.buyer) == grants
+    end
+
+    @tag :digital_replacement
+    test "changed assets or limits pause all issuance and signing until restored", ctx do
+      [link | _] = ctx.links
+      asset = Repo.get!(DigitalAsset, link.digital_asset_id)
+      changed = change_download!(asset, %{storage_object_key: "different.pdf"})
+      assert {:error, %{code: "STALE_RECORD"}} = replace_late(ctx.admin, ctx.input)
+      asset = change_download!(changed, %{storage_object_key: asset.storage_object_key})
+      assert {:ok, %{order_id: id}} = replace_late(ctx.admin, ctx.input)
+      assert [job] = grant_jobs(%{"order_id" => id})
+      retry = %{job | attempt: 2}
+      changed_link = change_download!(link, %{grant_max_downloads: 9})
+      assert {:snooze, 3600} = IssueGrantsForPaidOrderWorker.perform(retry)
+      change_download!(changed_link, %{grant_max_downloads: nil})
+      archived = change_download!(asset, %{status: :archived})
+      assert {:snooze, 3600} = IssueGrantsForPaidOrderWorker.perform(retry)
+      assert [] == digital_grants(ctx.buyer)
+      restored = change_download!(archived, %{status: :active})
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(retry)
+      assert [_, _] = grants = digital_grants(ctx.buyer)
+      grant = Enum.find(grants, &(&1.digital_asset_id == asset.id))
+      changed = change_download!(restored, %{storage_object_key: "other.pdf"})
+
+      assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+               DigitalFacade.issue_signed_download_url_for_user(ctx.buyer, grant.id)
+
+      change_download!(changed, %{storage_object_key: asset.storage_object_key})
+
+      assert {:ok, %{signed_url: _}} =
+               DigitalFacade.issue_signed_download_url_for_user(ctx.buyer, grant.id)
+
+      create_digital_link_for_variant!(hd(ctx.variants))
+      assert {:snooze, 3600} = IssueGrantsForPaidOrderWorker.perform(retry)
+      assert {:ok, %{order_id: ^id, replayed?: true}} = replace_late(ctx.admin, ctx.input)
+      assert Enum.map(digital_grants(ctx.buyer), & &1.id) == Enum.map(grants, & &1.id)
+    end
+
+    @tag :digital_replacement
+    test "settlement revokes only the replacement grants in scope, including on replay", ctx do
+      enable_refund_dispatch!()
+      assert {:ok, %{order_id: id}} = replace_late(ctx.admin, ctx.input)
+      assert [job] = grant_jobs(%{"order_id" => id})
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
+      assert [first, other] = digital_grants(ctx.buyer)
+
+      [[original_line]] =
+        Repo.query!(
+          "SELECT id::text FROM order_line_items WHERE order_id=$1::text::uuid LIMIT 1",
+          [ctx.original.id]
+        ).rows
+
+      amount = div(ctx.original.grand_total_minor, 2)
+
+      attrs = %{
+        order_id: id,
+        payment_intent_id: ctx.intent.id,
+        provider: :paystack,
+        currency: "ZAR",
+        requested_amount_minor: amount,
+        reason: "return one download",
+        line_item_ids: [first.order_line_item_id]
+      }
+
+      opts = [actor: ctx.admin, context: recent_step_up()]
+
+      assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+               Payments.request_refund(%{attrs | line_item_ids: [original_line]}, opts)
+
+      assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+               Payments.request_refund(Map.put(attrs, :scope_kind, :shipping_refund), opts)
+
+      assert {:ok, partial} = Payments.request_refund(attrs, opts)
+      stub_refund_lookup(replacement_refund_data(partial, ctx.intent), "processed")
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(partial.id)
+      assert_received {:refund_post, %{"transaction" => 123_456_789, "amount" => ^amount}}
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
+      assert Repo.get!(Store.Digital.DownloadGrant, first.id).status == :revoked
+      assert Repo.get!(Store.Digital.DownloadGrant, other.id).status == :active
+      assert fetch_order!(id).state == :paid
+      remaining = ctx.original.grand_total_minor - amount
+
+      assert {:ok, final} =
+               Payments.request_refund(
+                 %{
+                   attrs
+                   | requested_amount_minor: remaining,
+                     reason: "remaining balance",
+                     line_item_ids: []
+                 },
+                 opts
+               )
+
+      stub_refund_lookup(
+        Map.put(replacement_refund_data(final, ctx.intent), :provider_refund_id, 124),
+        "processed"
+      )
+
+      assert :ok = Payments.PaystackRefundDispatch.run_for_system(final.id)
+      assert_received {:refund_post, %{"transaction" => 123_456_789, "amount" => ^remaining}}
+      assert fetch_order!(id).state == :refunded
+      assert {:error, _} = IssueGrantsForPaidOrderWorker.perform(job)
+      assert Repo.get!(Store.Digital.DownloadGrant, other.id).status == :revoked
+      assert fetch_order!(ctx.original.id) == ctx.original
+      assert Repo.get!(PaymentIntent, ctx.intent.id) == ctx.intent
+    end
+
+    defp change_download!(record, attrs) do
+      record
+      |> Ash.Changeset.for_update(:update, attrs, context: %{system?: true})
+      |> Ash.update!(domain: Store.Digital, authorize?: false, context: %{system?: true})
+    end
+
+    defp digital_grants(actor) do
+      {:ok, query} = DownloadGrantIndexQuery.new(%{})
+      {:ok, grants} = DigitalFacade.list_download_grants_for_user(actor, query)
+      grants
+    end
+
+    @tag :digital_replacement
+    test "only explicit stepped-up digital approval can use an intact charge", ctx do
+      %{input: input, admin: admin, original: original} = ctx
+
+      assert {:error, _} =
+               replace_late(admin, %{input | delivery: :physical, digital_approval: nil})
+
+      assert {:error, _} = replace_late(admin, %{input | digital_approval: nil})
+
+      assert {:error, %{code: "FORBIDDEN"}} =
+               PaymentsFacade.review_late_digital_for_admin(
+                 review_staff!(),
+                 input,
+                 recent_step_up()
+               )
+
+      assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+               PaymentsFacade.review_late_digital_for_admin(admin, input, %{})
+
+      assert {:error, %{code: "FORBIDDEN"}} = replace_late(review_staff!(), input)
+
+      assert {:error, %{code: "STEP_UP_REQUIRED"}} =
+               PaymentsFacade.replace_late_checkout_for_admin(admin, input, %{})
+
+      assert {:error, _} = replace_late(admin, %{input | availability_confirmed?: false})
+      assert {:error, _} = replace_late(admin, %{input | customer_confirmed?: false})
+
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 admin,
+                 late_refund_input(input.payment_attempt_id, 100, original.grand_total_minor),
+                 recent_step_up()
+               )
+
+      assert {:error, %{code: "STALE_RECORD"}} = replace_late(admin, input)
+      assert fetch_order!(original.id).state == :cancelled
+      assert payment_application_count(original.id) == 0
+      assert [] == grant_jobs(%{"order_id" => original.id})
+
+      assert [] ==
+               Repo.query!(
+                 "SELECT 1 FROM late_checkout_allocations WHERE order_id=$1::text::uuid",
+                 [original.id]
+               ).rows
+    end
+  end
+
   test "late replacement requires an admin, recent step-up and both confirmations" do
     {_checkout, attempt_id} = cancelled_late_checkout!()
     admin = reservation_staff!(:admin)
@@ -2033,8 +2294,15 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     stock = replacement_stock(variant_id)
     input = replacement_input(attempt_id)
 
+    assert {:error, %{code: "VALIDATION_ERROR"}} =
+             replace_late(admin, %{input | delivery: :digital, digital_approval: %{}})
+
     assert {:ok, %{order_id: replacement_id, replayed?: false}} = replace_late(admin, input)
     assert {:ok, %{order_id: ^replacement_id, replayed?: true}} = replace_late(admin, input)
+
+    assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} =
+             replace_late(admin, %{input | delivery: :digital, digital_approval: %{}})
+
     assert {:error, _} = replace_late(reservation_staff!(:super_admin), input)
     assert {:error, _} = replace_late(admin, replacement_input(attempt_id))
     assert fetch_order!(original.id) == original

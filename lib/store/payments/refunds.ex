@@ -123,6 +123,7 @@ defmodule Store.Payments.Refunds do
          :ok <- ensure_matching_provider(request.provider, payment_intent.provider),
          :ok <- authorize_capture(request, payment_intent, actor, context, authorize?),
          {:ok, order} <- fetch_order(request.order_id),
+         :ok <- validate_replacement_scope(request, payment_intent, order),
          :ok <- ensure_matching_currency(request.currency, payment_intent.currency),
          {:ok, existing_refund} <-
            find_refund_by_idempotency_key_for_update(request.idempotency_key),
@@ -140,6 +141,24 @@ defmodule Store.Payments.Refunds do
     else
       {:error, %Error{} = error} -> Repo.rollback(error)
       {:error, other} -> Repo.rollback(other)
+    end
+  end
+
+  defp validate_replacement_scope(_, %{order_id: id}, %{id: id}), do: :ok
+  defp validate_replacement_scope(_, _, %{billing_country_code: nil}), do: :ok
+
+  defp validate_replacement_scope(%{scope_kind: :shipping_refund}, _, _),
+    do: {:error, Error.new("REFUND_NOT_ALLOWED", "Digital replacements have no shipping charge")}
+
+  defp validate_replacement_scope(%{line_item_ids: []}, _, _), do: :ok
+
+  defp validate_replacement_scope(%{line_item_ids: ids}, _, order) do
+    query = OrderLineItem |> Ash.Query.filter(expr(order_id == ^order.id and id in ^ids))
+
+    with {:ok, count} <- Ash.count(query, domain: Store.Orders, authorize?: false) do
+      if count == length(ids),
+        do: :ok,
+        else: {:error, Error.new("REFUND_NOT_ALLOWED", "Select lines from the replacement order")}
     end
   end
 
@@ -690,8 +709,10 @@ defmodule Store.Payments.Refunds do
       |> Ash.Query.lock("FOR NO KEY UPDATE")
 
     with {:ok, order} <- Ash.read_one(query, domain: Store.Orders, authorize?: false),
-         {:ok, remaining} <- refundable_remaining_minor(order.id, refund.payment_intent_id, gross) do
-      finish_replacement(order, remaining)
+         {:ok, remaining} <- refundable_remaining_minor(order.id, refund.payment_intent_id, gross),
+         {:ok, settled, notifications} <- finish_replacement(order, remaining),
+         :ok <- revoke_replacement_grants(refund, settled) do
+      {:ok, notifications}
     end
   end
 
@@ -699,13 +720,16 @@ defmodule Store.Payments.Refunds do
     order
     |> Ash.Changeset.for_update(:mark_refunded, %{}, context: %{system?: true})
     |> Ash.update(domain: Store.Orders, authorize?: false, return_notifications?: true)
-    |> case do
-      {:ok, _, notifications} -> {:ok, notifications}
-      {:error, _} = error -> error
-    end
   end
 
-  defp finish_replacement(_, _), do: {:ok, []}
+  defp finish_replacement(order, _), do: {:ok, order, []}
+
+  defp revoke_replacement_grants(_, %Order{billing_country_code: nil}), do: :ok
+
+  defp revoke_replacement_grants(refund, order) do
+    with {:ok, _} <- DigitalFacade.apply_locked_refund_revocation_for_system(refund, order),
+         do: :ok
+  end
 
   defp after_refund_commit(%Refund{state: :failed}, _), do: :ok
 

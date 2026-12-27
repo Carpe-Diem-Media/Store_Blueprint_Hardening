@@ -1,5 +1,5 @@
 defmodule Store.Orders.PhysicalReplacement do
-  @moduledoc "Copies finalized physical or subscription-only terms inside the locked late checkout transaction."
+  @moduledoc "Copies finalized commercial terms inside the locked late checkout transaction."
 
   alias Store.Repo
   alias Store.Support.Errors.Error
@@ -46,6 +46,23 @@ defmodule Store.Orders.PhysicalReplacement do
   AND EXISTS (SELECT 1 FROM order_line_items WHERE order_id=original.id)
   """
 
+  @digital """
+  original.state='cancelled' AND original.user_id IS NOT NULL
+  AND original.totals_finalized_at IS NOT NULL AND original.tax_as_of IS NOT NULL
+  AND original.billing_country_code IS NOT NULL AND original.billing_region_code IS NOT NULL
+  AND original.shipping_country_code IS NULL AND original.shipping_rate_id IS NULL
+  AND original.shipping_total_minor=0 AND original.shipping_tax_minor=0
+  AND NOT EXISTS (SELECT 1 FROM order_adjustments WHERE order_id=original.id AND kind='shipping')
+  AND NOT EXISTS (
+    SELECT 1 FROM order_line_items WHERE order_id=original.id AND
+      (digital_only_snapshot IS NOT TRUE OR variant_id_snapshot IS NULL OR quantity <= 0
+       OR subscription_plan_id_snapshot IS NOT NULL OR subscription_plan_revision_id_snapshot IS NOT NULL
+       OR subscription_plan_key_snapshot IS NOT NULL OR subscription_interval_unit_snapshot IS NOT NULL
+       OR subscription_interval_count_snapshot IS NOT NULL OR membership_occurrence_key_snapshot IS NOT NULL
+       OR membership_offer_revision_id_snapshot IS NOT NULL)
+  )
+  """
+
   # Subscription-only checkout does not require a shipping quote. All lines
   # must carry purchased terms and remain ineligible for direct digital access.
   @subscription """
@@ -68,6 +85,22 @@ defmodule Store.Orders.PhysicalReplacement do
 
   @doc false
   def copy_locked!(original_id), do: copy_locked!(original_id, @eligible)
+
+  @doc false
+  def digital_reference(original_id) do
+    case Repo.query!(
+           "SELECT order_ref FROM orders original WHERE id=$1::text::uuid AND #{@digital}
+      AND EXISTS (SELECT 1 FROM order_line_items WHERE order_id=original.id)
+      AND NOT EXISTS (SELECT 1 FROM late_checkout_allocations WHERE order_id=original.id)",
+           [original_id]
+         ).rows do
+      [[reference]] -> reference
+      [] -> unsupported!()
+    end
+  end
+
+  @doc false
+  def copy_digital_locked!(original_id), do: copy_locked!(original_id, @digital)
 
   @doc false
   def copy_subscription_locked!(original_id), do: copy_locked!(original_id, @subscription)

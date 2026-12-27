@@ -166,6 +166,14 @@ WHERE worker = 'Store.Digital.Workers.IssueGrantsForPaidOrderWorker'
 
 Compare the paid line to its product and variant links. Verify the file is correct and safe to distribute before setting its status to active in Admin → Digital Assets. Restore the correct link if missing. Check completed refunds before restoring access. A line excluded by the refund policy must remain without an active grant. For a discarded job, resolve the underlying failure and retry the original job with `Oban.retry_job(job_id)` before pruning. Confirm the buyer receives exactly the eligible downloads. Never initiate another payment. If delivery is impossible, escalate the order for customer contact and refund review. Keep the case open until delivery or financial resolution is confirmed.
 
+## Digital replacement review
+
+This is a domain-only Test Mode workflow. There is no staff web action. Use `Store.Payments.Facade.review_late_digital_for_admin/3` with a replacement-scoped step-up, exact attempt and fresh request UUID. Verify the original reference, owner’s wishes, amount, each purchased line, active file, download count and expiry days. A null limit means no cap for that dimension. Verify the file independently if its content is uncertain. The stored fingerprint cannot prove historical bytes.
+
+Only after staff confirmation pass the unchanged server-held review as `digital_approval` with `delivery: :digital` and both confirmations to `replace_late_checkout_for_admin/3`. A stale review requires a fresh comparison and confirmation. Do not send private locators or the approval payload to a browser.
+
+For a paused replacement, compare the allocation’s approved lines with the current asset records, links and effective defaults. Check refunds first. Restore the exact approved plan only when verified safe. Never substitute a new file, edit the approval, reset a grant or broaden a shared default to clear a pause. The original job checks again hourly after its second failed attempt. Existing grants require a fresh signing request after restoration. Expiry starts on issuance and continues during a pause. If restoration is unsafe or impossible, escalate for customer contact and replacement refund review.
+
 ## Verified webhook recovery
 
 Every minute the ops queue checks up to 50 stale processing jobs and then up to
@@ -280,7 +288,9 @@ Use the paid replacement order and the original intent from its payment applicat
 
 ### Paystack Test Mode refund recovery
 
-For a paid physical replacement, use the replacement order and its payment application's original intent. Confirm the same owner, cancelled original, setup expiry and exact certified transaction against the allocation. The late review queue cannot refund this allocation. Its password proof applies only to unapplied charges. The ordinary refund requires its own recent admin step-up. With dispatch disabled, a local request reserves the amount and replay cannot submit it.
+For a paid physical or digital-only replacement, use the replacement order and its payment application's original intent. Confirm the same owner, cancelled original, setup expiry and exact certified transaction against the allocation. The late review queue cannot refund this allocation. Its password proof applies only to unapplied charges. The ordinary refund requires its own recent admin step-up. With dispatch disabled, a local request reserves the amount and replay cannot submit it.
+
+For downloads, select line items on the paid replacement. There is no shipping charge. Check grant status after settlement. A partial refund follows the configured revocation policy. A full refund must leave no active grant for that replacement. Never issue access manually to bypass a completed refund.
 
 Match the dispatch transaction to the allocation even if more charges share the checkout reference. Escalate missing or conflicting evidence. After settlement check the replacement's negative adjustment and remaining refundable amount. Only a zero balance closes the replacement. The original stays cancelled and other charges remain separate.
 

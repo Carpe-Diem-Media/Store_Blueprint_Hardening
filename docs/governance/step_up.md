@@ -30,6 +30,8 @@ The queue uses a separate CSRF-protected password POST to `/admin/late-checkouts
 
 The same replacement proof authorizes explicit [subscription-only preparation and per-line consent](checkout_interlocks.md#45-late-subscription-authorization-evidence). It grants no general or refund authority. Opening the queue cannot initiate verification. The separate [final subscription approval](checkout_interlocks.md#47-subscription-only-replacement-allocation) rechecks the same replacement proof under lock, including after stock waits. It requires fresh customer and availability confirmations for the whole order.
 
+The [digital-only domain command](checkout_interlocks.md#48-digital-only-replacement-approval) requires the same replacement authority for review and approval. Both recheck after catalog waits. Review alone cannot allocate a charge. There is no digital replacement web action.
+
 Bind the proof to the authenticated login on mount. Revalidate the live login, current admin or super admin role, clock and 15-minute window under the original order and intent locks. Only a separate [explicit replacement approval](checkout_interlocks.md#44-linked-physical-replacement) can allocate the charge.
 
 ## Late checkout refund approvals

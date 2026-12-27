@@ -125,6 +125,15 @@ Use the physical replacement lock order, step-up, confirmations, full balance, s
 
 Commit one late_subscription_starts row per line with the allocation, consent, original and replacement lines and agreed UTC instant. Only the receipt enters paid handoffs. Recovery replays those recorded handoffs. Allocation alone grants no access and queues no shipment or renewal. The [first-period activation worker](subscription_scheduling_terms.md#replacement-first-period) must revalidate each individual schedule when due. Never use ordinary same-order activation for the original intent.
 
+### 4.8 Digital-only replacement approval
+
+Use the staff-approved assets and limits. Pause on changes. Only signed-in, finalized, billing-only orders with one-time digital lines qualify. Apply the authority, exact charge, balance, cancellation and single-allocation rules in §4.4. Exclude mixed, membership and subscription purchases. Keep this command off the web.
+
+1. A stepped-up admin or super admin reviews the eligible downloads for every frozen line. Resolve active product and variant links with ordinary precedence. Bind the actor, request, payment attempt, original reference, amount, currency, line number, variant, quantity and title to the review. Include each asset’s ID, key, title, content type, size, identity fingerprint and effective expiry days and download cap, including defaults. Keep the review server-side. Review alone has no paid effects.
+2. Require the exact reviewed snapshot and explicit customer and availability confirmations. Under the order and intent locks, lock catalog targets, links and assets, then compare the entire current review. Reject drift. Save the approval on the allocation with the copied commercial terms, paid application, audit, receipt handoff and unique grant job in one transaction. No shipping, inventory or new payment. Exact replay returns the linked order without reissuing. Changed approval requires a new review before allocation and cannot overwrite a committed decision.
+3. Before issuing or retrying, compare the whole resolved plan against the allocation under the replacement order and catalog locks. Pause on any missing, changed or additional download or changed effective limit. Apply [refund exclusions](refund_semantics.md#33-paid-linked-replacements) before writing ordinary owner-bound DownloadGrants. Expiry runs from issuance. Never reset counters, expiry or revocation on replay.
+4. Before signing, recheck the plan and sign only the compared asset for that grant and line. The fingerprint covers the storage provider, bucket, object key and recorded checksum when present. This evidence establishes the approved metadata only. Checkout did not snapshot historical files and Store cannot detect a byte overwrite with unchanged metadata. Follow [restoration procedures](../operations/production_runbook.md#digital-replacement-review) on discrepancies.
+
 ## 5) Side effects exactly-once (MUST)
 All “paid” side effects must be guarded by a durable idempotency record:
 - inventory reservation consume
