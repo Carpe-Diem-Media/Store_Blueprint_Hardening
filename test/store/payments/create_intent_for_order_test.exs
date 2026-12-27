@@ -1996,7 +1996,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     }
   end
 
+  @endpoint StoreWeb.Endpoint
+  @review_downloads "button[phx-click=review_downloads]"
+  @approve_downloads "form[phx-submit=approve_downloads]"
+  @digital_checks %{
+    "customer_confirmed" => "true",
+    "availability_confirmed" => "true",
+    "content_confirmed" => "true"
+  }
+
   describe "digital-only late replacement" do
+    import Phoenix.LiveViewTest
+    import Phoenix.ConnTest
+
     setup do
       {variant, admin, _} = published_variant_with_admin!("ZAR", :digital)
       {second, _, _} = published_variant_with_admin!("ZAR", :digital)
@@ -2033,6 +2045,163 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         intent: Repo.get_by!(PaymentIntent, order_id: checkout.order_id),
         variants: [variant, second]
       }
+    end
+
+    @tag :digital_queue
+    test "the queue approves only the reviewed files and limits once", ctx do
+      [link | _] = ctx.links
+      change_download!(link, %{grant_max_downloads: 2, grant_expires_in_days: 1})
+      {verified, view, path} = digital_queue(ctx)
+      refute has_element?(view, @approve_downloads)
+      refute has_element?(view, "[phx-submit=replace_checkout]")
+      refute has_element?(view, "[phx-click=prepare_subscription]")
+      refute has_element?(view, "[phx-submit=reserve_refund]")
+      html = view |> element(@review_downloads) |> render_click()
+      assert html =~ ctx.original.order_ref
+      assert html =~ "Phase 21 Pay Product"
+      assert html =~ "Expires 1 day after grant issuance"
+      assert html =~ "2 signed links"
+      assert html =~ "Expires 30 days after grant issuance"
+      assert html =~ "No signed link cap"
+      assert html =~ "cannot count completed transfers"
+
+      for line <- ctx.input.digital_approval["lines"], file <- line["assets"] do
+        assert html =~ file["key"]
+        refute html =~ file["identity"]
+        refute html =~ file["id"]
+      end
+
+      for private <- [
+            ctx.input.payment_attempt_id,
+            ctx.intent.id,
+            "123456789",
+            "downloads-bucket",
+            "assets/phase24.pdf"
+          ] do
+        refute html =~ private
+      end
+
+      assert [] == digital_allocations(ctx)
+      {:ok, stale, _} = live(recycle(verified), path)
+      stale |> element(@review_downloads) |> render_click()
+
+      assert view
+             |> form(@approve_downloads, @digital_checks)
+             |> render_submit(%{
+               "payment_attempt_id" => Ash.UUIDv7.generate(),
+               "digital_approval" => %{},
+               "delivery" => "physical"
+             }) =~ "Downloads queued. No new charge was made."
+
+      refute has_element?(view, @approve_downloads)
+      refute has_element?(view, @review_downloads)
+
+      assert stale |> form(@approve_downloads, @digital_checks) |> render_submit() =~
+               "Digital approval paused"
+
+      assert [[id, approval]] = digital_allocations(ctx)
+      assert approval["attempt"] == ctx.input.payment_attempt_id
+      assert approval["actor"] == ctx.admin.id
+      assert fetch_order!(ctx.original.id).state == :cancelled
+      assert fetch_order!(id).state == :paid
+      assert payment_application_count(id) == 1
+      assert [job] = grant_jobs(%{"order_id" => id})
+      assert [] == digital_grants(ctx.buyer)
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
+      assert [_, _] = grants = digital_grants(ctx.buyer)
+      assert Enum.all?(grants, &(&1.order_id == id))
+      assert [] == digital_grants(ctx.admin)
+    end
+
+    @tag :digital_queue
+    test "fresh review keys, confirmations and current limits are mandatory", ctx do
+      {_, view, _} = digital_queue(ctx)
+
+      for field <- Map.keys(@digital_checks) do
+        view |> element(@review_downloads) |> render_click()
+
+        assert view
+               |> form(@approve_downloads, Map.delete(@digital_checks, field))
+               |> render_submit() =~ "Digital approval paused"
+
+        refute has_element?(view, @approve_downloads)
+      end
+
+      [old] =
+        view
+        |> element(@review_downloads)
+        |> render_click()
+        |> LazyHTML.from_document()
+        |> LazyHTML.query(@approve_downloads <> " input[name=request_id]")
+        |> LazyHTML.attribute("value")
+
+      view |> element(@review_downloads) |> render_click()
+
+      assert render_submit(view, "approve_downloads", Map.put(@digital_checks, "request_id", old)) =~
+               "Digital approval paused"
+
+      view |> element(@review_downloads) |> render_click()
+      change_download!(hd(ctx.links), %{grant_max_downloads: 7})
+
+      assert view |> form(@approve_downloads, @digital_checks) |> render_submit() =~
+               "Review the files and limits again"
+
+      refute has_element?(view, @approve_downloads)
+      assert view |> element(@review_downloads) |> render_click() =~ "7 signed links"
+      asset = Repo.get!(DigitalAsset, hd(ctx.links).digital_asset_id)
+      change_download!(asset, %{status: :archived})
+
+      assert view |> form(@approve_downloads, @digital_checks) |> render_submit() =~
+               "A file is unavailable"
+
+      refute has_element?(view, @approve_downloads)
+      assert [] == digital_allocations(ctx)
+    end
+
+    @tag :digital_queue
+    test "support, refund proof and a revoked login cannot approve downloads", ctx do
+      {verified, view, path} = digital_queue(ctx)
+
+      refund =
+        post(queue_session(ctx.admin), "/admin/late-checkouts/step-up", %{
+          "password" => "Password123!"
+        })
+
+      for session <- [queue_session(review_staff!()), recycle(refund)] do
+        {:ok, reader, _} = live(session, path)
+        refute has_element?(reader, @review_downloads)
+        refute has_element?(reader, @approve_downloads)
+      end
+
+      view |> element(@review_downloads) |> render_click()
+      assert redirected_to(delete(recycle(verified), "/sign-out")) == "/"
+
+      assert view |> form(@approve_downloads, @digital_checks) |> render_submit() =~
+               "Digital approval paused"
+
+      refute has_element?(view, @review_downloads)
+      assert [] == digital_allocations(ctx)
+    end
+
+    defp digital_queue(ctx) do
+      path = "/admin/late-checkouts?order_ref=#{ctx.original.order_ref}"
+      session = queue_session(ctx.admin)
+      {:ok, locked, _} = live(session, path)
+      assert has_element?(locked, "#replacement-step-up")
+      refute has_element?(locked, @review_downloads)
+
+      verified =
+        post(session, "/admin/late-checkouts/replacement-step-up", %{"password" => "Password123!"})
+
+      {:ok, view, _} = live(recycle(verified), path)
+      {verified, view, path}
+    end
+
+    defp digital_allocations(ctx) do
+      Repo.query!(
+        "SELECT replacement_order_id::text, digital_approval FROM late_checkout_allocations WHERE order_id=$1::text::uuid",
+        [ctx.original.id]
+      ).rows
     end
 
     @tag :digital_replacement
@@ -2765,7 +2934,6 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     }
   end
 
-  @endpoint StoreWeb.Endpoint
   @prepare "button[phx-click=prepare_subscription]"
   @consent_form "form[phx-submit=record_consent]"
   @approve_subscription "form[phx-submit=approve_subscription]"

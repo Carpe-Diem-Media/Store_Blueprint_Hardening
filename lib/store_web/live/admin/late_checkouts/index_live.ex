@@ -4,7 +4,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
 
   alias Store.Accounts.LateRefundStepUp
   alias Store.Payments.Facade
-  alias Store.Payments.Inputs.ReplaceLateSubscriptionInput
+  alias Store.Payments.Inputs.{ReplaceLateCheckoutInput, ReplaceLateSubscriptionInput}
   alias Store.Payments.LateSubscriptionPreparation
   alias StoreWeb.Params.Admin.LateCheckoutParams
 
@@ -53,13 +53,18 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
          assign(socket,
            rows: display,
            preparation: nil,
+           digital_review: nil,
            order_ref: query.order_ref || "",
            next: next,
            query: query,
            error: nil,
            needs_replacement_proof:
              match?({:error, %{code: "STEP_UP_REQUIRED"}}, replacement_access) and
-               Enum.any?(visible, &(&1["replacement_eligible"] || &1["subscription_eligible"])),
+               Enum.any?(
+                 visible,
+                 &(&1["replacement_eligible"] || &1["subscription_eligible"] ||
+                     &1["digital_eligible"])
+               ),
            needs_proof: match?({:error, %{code: "STEP_UP_REQUIRED"}}, access)
          )}
 
@@ -83,6 +88,9 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         row["replacement_eligible"] ->
           Map.put(visible, "replacement_request_id", Ash.UUIDv7.generate())
 
+        row["digital_eligible"] ->
+          Map.put(visible, "digital_review_id", Ash.UUIDv7.generate())
+
         row["subscription_eligible"] ->
           Map.put(visible, "prepare_id", Ash.UUIDv7.generate())
 
@@ -103,6 +111,47 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     do: %{late_replacement_step_up: socket.assigns.replacement_proof}
 
   @impl true
+  def handle_event("review_downloads", params, socket) do
+    with key when is_binary(key) <- params["request_id"],
+         %{} = row <- Enum.find(socket.assigns.rows, &(&1["digital_review_id"] == key)),
+         input = %ReplaceLateCheckoutInput{
+           delivery: :digital,
+           request_id: Ash.UUIDv7.generate(),
+           payment_attempt_id: row["payment_attempt_id"]
+         },
+         {:ok, approval} <-
+           Facade.review_late_digital_for_admin(
+             socket.assigns.current_user,
+             input,
+             replacement_proof(socket)
+           ) do
+      review = %{input: %{input | digital_approval: approval}, observed_at: row["observed_at"]}
+      {:noreply, assign(socket, preparation: nil, digital_review: review)}
+    else
+      reason -> digital_error(socket, reason)
+    end
+  end
+
+  def handle_event("approve_downloads", params, socket) do
+    with %{input: reviewed} <- socket.assigns.digital_review,
+         {:ok, input} <- LateCheckoutParams.digital_approval(params, reviewed),
+         {:ok, _} <-
+           Facade.replace_late_checkout_for_admin(
+             socket.assigns.current_user,
+             input,
+             replacement_proof(socket)
+           ) do
+      socket
+      |> put_flash(
+        :info,
+        "Paid replacement created for #{input.digital_approval["order_ref"]}. Downloads queued. No new charge was made."
+      )
+      |> load_page(socket.assigns.query)
+    else
+      reason -> digital_error(socket, reason)
+    end
+  end
+
   def handle_event("prepare_subscription", params, socket) do
     with key when is_binary(key) <- params["request_id"],
          %{} = row <- Enum.find(socket.assigns.rows, &(&1["prepare_id"] == key)),
@@ -249,9 +298,34 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
     end
   end
 
+  defp digital_error(socket, reason) do
+    guidance =
+      case reason do
+        {:error, %{code: "DIGITAL_GRANT_DENIED"}} ->
+          "A file is unavailable. Verify the original content in Digital Assets before reviewing again."
+
+        {:error, %{code: "STALE_RECORD"}} ->
+          "Check the payment balance. Review the files and limits again. If they changed, confirm the new terms with the customer before proceeding."
+
+        :error ->
+          "Review the files again and confirm all three checks on the current form."
+
+        _ ->
+          "Check replacement access and the latest payment status before reviewing again."
+      end
+
+    socket
+    |> put_flash(:error, "Digital approval paused. " <> guidance)
+    |> load_page(socket.assigns.query)
+  end
+
   defp assign_review(socket, row, lines) do
     approval = ReplaceLateSubscriptionInput.from_review(row["payment_attempt_id"], lines)
-    assign(socket, preparation: %{row: row, lines: lines, approval: approval})
+
+    assign(socket,
+      digital_review: nil,
+      preparation: %{row: row, lines: lines, approval: approval}
+    )
   end
 
   defp consent_error(socket) do
@@ -273,6 +347,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
      assign(socket,
        rows: [],
        preparation: nil,
+       digital_review: nil,
        needs_replacement_proof: false,
        needs_proof: false,
        order_ref: "",
@@ -311,7 +386,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
           :if={@needs_replacement_proof}
           id="replacement-step-up"
           action={~p"/admin/late-checkouts/replacement-step-up"}
-          description="Unlock physical replacements and subscription consent for 15 minutes. Review each payment separately."
+          description="Unlock physical and digital replacements and subscription consent for 15 minutes. Review each payment separately."
           label="Confirm for replacements"
         />
         <form
@@ -349,6 +424,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         >
           No late payments found.
         </p>
+        <.digital_review :if={@digital_review} review={@digital_review} />
         <.subscription_review :if={@preparation} review={@preparation} />
         <div
           :if={@rows != []}
@@ -401,6 +477,16 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
                     Manual review required. Do not resubmit.
                   </p>
                   <p :if={row["replacement_ref"]}>Replacement {row["replacement_ref"]}</p>
+                  <button
+                    :if={row["digital_review_id"]}
+                    type="button"
+                    phx-click="review_downloads"
+                    phx-value-request_id={row["digital_review_id"]}
+                    phx-disable-with="Checking downloads…"
+                    class="min-h-11 py-2 underline hover:decoration-2 focus-visible:outline-2 active:opacity-80"
+                  >
+                    Review downloads
+                  </button>
                   <button
                     :if={row["prepare_id"]}
                     type="button"
@@ -488,6 +574,91 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
         @line.term
       )}. {anchor(@line.input.interval_unit, @line.anchor)} Billing timezone {@line.input.billing_timezone}.
     </p>
+    """
+  end
+
+  defp expiry(nil), do: "No grant expiry"
+  defp expiry(1), do: "Expires 1 day after grant issuance"
+  defp expiry(days), do: "Expires #{days} days after grant issuance"
+  defp link_cap(nil), do: "No signed link cap"
+  defp link_cap(1), do: "1 signed link"
+  defp link_cap(count), do: "#{count} signed links"
+
+  defp digital_review(assigns) do
+    assigns = assign(assigns, :approval, assigns.review.input.digital_approval)
+
+    ~H"""
+    <section
+      id={"digital-review-#{@review.input.request_id}"}
+      tabindex="-1"
+      phx-mounted={JS.focus()}
+      class="mt-6 rounded-lg border border-neutral-600 bg-neutral-950 p-4 text-sm text-neutral-200 shadow-lg focus-visible:outline-2"
+    >
+      <h2 class="text-lg font-semibold">Digital replacement · {@approval["order_ref"]}</h2>
+      <p class="mt-1 tabular-nums">
+        Test Mode payment of {amount(@approval["amount_minor"], @approval["currency"])} observed {utc(
+          @review.observed_at
+        )}.
+      </p>
+      <div
+        :for={line <- @approval["lines"]}
+        class="mt-4 border-t border-neutral-700 pt-3 wrap-anywhere"
+      >
+        <h3 class="font-semibold">Item {line["line"]} · {line["title"]} × {line["quantity"]}</h3>
+        <ul class="mt-2 space-y-2">
+          <li :for={file <- line["assets"]} class="grid gap-1 sm:grid-cols-2 sm:gap-4">
+            <div>
+              <p class="font-medium text-neutral-100">{file["title"]}</p>
+              <p class="text-neutral-300">{file["key"]} · {file["type"]} · {file["bytes"]} bytes</p>
+            </div>
+            <div>
+              <p>{expiry(file["ttl_days"])}</p>
+              <p>{link_cap(file["max_downloads"])}</p>
+            </div>
+          </li>
+        </ul>
+      </div>
+      <p class="mt-4 text-neutral-300">
+        Verify each file in Digital Assets using its catalog key. Each authorized link counts, even if the response is lost. A link can be reused until it expires. Store cannot count completed transfers.
+      </p>
+      <form
+        id={"approve-downloads-#{@review.input.request_id}"}
+        phx-submit="approve_downloads"
+        class="mt-4 grid gap-2"
+      >
+        <input type="hidden" name="request_id" value={@review.input.request_id} />
+        <p>
+          Use this payment to create a paid replacement and queue downloads for the original customer.
+          The original order stays cancelled. No new checkout or charge. Changes to files or limits pause delivery.
+        </p>
+        <label
+          :for={
+            {name, label} <- [
+              {"customer_confirmed", "The original customer wants this replacement."},
+              {"availability_confirmed", "I verified every file is available."},
+              {"content_confirmed",
+               "I checked the contents of every file and verified the limits shown."}
+            ]
+          }
+          class="flex items-start gap-2 py-1"
+        >
+          <input
+            type="checkbox"
+            name={name}
+            value="true"
+            required
+            class="mt-1 focus-visible:outline-2"
+          />{label}
+        </label>
+        <button
+          type="submit"
+          phx-disable-with="Creating replacement…"
+          class="min-h-11 justify-self-start rounded bg-neutral-100 px-4 py-2 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+        >
+          Create paid digital replacement
+        </button>
+      </form>
+    </section>
     """
   end
 
