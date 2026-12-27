@@ -17,6 +17,12 @@ RELEASE = ROOT + "/release"
 VERSION = RELEASE + "/releases/0.1.0"
 LAUNCHER = "/opt/jc381-writer-launch"
 EXPR = "Store.Release.membership_writer_boundary_probe()"
+MARKER = "WRITER_IDENTITY_VERIFIED"
+# Only the separate root-installed fixture command selects the rollback proof.
+if __file__ == "/opt/jc274-rollback-launch":
+    LAUNCHER = __file__
+    EXPR = 'Code.require_file("/opt/store-membership-writer/release/model_b_transaction_probe.exs")'
+    MARKER = "WRITER_ROLLBACK_VERIFIED"
 
 
 def secure_path(path):
@@ -115,10 +121,14 @@ def main():
         output, _ = process.communicate(timeout=15)
         if process.returncode in (41, 42):
             sys.exit(process.returncode)
-        if process.returncode:
+        rollback = MARKER == "WRITER_ROLLBACK_VERIFIED"
+        contention = rollback and process.returncode == 43
+        if rollback and process.returncode == 44:
+            sys.exit(44)
+        if process.returncode and not contention:
             raise RuntimeError("writer failed")
         result = json.loads(output)
-        if (result.get("status") != "WRITER_IDENTITY_VERIFIED"
+        if (result.get("status") != ("MANIFEST_LOCK_TIMEOUT" if contention else MARKER)
                 or not isinstance(result.get("executable_paths"), list)
                 or not result["executable_paths"]):
             raise RuntimeError("writer attestation failed")
@@ -130,7 +140,10 @@ def main():
     paths = set(result["executable_paths"])
     if not set(manifest["required"]) <= paths <= set(manifest["allowed"]):
         raise RuntimeError("unverified native mappings")
-    print("WRITER_IDENTITY_VERIFIED")
+    if contention:
+        print("MANIFEST_LOCK_TIMEOUT", file=sys.stderr)
+        sys.exit(43)
+    print(MARKER)
 
 
 if __name__ == "__main__":

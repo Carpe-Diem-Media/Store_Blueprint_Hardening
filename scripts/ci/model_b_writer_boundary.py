@@ -25,6 +25,7 @@ ROOT = pathlib.Path('/opt/store-membership-writer')
 NAMES = ('jc381_operator', 'jc381_writer', 'jc381_runtime')
 UIDS = (25101, 25102, 25103)
 LAUNCHER = pathlib.Path('/opt/jc381-writer-launch')
+ROLLBACK = pathlib.Path('/opt/jc274-rollback-launch')
 SUDOERS = pathlib.Path('/etc/sudoers.d/jc381-writer-boundary')
 
 
@@ -380,8 +381,8 @@ def check_detached_child(marker):
     print('PASS timeout detached_writer_child_reaped', flush=True)
 
 
-def positive_and_inspection(config):
-    invocation = as_user('jc381_operator', 'sudo', '-n', str(LAUNCHER))
+def positive_and_inspection(config, launcher=LAUNCHER, marker=b'WRITER_IDENTITY_VERIFIED'):
+    invocation = as_user('jc381_operator', 'sudo', '-n', str(launcher))
     process = subprocess.Popen(invocation, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     beam = None
     deadline = time.monotonic() + 12
@@ -427,10 +428,35 @@ def positive_and_inspection(config):
     out, err = process.communicate(timeout=30)
     if secret in out + err or cookie in out + err:
         raise RuntimeError('sensitive output')
-    if process.returncode != 0 or out.strip() != b'WRITER_IDENTITY_VERIFIED':
+    if launcher == ROLLBACK and process.returncode in (43, 44):
+        verify_quiescent()
+        if process.returncode == 43 and not out and err.strip() == b'MANIFEST_LOCK_TIMEOUT':
+            sys.exit(43)
+        sys.exit(44)
+    if process.returncode != 0 or out.strip() != marker:
         raise RuntimeError('authorized writer attestation failed')
     print(f'PASS actual_writer_uid={UIDS[1]} runtime_uid={UIDS[2]} argv_redacted environment_denied', flush=True)
     print('PASS authorized_operator restricted_database_identity no_listeners', flush=True)
+
+
+def protected_rollback(config):
+    # Same audited supervisor, different fixed path and output contract. Only
+    # installed after the identity proof and its negative controls pass.
+    with ROLLBACK.open('xb') as stream:
+        stream.write(LAUNCHER.read_bytes())
+    os.chmod(ROLLBACK, 0o755)
+    with SUDOERS.open('a', encoding='ascii') as stream:
+        stream.write('jc381_operator ALL=(root) NOPASSWD: NOSETENV: /opt/jc274-rollback-launch ""\n')
+    command(['visudo', '-cf', str(SUDOERS)])
+    for user in ('jc381_operator', 'jc381_runtime'):
+        denied(as_user(user, str(ROLLBACK)))
+        denied(as_user(user, 'test', '-w', str(ROLLBACK)))
+        denied(as_user(user, 'test', '-r', str(ROOT / 'release/model_b_transaction_probe.exs')))
+    sudo_denied('jc381_runtime', str(ROLLBACK))
+    sudo_denied('jc381_operator', str(ROLLBACK), 'extra')
+    positive_and_inspection(config, ROLLBACK, b'WRITER_ROLLBACK_VERIFIED')
+    verify_quiescent()
+    print('PASS restricted_manifest_lock_recheck_tax_one_backend_rollback', flush=True)
 
 
 def main():
@@ -444,7 +470,7 @@ def main():
     canary = cfg.pop('canary').encode()
     runtime_password = cfg.pop('runtime_password')
     audit_release(source, canary)
-    if any(os.path.lexists(p) for p in (ROOT, SUDOERS, LAUNCHER)):
+    if any(os.path.lexists(p) for p in (ROOT, SUDOERS, LAUNCHER, ROLLBACK)):
         raise RuntimeError('fixture destination already exists')
     verify_quiescent()
     created = []
@@ -466,9 +492,12 @@ def main():
         failure_and_cleanup()
         timeout_and_detached_cleanup()
         verify_quiescent()
+        if (source / 'model_b_transaction_probe.exs').is_file():
+            protected_rollback(cfg)
         print('PASS all_fixture_uids_and_elevated_descendants_reaped', flush=True)
     finally:
         SUDOERS.unlink(missing_ok=True)
+        ROLLBACK.unlink(missing_ok=True)
         LAUNCHER.unlink(missing_ok=True)
         if ROOT.exists():
             shutil.rmtree(ROOT)

@@ -10,33 +10,7 @@ import subprocess
 import time
 
 
-def verify_allocations(h):
-    env = os.environ.copy()
-    env.update(PGUSER=h.MIGRATOR, PGPASSWORD=h.PASSWORDS[h.MIGRATOR], MODEL_B_MIGRATION_STAGE="baseline")
-    migration = subprocess.run(
-        ["mix", "run", "--no-start", "scripts/ci/model_b_migrate.exs"],
-        env=env, capture_output=True, text=True, timeout=600, check=False,
-    )
-    if migration.returncode:
-        diagnostic = migration.stderr + migration.stdout
-        for secret in list(h.PASSWORDS.values()) + [h.ADMIN_PASSWORD]:
-            if secret:
-                diagnostic = diagnostic.replace(secret, "[REDACTED]")
-        print(diagnostic[-6000:], flush=True)
-        raise RuntimeError("actual Store migration failed under isolated migrator")
-    print("PASS actual Store schema migrated under owner by migrator login", flush=True)
-
-    def owner(statement):
-        return h.sql(h.MIGRATOR, f"SET ROLE {h.OWNER};\n" + statement)
-
-    from model_b_runtime_acl_security import legacy_write_cost
-    legacy_write_cost(owner, 'accepted_main')
-    env['MODEL_B_MIGRATION_STAGE'] = 'preflight'
-    staged = subprocess.run(['mix', 'run', '--no-start', 'scripts/ci/model_b_migrate.exs'],
-                            env=env, capture_output=True, text=True, timeout=180, check=False)
-    if staged.returncode:
-        raise RuntimeError('allocation pre-trigger staging failed')
-
+def install_fixture_grants(h, owner):
     owner(f"""
       GRANT USAGE ON SCHEMA public TO {h.RUNTIME}, {h.DIRECT_RUNTIME}, {h.WRITER}, {h.MAINTAINER};
       GRANT SELECT ON public.orders, public.order_line_items, public.order_adjustments,
@@ -67,6 +41,36 @@ def verify_allocations(h):
       GRANT EXECUTE ON FUNCTION public.membership_allocation_lock_orders(uuid[],uuid),
         public.membership_allocation_validate_order(uuid) TO {h.WRITER};
     """)
+
+
+def verify_allocations(h):
+    env = os.environ.copy()
+    env.update(PGUSER=h.MIGRATOR, PGPASSWORD=h.PASSWORDS[h.MIGRATOR], MODEL_B_MIGRATION_STAGE="baseline")
+    migration = subprocess.run(
+        ["mix", "run", "--no-start", "scripts/ci/model_b_migrate.exs"],
+        env=env, capture_output=True, text=True, timeout=600, check=False,
+    )
+    if migration.returncode:
+        diagnostic = migration.stderr + migration.stdout
+        for secret in list(h.PASSWORDS.values()) + [h.ADMIN_PASSWORD]:
+            if secret:
+                diagnostic = diagnostic.replace(secret, "[REDACTED]")
+        print(diagnostic[-6000:], flush=True)
+        raise RuntimeError("actual Store migration failed under isolated migrator")
+    print("PASS actual Store schema migrated under owner by migrator login", flush=True)
+
+    def owner(statement):
+        return h.sql(h.MIGRATOR, f"SET ROLE {h.OWNER};\n" + statement)
+
+    from model_b_runtime_acl_security import legacy_write_cost
+    legacy_write_cost(owner, 'accepted_main')
+    env['MODEL_B_MIGRATION_STAGE'] = 'preflight'
+    staged = subprocess.run(['mix', 'run', '--no-start', 'scripts/ci/model_b_migrate.exs'],
+                            env=env, capture_output=True, text=True, timeout=180, check=False)
+    if staged.returncode:
+        raise RuntimeError('allocation pre-trigger staging failed')
+
+    install_fixture_grants(h, owner)
 
     from model_b_runtime_acl_security import prepare_contract
     prepare_contract(h, owner, env)
