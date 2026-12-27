@@ -377,6 +377,13 @@ defmodule Store.Pricing do
     end
   end
 
+  @doc false
+  @spec tax_rate_candidates_for_system(String.t()) ::
+          {:ok, [TaxShippingContract.TaxRateCandidate.t()]} | {:error, Error.t()}
+  def tax_rate_candidates_for_system(country_code) when is_binary(country_code) do
+    fetch_tax_rate_candidates(country_code, [])
+  end
+
   defp fetch_tax_rate_candidates(country_code, opts) do
     normalized_country = String.upcase(country_code)
     query = Ash.Query.filter(TaxRate, expr(country_code == ^normalized_country))
