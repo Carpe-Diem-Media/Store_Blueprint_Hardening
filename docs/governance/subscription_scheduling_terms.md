@@ -128,7 +128,9 @@ Calculate the first period from the agreed UTC instant using the purchased revis
 
 When a fixed term ends within or exactly at the funded period boundary, persist the terminal boundary on the active subscription in the activation transaction. The ordinary scheduled cancellation worker closes the row at that instant, establishes the non-effective access effect and releases the tier. No customer can rescind the purchased term end. Replaying the worker cannot close the same row twice.
 
-Leave `next_renewal_at` unset. Do not backfill a due date. Keep the paid boundary on the subscription and grant. Ordinary activation still requires a succeeded intent on the paid order.
+Only a newly activated `until_canceled` replacement with the separate [replacement renewal switch](../operations/production_runbook.md#replacement-start-review) and all ordinary Paystack Test Mode dispatch gates enabled receives a `next_renewal_at`. Use the exact end of the agreed first period. Otherwise leave it unset. Never backfill a date on replay or when enabling the switch. Keep the paid boundary on the subscription and grant. Ordinary activation still requires a succeeded intent on the paid order.
+
+The Store Oban sweep uses the same period key and retry rules as ordinary renewals. While paused, skip fresh replacement work and advance the cursor over every scanned row, including a page containing only paused lines. Recheck eligibility on worker execution and inside the dispatch claim. A committed collection still permits exact verification and paid reconciliation. Only verified payment extends the period and access once. Never submit a replacement charge for a fully elapsed period.
 
 ### Replacement renewal claim evidence
 

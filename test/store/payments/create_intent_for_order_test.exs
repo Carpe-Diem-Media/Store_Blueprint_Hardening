@@ -57,6 +57,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Workers.ProcessWebhookReceiptWorker
   alias Store.Workers.ReconcileLateRefundsWorker
   alias Store.Workers.RecoverPaystackCheckoutWorker
+  alias Store.Workers.RunDueSubscriptionRenewalsWorker
 
   setup context do
     cond do
@@ -2597,6 +2598,21 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     setup :late_subscription_case
 
     setup ctx do
+      previous = Application.get_env(:store, :paystack_replacement_renewal_test_mode, false)
+
+      on_exit(fn ->
+        Application.put_env(:store, :paystack_replacement_renewal_test_mode, previous)
+      end)
+
+      if ctx[:replacement_renewal] || ctx[:fixed_term] do
+        Application.put_env(:store, :paystack_renewal_test_mode, true)
+        Application.put_env(:store, :paystack_replacement_renewal_test_mode, true)
+      end
+
+      :ok
+    end
+
+    setup ctx do
       assert {:ok, binding} = LateSubscriptionBinding.prepare_for_system(ctx.input)
       assert_received {:recovery_verify, _, false}
       admin = reservation_staff!(:admin)
@@ -2877,12 +2893,16 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     test "due replacement activates only its funded line with exclusive access end and no renewal",
          ctx do
       alias Store.Entitlements.Types.EntitlementSet
+      Application.put_env(:store, :paystack_renewal_test_mode, true)
+      refute ReplacementStarts.renewals_enabled?()
       {order, [id, later]} = scheduled_replacement!(ctx)
       assert {:ok, :noop} = activate_start(id)
       refute Repo.get_by(Subscription, source_order_id: order)
       start = move_start!(id, -3600)
       assert {:ok, result} = activate_start(id)
       assert result in [:applied, :applied_projection_pending]
+      assert {:ok, :noop} = activate_start(id)
+      Application.put_env(:store, :paystack_replacement_renewal_test_mode, true)
       assert {:ok, :noop} = activate_start(id)
       assert {:ok, :noop} = activate_start(later)
 
@@ -2966,7 +2986,13 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       refute other == ctx.allocation.binding_id
 
       sub = replacement_due!(ctx)
-      args = %{subscription_id: sub.id}
+      boundary = sub.current_period_end_at
+      assert [] = scheduled_replacement_jobs(sub, DateTime.add(boundary, -1, :microsecond))
+      assert [job] = scheduled_replacement_jobs(sub, boundary)
+      args = job.args
+      next_end = DateTime.add(boundary, 86_400)
+      assert args["renewal_key"] == Scheduler.renewal_key(sub.id, next_end)
+      refute_received {:renewal_charge, _}
 
       configure_paystack!(
         ctx.plan.amount_minor,
@@ -2989,18 +3015,78 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert [[binding, "831763", purchase]] = replacement_claims(sub)
       assert binding == ctx.allocation.binding_id
       assert purchase == ctx.intent.id
+      Application.put_env(:store, :paystack_replacement_renewal_test_mode, false)
+      assert {:ok, jobs} = SubscriptionsFacade.list_due_renewal_jobs_for_system(now: boundary)
+
+      assert Enum.any?(
+               jobs,
+               &(&1.subscription_id == sub.id and &1.renewal_key == args["renewal_key"])
+             )
+
       revoke_replacement_card!(sub)
       configure_paystack!(ctx.plan.amount_minor, {:subscription, ctx.email})
       assert :ok = perform_job(ProcessSubscriptionRenewalWorker, args)
       assert_receive {:renewal_verified, ^reference}
       renewed = Repo.get!(Subscription, sub.id)
-      assert renewed.current_period_start_at == sub.current_period_end_at
+      assert renewed.current_period_start_at == boundary
+      assert renewed.current_period_end_at == next_end
+      assert renewed.next_renewal_at == next_end
+      assert active_grant!(renewed).valid_to_at == next_end
+      attempt = Repo.get_by!(Store.Subscriptions.RenewalAttempt, subscription_id: sub.id)
+      assert attempt.renewal_key == args["renewal_key"]
+      Application.put_env(:store, :paystack_replacement_renewal_test_mode, true)
       assert :ok = perform_job(ProcessSubscriptionRenewalWorker, args)
+      assert payment_application_count(attempt.order_id) == 1
 
       assert Repo.get!(Subscription, sub.id).current_period_end_at ==
                renewed.current_period_end_at
 
       assert [[^binding, "831763", ^purchase]] = replacement_claims(sub)
+      refute_received {:renewal_charge, _}
+    end
+
+    @tag replacement_renewal: true
+    test "a paused replacement skips fresh work without hiding the next due subscription", ctx do
+      sub = replacement_due!(ctx)
+      boundary = sub.next_renewal_at
+      [job] = scheduled_replacement_jobs(sub, boundary)
+      Application.put_env(:store, :paystack_replacement_renewal_test_mode, false)
+
+      {variant, plan} = subscription_offer!()
+      now = DateTime.add(boundary, 1, :microsecond)
+
+      %{subscription: ordinary} =
+        Store.SubscriptionsFixtures.create_subscription_fixture!(ctx.user.id, variant, plan, %{
+          provider: :paystack,
+          next_renewal_at: now
+        })
+
+      assert {:ok, %{jobs: [], cursor: cursor}} =
+               SubscriptionsFacade.list_due_renewal_job_page_for_system(
+                 now: now,
+                 limit: 1,
+                 after_id: sub.id,
+                 after_renewal_at: DateTime.add(boundary, -1, :microsecond)
+               )
+
+      assert cursor == %{id: sub.id, timestamp: boundary}
+
+      assert {:ok, %{jobs: [next]}} =
+               SubscriptionsFacade.list_due_renewal_job_page_for_system(
+                 now: now,
+                 limit: 1,
+                 after_id: cursor.id,
+                 after_renewal_at: cursor.timestamp
+               )
+
+      assert next.subscription_id == ordinary.id
+
+      assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+      refute Repo.get_by(Store.Subscriptions.RenewalAttempt, subscription_id: sub.id)
+      assert {:ok, _} = SubscriptionsFacade.cancel_subscription_for_user(ctx.user, sub.id, :now)
+      Application.put_env(:store, :paystack_replacement_renewal_test_mode, true)
+      assert :ok = ProcessSubscriptionRenewalWorker.perform(job)
+      assert [] == replacement_claims(sub)
       refute_received {:renewal_charge, _}
     end
 
@@ -3500,20 +3586,27 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     move_start!(id, -86_400 + 4)
     assert {:ok, :applied} = activate_start(id)
     sub = Repo.get_by!(Subscription, source_order_id: order)
-    assert is_nil(sub.next_renewal_at)
+    assert sub.next_renewal_at == sub.current_period_end_at
+    assert sub.next_renewal_at == DateTime.add(sub.started_at, 86_400)
     configure_paystack!(ctx.plan.amount_minor, {:subscription, ctx.email})
-    Application.put_env(:store, :paystack_renewal_test_mode, true)
-
-    # Scheduling stays disabled in production. Seed only this sandbox occurrence.
-    Repo.query!(
-      "UPDATE subscriptions SET next_renewal_at=current_period_end_at WHERE id=$1::text::uuid",
-      [sub.id]
-    )
 
     wait = DateTime.diff(sub.current_period_end_at, DateTime.utc_now(), :millisecond)
     assert wait < 5000
     Process.sleep(max(0, wait + 2))
     sub
+  end
+
+  defp scheduled_replacement_jobs(sub, now) do
+    assert :ok =
+             perform_job(RunDueSubscriptionRenewalsWorker, %{
+               now: DateTime.to_iso8601(now),
+               after_renewal_at:
+                 DateTime.to_iso8601(DateTime.add(sub.current_period_end_at, -1, :microsecond)),
+               after_id: sub.id,
+               limit: 1
+             })
+
+    all_enqueued(worker: ProcessSubscriptionRenewalWorker, args: %{subscription_id: sub.id})
   end
 
   defp replacement_claims(sub) do

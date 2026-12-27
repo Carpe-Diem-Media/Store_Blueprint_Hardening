@@ -61,12 +61,46 @@ defmodule Store.Subscriptions.ReplacementStarts do
     end
   end
 
+  def renewals_enabled? do
+    Application.get_env(:store, :paystack_replacement_renewal_test_mode, false) == true and
+      LateSubscriptionBinding.enabled?() and Paystack.renewal_dispatch_enabled?()
+  end
+
+  # A disabled gate must still let an already submitted occurrence verify and
+  # reconcile. Filter the scanned page in one query without moving its cursor.
+  def eligible_renewals(subscriptions, worker?) do
+    ids = for %{provider: :paystack, id: id} <- subscriptions, do: Ecto.UUID.dump!(id)
+
+    if ids == [] or (worker? and renewals_enabled?()) do
+      subscriptions
+    else
+      blocked =
+        Repo.query!(
+          """
+          SELECT u.id::text FROM subscriptions u
+          JOIN late_checkout_allocations a ON a.replacement_order_id=u.source_order_id
+          WHERE u.id=ANY($1::uuid[]) AND NOT EXISTS (
+            SELECT 1 FROM renewal_attempts r
+            JOIN renewal_collection_attempts k ON k.renewal_attempt_id=r.id
+            JOIN late_renewal_claims l ON l.collection_id=k.id
+            WHERE r.subscription_id=u.id AND r.period_start_at=u.current_period_end_at
+              AND k.financial_outcome IN ('unresolved','verified_success')
+          )
+          """,
+          [ids]
+        ).rows
+        |> MapSet.new(fn [id] -> id end)
+
+      Enum.reject(subscriptions, &MapSet.member?(blocked, &1.id))
+    end
+  end
+
   # The collection and subscription are already locked. Bind the paid line
   # independently of the card selected for this particular collection.
   def freeze_renewal!(subscription, collection_id) do
     %{source_order_id: order, source_order_line_item_id: line, user_id: owner} = subscription
 
-    with true <- Paystack.renewal_dispatch_enabled?(),
+    with true <- renewals_enabled?(),
          [[id, attempt, intent, start]] <- activated_source(subscription.id, collection_id),
          {:ok, %{available: 0} = charge} <-
            LateRefundReservations.verified_charge(intent, attempt),
