@@ -153,7 +153,7 @@ defmodule Store.Payments.Refunds do
 
     with {:ok, ^order_id} <- Ecto.UUID.cast(order_id),
          :ok <- enforce_refund_actor!(actor, context, true),
-         {:ok, _} <- ReplacementRefund.capture(request.order_id, intent.id) do
+         {:ok, _} <- ReplacementRefund.capture_for_request(request.order_id, intent.id) do
       :ok
     else
       {:error, _} = error -> error

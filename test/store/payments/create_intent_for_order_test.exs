@@ -66,6 +66,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_refresh_race] -> setup_disposable_database!("refresh")
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
+      context[:jc284_sub_refund_race] -> setup_disposable_database!("sub_refund")
       context[:jc284_after_sale_race] -> setup_disposable_database!("after_sale")
       context[:jc284_tier_race] -> setup_disposable_database!("tier")
       context[:jc284_start_race] -> setup_disposable_database!("start")
@@ -1651,19 +1652,21 @@ defmodule Store.Payments.CreateIntentForOrderTest do
     end
   end
 
+  defp enable_refund_dispatch! do
+    for {key, value} <- [paystack_refund_test_mode: true, paystack_refund_integration_id: 42] do
+      previous = Application.fetch_env(:store, key)
+      Application.put_env(:store, key, value)
+
+      on_exit(fn -> restore_refund_setting(key, previous) end)
+    end
+  end
+
+  defp restore_refund_setting(key, :error), do: Application.delete_env(:store, key)
+  defp restore_refund_setting(key, {:ok, old}), do: Application.put_env(:store, key, old)
+
   describe "refunds for late replacement orders" do
     setup do
-      for {key, value} <- [paystack_refund_test_mode: true, paystack_refund_integration_id: 42] do
-        previous = Application.fetch_env(:store, key)
-        Application.put_env(:store, key, value)
-
-        on_exit(fn ->
-          case previous do
-            :error -> Application.delete_env(:store, key)
-            {:ok, old} -> Application.put_env(:store, key, old)
-          end
-        end)
-      end
+      enable_refund_dispatch!()
 
       {checkout, attempt_id} = cancelled_late_checkout!()
       admin = reservation_staff!(:admin)
@@ -2659,6 +2662,132 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       %{admin: admin, agreements: agreements, allocation: allocation}
     end
 
+    @tag :subscription_replacement_refund
+    @tag replacement_renewal: true
+    test "requests reserve one balance before and after activation without dispatch or cancellation",
+         ctx do
+      enable_refund_dispatch!()
+      {order, [id]} = scheduled_replacement!(ctx)
+      opts = [actor: ctx.admin, context: recent_step_up()]
+      attrs = subscription_refund(ctx, order, div(ctx.amount, 2))
+
+      assert {:error, _} = Payments.request_refund(attrs, actor: ctx.admin)
+
+      assert {:error, _} =
+               Payments.request_refund(attrs, actor: ctx.user, context: recent_step_up())
+
+      assert {:ok, %{state: :requested, id: first}} = Payments.request_refund(attrs, opts)
+      assert {:ok, %{id: ^first}} = Payments.request_refund(attrs, opts)
+
+      assert {:error, %{code: "IDEMPOTENCY_KEY_REUSE_MISMATCH"}} =
+               Payments.request_refund(%{attrs | reason: "changed"}, opts)
+
+      move_start!(id, -60)
+      assert {:ok, :applied} = activate_start(id)
+      sub = Repo.get_by!(Subscription, source_order_id: order)
+      assert sub.next_renewal_at == sub.current_period_end_at
+      grant = active_grant!(sub)
+      remaining = ctx.amount - attrs.requested_amount_minor
+
+      assert {:error, %{code: "REFUND_EXCEEDS_REFUNDABLE"}} =
+               Payments.request_refund(subscription_refund(ctx, order, remaining + 1), opts)
+
+      assert {:ok, last} =
+               Payments.request_refund(subscription_refund(ctx, order, remaining), opts)
+
+      for refund_id <- [first, last.id] do
+        assert dispatch_progress(refund_id) == []
+        assert :ok = Payments.PaystackRefundDispatch.run_for_system(refund_id)
+        refund = Repo.get!(Payments.Refund, refund_id)
+        assert refund.state == :requested
+        assert {:error, %{code: "REFUND_NOT_ALLOWED"}} = Payments.ReplacementRefund.route(refund)
+        refute Repo.get_by(Store.Orders.RefundAdjustment, refund_id: refund_id)
+      end
+
+      refute_received {:refund_post, _}
+      refute_received :refund_lookup
+      assert fetch_order!(ctx.checkout.order_id).state == :cancelled
+      assert Repo.get!(PaymentIntent, ctx.intent.id) == ctx.intent
+      assert fetch_order!(order).state == :paid
+      assert payment_application_count(order) == 1
+      assert Repo.get!(Subscription, sub.id) == sub
+      assert active_grant!(sub) == grant
+    end
+
+    @tag :subscription_replacement_refund
+    @tag extra_line: :subscription
+    test "every scheduled line must match the funded charge even with a second success", ctx do
+      configure_paystack!(ctx.amount, {:subscription, ctx.email, 831_765, true})
+
+      assert :ok =
+               ProcessWebhookReceiptWorker.perform(
+                 checkout_receipt_job!(ctx.intent.provider_request_reference, ctx.amount, 831_765)
+               )
+
+      second =
+        Enum.find(
+          reviews(review_staff!(), ctx.checkout),
+          &(&1["provider_transaction_id"] == "831765")
+        )
+
+      assert {:ok, other} =
+               LateSubscriptionBinding.prepare_for_system(%{
+                 ctx.input
+                 | payment_attempt_id: second["payment_attempt_id"]
+               })
+
+      {order, [_, later]} = scheduled_replacement!(ctx)
+      attrs = subscription_refund(ctx, order, ctx.amount)
+      opts = [actor: ctx.admin, context: recent_step_up()]
+      assert {:ok, refund} = Payments.request_refund(attrs, opts)
+      assert refund.state == :requested
+
+      assert {:ok, _} =
+               PaymentsFacade.reserve_late_refund_for_admin(
+                 ctx.admin,
+                 late_refund_input(second["payment_attempt_id"], ctx.amount, ctx.amount),
+                 recent_step_up()
+               )
+
+      assert %{num_rows: 1} =
+               Repo.query!(
+                 """
+                 UPDATE late_subscription_consents c SET binding_id=$1::text::uuid
+                 FROM late_subscription_starts s WHERE s.consent_id=c.id AND s.id=$2::text::uuid
+                 """,
+                 [other, later]
+               )
+
+      assert {:error, %{code: "REFUND_NOT_ALLOWED"}} = Payments.request_refund(attrs, opts)
+    end
+
+    @tag real_connections: true, jc284_sub_refund_race: true
+    test "competing subscription replacement requests serialize on the original intent", ctx do
+      {order, [_]} = scheduled_replacement!(ctx)
+      opts = [actor: ctx.admin, context: recent_step_up()]
+
+      {:ok, {one, two}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM payment_intents WHERE id=$1::text::uuid FOR UPDATE",
+              [ctx.intent.id]
+            ).rows
+
+          request = fn ->
+            Payments.request_refund(subscription_refund(ctx, order, ctx.amount), opts)
+          end
+
+          {one, waiter} = start_blocked_checkout(holder, request)
+          {two, _} = start_blocked_checkout([holder, waiter], request)
+          {one, two}
+        end)
+
+      results = [checkout_result(one), checkout_result(two)]
+      assert Enum.any?(results, &match?({:ok, %{state: :requested}}, &1))
+      assert Enum.any?(results, &match?({:error, %{code: "REFUND_EXCEEDS_REFUNDABLE"}}, &1))
+    end
+
     test "an implicit membership draft keeps its tier and can finalize after rejected allocation",
          ctx do
       [[variant | _]] = replacement_lines(ctx.checkout.order_id)
@@ -3618,6 +3747,19 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       """,
       [sub.id]
     ).rows
+  end
+
+  defp subscription_refund(ctx, order, amount) do
+    %{
+      order_id: order,
+      payment_intent_id: ctx.intent.id,
+      requested_amount_minor: amount,
+      currency: "ZAR",
+      provider: :paystack,
+      reason: "subscription replacement refund",
+      line_item_ids: [],
+      idempotency_key: Ash.UUIDv7.generate()
+    }
   end
 
   defp scheduled_replacement!(ctx) do
