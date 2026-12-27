@@ -102,6 +102,7 @@ defmodule Store.Subscriptions.ReplacementStarts do
       FROM subscriptions u
       JOIN composition_snapshots x ON x.subscription_id=u.id AND x.source_version=1
         AND x.user_id=u.user_id AND x.order_id=u.source_order_id
+        AND x.variant_id=u.variant_id
         AND x.source_order_line_item_id=u.source_order_line_item_id AND x.period_start_at=u.started_at
       JOIN late_subscription_starts s ON s.replacement_line_id=x.source_order_line_item_id
         AND s.starts_at=x.period_start_at AND s.activated_at IS NOT NULL AND s.review_reason IS NULL
@@ -112,6 +113,7 @@ defmodule Store.Subscriptions.ReplacementStarts do
         AND c.quantity=x.quantity AND c.unit_amount_minor=x.renewal_amount_minor AND c.currency=x.currency
       JOIN plan_revisions p ON p.id=c.plan_revision_id AND p.term_mode='until_canceled'
       JOIN renewal_attempts r ON r.subscription_id=u.id AND r.plan_revision_id=c.plan_revision_id
+        AND r.contract_change_id IS NULL AND r.variant_id=x.variant_id
         AND r.quantity=c.quantity AND r.amount_minor=c.unit_amount_minor AND r.currency=c.currency
       JOIN renewal_collection_attempts k ON k.renewal_attempt_id=r.id
         AND k.paystack_purchase_intent_id=COALESCE(u.paystack_purchase_intent_id,a.payment_intent_id)

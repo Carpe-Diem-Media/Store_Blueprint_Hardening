@@ -35,7 +35,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   alias Store.Shipping.Inputs.QuoteRequest
   alias Store.Shipping.{ShippingMethod, ShippingRateRule, ShippingZone}
   alias Store.Subscriptions.Facade, as: SubscriptionsFacade
-  alias Store.Subscriptions.Inputs.SelectPaystackCardInput
+  alias Store.Subscriptions.Inputs.{QueueSubscriptionVariantChangeInput, SelectPaystackCardInput}
 
   alias Store.Subscriptions.{
     MembershipAdmission,
@@ -3046,6 +3046,53 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert [[binding, "831763", purchase]] = replacement_claims(sub)
       assert binding == ctx.allocation.binding_id
       assert purchase == result.payment_intent_id
+    end
+
+    @tag replacement_renewal: true
+    test "a same-price variant change binds the new target but cannot claim replacement funds",
+         ctx do
+      %{variant: variant} =
+        Store.SubscriptionsFixtures.create_subscription_sellable!(%{
+          base_variant_currency_code: "ZAR"
+        })
+
+      Store.SubscriptionsFixtures.attach_variant_plan!(variant.id, ctx.plan.id)
+      sub = replacement_due!(ctx)
+      refute variant.id == sub.variant_id
+
+      {:ok, input} =
+        QueueSubscriptionVariantChangeInput.new(%{
+          subscription_id: sub.id,
+          variant_id: variant.id
+        })
+
+      assert {:ok, queued} =
+               SubscriptionsFacade.queue_subscription_variant_change_for_user(
+                 ctx.user,
+                 sub.id,
+                 input
+               )
+
+      result = perform_job(ProcessSubscriptionRenewalWorker, %{subscription_id: sub.id})
+      attempt = Repo.get_by!(Store.Subscriptions.RenewalAttempt, subscription_id: sub.id)
+      assert is_binary(attempt.contract_change_id)
+      assert attempt.contract_change_id == queued.current_contract_change_id
+      assert attempt.variant_id == variant.id
+      assert attempt.plan_revision_id == sub.current_plan_revision_id
+      assert attempt.amount_minor == sub.renewal_amount_minor
+      assert attempt.quantity == sub.quantity
+      assert attempt.currency == sub.renewal_currency
+
+      assert {:error,
+              %{
+                code: "PAYMENT_EVENT_UNVERIFIED",
+                message: "Replacement renewal evidence unavailable"
+              }} = result
+
+      assert [] == replacement_claims(sub)
+      refute_received {:renewal_charge, _}
+      assert payment_application_count(attempt.order_id) == 0
+      assert Repo.get!(Subscription, sub.id).current_period_end_at == sub.current_period_end_at
     end
 
     for {timing, offset} <- [early: 3600, elapsed: -90_000] do
