@@ -108,7 +108,7 @@ def address(cid):
     return str(ipaddress.IPv4Address(ip))
 
 
-def exercise(stack, network, runner, *, rollback=False):
+def exercise(stack, network, runner, *, profile=None):
     admin, writer, runtime = (secrets.token_urlsafe(40) for _ in range(3))
     pg = container(stack, "--network", network, "--network-alias", "jc381-scram-proof",
                    "--tmpfs", "/var/lib/postgresql:rw,mode=0755", "-e", f"POSTGRES_DB={DATABASE}",
@@ -168,16 +168,16 @@ def exercise(stack, network, runner, *, rollback=False):
     if not rule.endswith("|scram-sha-256"):
         raise RuntimeError("no matching SCRAM host rule")
     print("PASS PG18 SCRAM route", rule, flush=True)
-    if rollback:
-        from model_b_transaction_fixture import hold_order, provision, snapshot
-        provision(pg, runner, sql, runtime)
+    if profile:
+        from model_b_transaction_fixture import committed_snapshot, hold_order, provision, snapshot
+        provision(pg, runner, sql, runtime, commit=profile != "rollback")
         before = snapshot(sql)
     config = dict(host=address(pg), port=5432, database=DATABASE, password=writer, runtime_password=runtime,
                   release=f"{PROOF}/membership_writer", canary="JC381_BUILD_SENTINEL_4d0ecd6")
 
-    def invoke():
+    def invoke(mode):
         result = subprocess.run(["docker", "exec", "-i", runner, "python3", "-I",
-                                 f"{PROOF}/model_b_writer_boundary.py"], input=json.dumps(config),
+                                 f"{PROOF}/model_b_writer_boundary.py"], input=json.dumps(dict(config, profile=mode)),
                                 text=True, capture_output=True, timeout=150)
         if any(value in result.stdout + result.stderr for value in (writer, admin, runtime)):
             raise RuntimeError("fixture output contained a credential")
@@ -187,47 +187,65 @@ def exercise(stack, network, runner, *, rollback=False):
             time.sleep(.1)
         else:
             raise RuntimeError("writer database session remained")
-        if rollback and (sql("SELECT count(*) FROM public.order_line_items") != "0"
+        if mode in ("rollback", "deferred") and (sql("SELECT count(*) FROM public.order_line_items") != "0"
                          or snapshot(sql) != before):
             raise RuntimeError("rollback fixture data changed")
         return result
 
-    if rollback:
+    if profile == "rollback":
         # A generic error, another SQLSTATE or failed cleanup cannot prove contention.
         with hold_order(pg, admin):
-            if invoke().returncode != 43:
+            if invoke(profile).returncode != 43:
                 raise RuntimeError("expected MANIFEST_LOCK_TIMEOUT")
         print("PASS MANIFEST_LOCK_TIMEOUT 55P03 no mutation or writer session", flush=True)
 
-    result = invoke()
-    if result.returncode == 43:
-        raise RuntimeError("MANIFEST_LOCK_TIMEOUT")
-    if result.returncode == 44:
-        raise RuntimeError("WRITER_TRANSACTION_TIMEOUT")
-    for line in result.stdout.splitlines():
-        if line.startswith(("PASS ", "CHECK ")):
-            print(line, flush=True)
-    if result.returncode or "PASS all_fixture_uids_and_elevated_descendants_reaped" not in result.stdout:
-        raise RuntimeError("protected fixture failed")
-    print("PASS no writer database sessions")
-    if rollback:
-        if "PASS restricted_manifest_lock_recheck_tax_one_backend_rollback" not in result.stdout:
-            raise RuntimeError("rollback proof missing")
-        print("PASS rollback no residual lines or changes to fixture data")
+    def verify(mode):
+        result = invoke(mode)
+        if result.returncode == 43:
+            raise RuntimeError("MANIFEST_LOCK_TIMEOUT")
+        if result.returncode == 44:
+            raise RuntimeError("WRITER_TRANSACTION_TIMEOUT")
+        for line in result.stdout.splitlines():
+            if line.startswith(("PASS ", "CHECK ")):
+                print(line, flush=True)
+        if result.returncode or "PASS all_fixture_uids_and_elevated_descendants_reaped" not in result.stdout:
+            raise RuntimeError("protected fixture failed")
+        print("PASS no writer database sessions")
+        if mode == "rollback":
+            if "PASS restricted_manifest_lock_recheck_tax_one_backend_rollback" not in result.stdout:
+                raise RuntimeError("rollback proof missing")
+            print("PASS rollback no residual lines or changes to fixture data")
+        elif mode and f"PASS restricted_{mode}_verified" not in result.stdout:
+            raise RuntimeError("protected transaction evidence missing")
+
+    verify(profile)
+    if profile == "deferred":
+        print("PASS deferred tax 23514 at COMMIT after accepted_at, unchanged fixture")
+    elif profile == "commit":
+        accepted = committed_snapshot(sql, before)
+        print("PASS independent COMMIT readback")
+        verify("replay")
+        if snapshot(sql) != accepted:
+            raise RuntimeError("immutable replay changed fixture")
+        print("PASS fresh read-only replay and target/mapping conflicts, unchanged fixture")
 
 
 def main():
-    if sys.argv[1:] not in ([], ["--rollback"]):
-        sys.exit("usage: model_b_writer_fixture.py [--rollback]")
+    if sys.argv[1:] not in ([], ["--rollback"], ["--commit"]):
+        sys.exit("usage: model_b_writer_fixture.py [--rollback | --commit]")
     os.umask(0o077)
     with ExitStack() as stack:
         for image in (BUILDER, POSTGRES):
             docker("pull", "--platform", "linux/amd64", image, timeout=600)
         builder = build(stack)
-        network = docker("network", "create", "--internal", "jc381-" + secrets.token_hex(8))
-        stack.callback(docker, "network", "rm", network)
-        runner = prepare_runner(stack, network, builder)
-        exercise(stack, network, runner, rollback=sys.argv[1:] == ["--rollback"])
+        profiles = {(): [None], ("--rollback",): ["rollback"],
+                    ("--commit",): ["rollback", "deferred", "commit"]}
+        for profile in profiles[tuple(sys.argv[1:])]:
+            with ExitStack() as fixture:
+                network = docker("network", "create", "--internal", "jc381-" + secrets.token_hex(8))
+                fixture.callback(docker, "network", "rm", network)
+                runner = prepare_runner(fixture, network, builder)
+                exercise(fixture, network, runner, profile=profile)
 
 
 if __name__ == "__main__":

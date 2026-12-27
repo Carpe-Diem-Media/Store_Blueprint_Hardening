@@ -1,4 +1,4 @@
-"""Separate local JC-274 rollback profile. Only used with a fresh internal PG18 network."""
+"""Isolated JC-274 transaction profiles. Only used with a fresh internal PG18 network."""
 
 from contextlib import ExitStack, contextmanager
 import json
@@ -12,7 +12,7 @@ from model_b_allocation_lock_security import install_fixture_grants
 from model_b_writer_fixture import BUILDER, PROOF, container, docker, transfer
 
 
-def provision(pg, runner, sql, runtime):
+def provision(pg, runner, sql, runtime, *, commit=False):
     # Only the disposable migration container shares PG's loopback. The protected
     # runner never receives a migrator password or a migration script.
     migrator, direct = (secrets.token_urlsafe(40) for _ in range(2))
@@ -88,13 +88,14 @@ def provision(pg, runner, sql, runtime):
           VALUES('01940000-0000-7000-8000-000000000002','JC274',1,'USD');
         INSERT INTO public.membership_offer_revision_components(id,revision_id,definition_key,
           gross_minor,discount_eligibility_key,tax_treatment_key)
-          VALUES(public.uuid_generate_v7(),'01940000-0000-7000-8000-000000000002',
-                 public.uuid_generate_v7(),100,'member','STANDARD');
+          VALUES('01940000-0000-7000-8000-000000000005','01940000-0000-7000-8000-000000000002',
+                 '01940000-0000-7000-8000-000000000006',100,'member','STANDARD');
         UPDATE public.membership_offer_revisions SET status='accepted',accepted_at=now(),
           fingerprint=public.membership_offer_revision_manifest_fingerprint(id)
           WHERE id='01940000-0000-7000-8000-000000000002';
     """)
     transfer(["tar", "cf", "-", "-C", str(Path("scripts/ci").resolve()), "model_b_transaction_probe.exs",
+              *(["model_b_commit_proof.exs"] if commit else []),
               "-C", str(Path("test/support").resolve()), "membership_transaction_proof.ex"],
              runner, PROOF + "/membership_writer")
 
@@ -137,3 +138,37 @@ def hold_order(pg, admin):
                 raise RuntimeError("lock holder cleanup failed") from None
             if holder.returncode:
                 raise RuntimeError("lock holder failed")
+
+
+def committed_snapshot(sql, before):
+    """Independent psql session. Only the line, set and child may have changed."""
+    after = snapshot(sql)
+    original, current = json.loads(before), json.loads(after)
+    for index in (1, 3, 4):
+        if original[index] is not None or len(current[index] or []) != 1:
+            raise RuntimeError("unexpected acceptance cardinality")
+        current[index] = None
+    if original != current:
+        raise RuntimeError("unrelated fixture changes")
+    if sql("""
+        SELECT count(*) FROM public.order_line_component_allocation_sets s
+        JOIN public.order_line_component_allocations a ON a.allocation_set_id=s.id
+        JOIN public.order_line_items l ON l.id=a.order_line_item_id
+        JOIN public.orders o ON o.id=s.order_id AND o.id=l.order_id
+        JOIN public.tax_rates r ON r.id=l.tax_rate_id_snapshot
+        WHERE s.id='01940000-0000-7000-8000-000000000011'
+          AND a.id='01940000-0000-7000-8000-000000000012'
+          AND s.accepted_at IS NOT NULL AND s.source_adjustment_id IS NULL
+          AND s.source_eligibility_key IS NULL AND s.source_rule_version IS NULL
+          AND s.pricing_fingerprint ~ '^[0-9a-f]{64}$'
+          AND s.pricing_fingerprint NOT IN (s.target_fingerprint,s.allocation_fingerprint)
+          AND l.quantity=1 AND l.currency='USD' AND l.line_total_minor=100
+          AND l.net_line_total_minor=100 AND l.discount_allocated_minor=0 AND l.tax_minor=0
+          AND l.membership_occurrence_key_snapshot=s.occurrence_key
+          AND l.membership_offer_revision_id_snapshot=s.offer_revision_id
+          AND s.tax_context->'as_of'=to_jsonb(o.tax_as_of)
+          AND s.tax_context#>'{lines,0,source}'=(to_jsonb(r)-'inserted_at'-'updated_at')
+          AND s.tax_context#>>'{lines,0,line_id}'=l.id::text
+    """) != "1":
+        raise RuntimeError("independent acceptance readback failed")
+    return after

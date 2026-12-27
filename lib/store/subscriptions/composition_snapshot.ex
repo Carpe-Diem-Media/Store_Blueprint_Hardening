@@ -283,6 +283,15 @@ defmodule Store.Subscriptions.CompositionSnapshot do
 
   def canonical_v2_components(_), do: {:error, :unsupported_format_version}
 
+  @doc false
+  def validated_v2_component_descriptor(components) do
+    if valid_v2_components?(%{components: components}) do
+      {:ok, canonical_v2_component_descriptor(components)}
+    else
+      {:error, :invalid_v2_components}
+    end
+  end
+
   defp parse_timestamp(value) when is_binary(value), do: DateTime.from_iso8601(value)
   defp parse_timestamp(_), do: :error
   defp parse_optional_timestamp(nil), do: {:ok, nil}

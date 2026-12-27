@@ -15,6 +15,7 @@ on:
       - mix.lock
       - scripts/ci/model_b*.exs
       - lib/store/orders/**
+      - lib/store/subscriptions/composition_snapshot.ex
       - priv/resource_snapshots/**
       - priv/repo/migrations/**
       - test/store/orders/membership_allocation*.exs
@@ -92,7 +93,7 @@ jobs:
           PGPASSWORD: postgres
           MODEL_B_CI_DISPOSABLE: "true"
         run: python3 scripts/ci/model_b_role_security.py
-      - name: Verify protected identity and rollback in disposable containers
+      - name: Verify protected identity, rollback, synthetic COMMIT and replay in disposable containers
         run: |
           mix local.hex 2.6.0 --force
-          python3 scripts/ci/model_b_writer_fixture.py --rollback
+          python3 scripts/ci/model_b_writer_fixture.py --commit
