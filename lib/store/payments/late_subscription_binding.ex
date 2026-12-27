@@ -11,7 +11,10 @@ defmodule Store.Payments.LateSubscriptionBinding do
 
   defstruct [:user_id, :payment_intent_id, :payment_attempt_id]
 
-  def prepare_for_system(%__MODULE__{} = input) do
+  def prepare_for_system(%__MODULE__{} = input), do: prepare(input, fn -> :ok end)
+
+  @doc false
+  def prepare(%__MODULE__{} = input, authorize_locked) do
     with false <- Repo.in_transaction?(),
          true <- enabled?(),
          true <-
@@ -21,7 +24,10 @@ defmodule Store.Payments.LateSubscriptionBinding do
            ),
          {:ok, charge, email, stored} <- candidate(input),
          {:ok, authorization} <- resolve(input, charge, email, stored),
-         {:ok, id} <- Repo.transaction(fn -> bind_locked(input, charge, email, authorization) end) do
+         {:ok, id} <-
+           Repo.transaction(fn ->
+             bind_locked(input, charge, email, authorization, authorize_locked)
+           end) do
       {:ok, id}
     else
       _ ->
@@ -169,13 +175,14 @@ defmodule Store.Payments.LateSubscriptionBinding do
     end
   end
 
-  defp bind_locked(input, charge, email, auth) do
+  defp bind_locked(input, charge, email, auth, authorize) do
     intent = charge.intent_id
 
     with {:ok, ^intent} <- LateRefundReservations.lock_charge(input.payment_attempt_id),
          {:ok, ^charge, ^email, stored} <- candidate(input),
          :ok <- method_available(input.user_id, auth),
          true <- enabled?(),
+         :ok <- authorize.(),
          {:ok, id} <- persist(input, charge, stored, auth) do
       id
     else

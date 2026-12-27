@@ -226,7 +226,7 @@ For a single customer case, set `order_ref` to the original Store order referenc
 
 Open **Replace physical order** on the intact charge. Confirm that the customer wants the original items and delivery terms and that all stock is available. **Create paid replacement** consumes stock and starts fulfillment using that payment. The original remains cancelled. Share the new reference with the customer. No new checkout or debit is necessary.
 
-If access, stock or the balance changes, reload and review the case before proceeding. After an interrupted submission check for an existing replacement first. Never use another charge to create a second order. Digital, membership and subscription orders are ineligible. Support can review records only.
+If access, stock or the balance changes, reload and review the case before proceeding. After an interrupted submission check for an existing replacement first. Never use another charge to create a second order. Digital, standalone membership and subscription orders cannot use the physical action. Support can review records only.
 
 **Reserve a refund.** An admin or super admin can enter their current account password under **Confirm your password** in Late Payment Review. Confirmation returns to the queue and enables reservation forms for 15 minutes. Reapply the original reference filter and check the charge again. Confirmation alone does not reserve or send money.
 
@@ -253,6 +253,16 @@ ORDER BY r.id DESC LIMIT 50;
 ```
 
 Escalate exhausted, delayed or conflicting cases to the payments owner with the original order and reservation references. Keep provider identifiers in the authorized record. Never reset attempts, manually release funds or submit again to resolve uncertainty. The cancelled order remains final. The following paid-order procedure does not apply to late charges.
+
+### Subscription consent
+
+In Test Mode, an admin or super admin can use **Confirm for replacements** in Late Payment Review. Reapply the order filter. Match the original reference, amount and UTC observation time. If several payments could match, stop and escalate. Support and refund-only sessions cannot prepare or record consent.
+
+1. Select **Prepare subscription** on the intact payment. This can request verification. If verification fails, check access and the latest balance. Never substitute another charge or card.
+2. For each line, read the purchased item, revision, quantity, recurring unit price, cadence, billing timezone and term to the customer. Confirm availability and agree on the exact start. Enter the start in **UTC**, converting from the customer's time zone first. Check all four confirmations and choose **Record consent**.
+3. Check the saved start for every line. **Revise consent** supersedes the current agreement, even if it belongs to another payment. Reconfirm the terms and start before revising. If the page is stale or the session expires, reopen the queue and prepare again to see the current agreement.
+
+The original remains cancelled. Consent does not reserve the payment or stock, create a replacement, grant access or initiate billing. There is no subscription allocation action in the queue.
 
 ### Subscription replacement refund requests
 
@@ -322,7 +332,7 @@ the ledger.
 
 ### Replacement start review
 
-Subscription replacement remains internal to Test Mode. The minute worker claims up to 25 due lines. An interrupted claim becomes eligible again after five minutes. Check `late_subscription_starts` by the allocation for the case in the authorized database console. Use only the schedule ID, agreed start, activation time, retry time and review reason. Keep customer and provider details out of incident logs.
+Subscription replacement allocation remains internal to Test Mode. The minute worker claims up to 25 due lines. An interrupted claim becomes eligible again after five minutes. Check `late_subscription_starts` by the allocation for the case in the authorized database console. Use only the schedule ID, agreed start, activation time, retry time and review reason. Keep customer and provider details out of incident logs.
 
 - `period_elapsed` means the original paid window closed before activation. Escalate for an owner decision. Do not backdate access, change the start or collect a catch-up charge.
 - `evidence_unavailable` means the allocation, consent, terms or payment authority could not be verified. Escalate without selecting another card or clearing the marker.

@@ -29,6 +29,7 @@ defmodule Store.Support.Governance.SurfaceRegistry do
         {:reserve_late_refund_for_admin, 3},
         {:replace_late_checkout_for_admin, 3},
         {:replace_late_subscription_for_admin, 3},
+        {:prepare_late_subscription_for_admin, 3},
         {:record_late_subscription_consent_for_admin, 3},
         {:get_payment_intent_for_admin, 2},
         {:observe_payment_intent_for_system, 1},

@@ -64,6 +64,9 @@ defmodule Store.Orders.PhysicalReplacement do
   def eligibility_sql, do: @eligible
 
   @doc false
+  def subscription_eligibility_sql, do: @subscription
+
+  @doc false
   def copy_locked!(original_id), do: copy_locked!(original_id, @eligible)
 
   @doc false

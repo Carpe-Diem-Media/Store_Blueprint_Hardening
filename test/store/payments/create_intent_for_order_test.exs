@@ -7,6 +7,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
   import Store.TestSupport.PaystackWebhookFixture
   require Ash.Query
 
+  alias AshAuthentication.Plug.Helpers
   alias Ecto.Adapters.SQL.Sandbox
   alias Store.Carts.Facade, as: CartsFacade
   alias Store.Carts.Inputs.CartItemInput
@@ -2324,6 +2325,9 @@ defmodule Store.Payments.CreateIntentForOrderTest do
         context[:fixed_term] ->
           %{term_mode: :fixed_end_at, term_end_at: DateTime.add(DateTime.utc_now(), 3 * 86_400)}
 
+        context[:daily_fixed_anchor] ->
+          %{interval_unit: :day, anchor_mode: :fixed_day_of_month, anchor_day_of_month: 31}
+
         context[:replacement_renewal] ->
           %{interval_unit: :day}
 
@@ -2355,6 +2359,256 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       email: email,
       amount: checkout.grand_total_minor
     }
+  end
+
+  @endpoint StoreWeb.Endpoint
+  @prepare "button[phx-click=prepare_subscription]"
+  @consent_form "form[phx-submit=record_consent]"
+
+  describe "late subscription staff queue" do
+    import Phoenix.LiveViewTest
+    import Phoenix.ConnTest
+    setup :late_subscription_case
+
+    setup ctx do
+      admin = reservation_staff!(:admin)
+      path = "/admin/late-checkouts?order_ref=#{fetch_order!(ctx.checkout.order_id).order_ref}"
+      %{admin: admin, path: path, session: queue_session(admin)}
+    end
+
+    @tag :staff_consent
+    @tag :daily_fixed_anchor
+    test "daily consent follows the agreed start even with a fixed calendar day", ctx do
+      revision = Repo.get_by!(PlanRevision, subscription_plan_id: ctx.plan.id)
+
+      assert %{interval_unit: :day, anchor_mode: :fixed_day_of_month, anchor_day_of_month: 31} =
+               revision
+
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      {:ok, view, _} = live(recycle(verified), ctx.path)
+      view |> element(@prepare) |> render_click()
+      assert has_element?(view, @consent_form, "every day")
+      refute has_element?(view, @consent_form, "Billing falls on day 31")
+      refute has_element?(view, @consent_form, "shorter month")
+      assert has_element?(view, @consent_form, "Billing follows the agreed start.")
+    end
+
+    @tag :staff_consent
+    @tag extra_line: :subscription
+    test "explicit preparation and revision preserve each frozen line and reject a stale tab",
+         ctx do
+      {:ok, locked, _} = live(ctx.session, ctx.path)
+      assert has_element?(locked, "#replacement-step-up")
+      refute has_element?(locked, @prepare)
+
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      {:ok, view, _} = live(recycle(verified), ctx.path)
+      {:ok, stale, _} = live(recycle(verified), ctx.path)
+      refute has_element?(view, "form[phx-submit=replace_checkout]")
+      refute has_element?(view, "form[phx-submit=reserve_refund]")
+      refute has_element?(view, @consent_form)
+      refute_received {:recovery_verify, _, _}
+
+      html = view |> element(@prepare) |> render_click()
+      assert_received {:recovery_verify, _, false}
+      revision = Repo.get_by!(PlanRevision, subscription_plan_id: ctx.plan.id)
+      assert html =~ "Billing timezone #{revision.billing_timezone}"
+      assert html =~ "every month"
+      assert html =~ "Quantity"
+      assert html =~ "Agreed start in UTC"
+      assert html =~ "ZAR"
+
+      for private <- [
+            ctx.email,
+            ctx.input.payment_attempt_id,
+            ctx.intent.provider_request_reference,
+            "AUTH_purchase",
+            "831763"
+          ] do
+        refute html =~ private
+      end
+
+      stale |> element(@prepare) |> render_click()
+      [first, second] = consent_forms(view)
+      [outdated, _] = consent_forms(stale)
+      params = consent_params(1)
+
+      assert view |> form(first, Map.delete(params, "recurring_confirmed")) |> render_submit() =~
+               "four confirmations"
+
+      assert view |> form(first, %{params | "starts_at" => "2020-01-01T00:00"}) |> render_submit() =~
+               "future UTC"
+
+      assert [] = queue_consents(ctx)
+
+      assert view
+             |> form(first, params)
+             |> render_submit(%{
+               "binding_id" => Ash.UUIDv7.generate(),
+               "unit_amount_minor" => "1"
+             }) =~ "Consent recorded"
+
+      assert [[id, nil, _, true]] = queue_consents(ctx)
+
+      assert stale |> form(outdated, consent_params(2)) |> render_submit() =~
+               "Subscription review unavailable"
+
+      refute has_element?(stale, @consent_form)
+      assert view |> form(second, params) |> render_submit() =~ "Consent recorded"
+      [revision, _] = consent_forms(view)
+      assert has_element?(view, revision, "Revise consent")
+      assert view |> form(revision, consent_params(3)) |> render_submit() =~ "Consent recorded"
+
+      assert [[^id, nil, start, true], [_, nil, _, true], [_, ^id, later, true]] =
+               queue_consents(ctx)
+
+      assert NaiveDateTime.after?(later, start)
+      assert_unallocated(ctx)
+    end
+
+    @tag :staff_consent
+    test "support, refund-only proof and signed-out tabs cannot prepare or record", ctx do
+      refund = post(ctx.session, "/admin/late-checkouts/step-up", %{"password" => "Password123!"})
+
+      for conn <- [queue_session(review_staff!()), recycle(refund)] do
+        {:ok, reader, _} = live(conn, ctx.path)
+        refute has_element?(reader, @prepare)
+        refute has_element?(reader, @consent_form)
+      end
+
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      {:ok, view, _} = live(recycle(verified), ctx.path)
+      {:ok, other, _} = live(recycle(verified), ctx.path)
+      view |> element(@prepare) |> render_click()
+      assert_received {:recovery_verify, _, false}
+      assert redirected_to(delete(recycle(verified), "/sign-out")) == "/"
+      assert other |> element(@prepare) |> render_click() =~ "Subscription review unavailable"
+
+      assert view |> form(@consent_form, consent_params(1)) |> render_submit() =~
+               "Subscription review unavailable"
+
+      assert [] = queue_consents(ctx)
+      assert_unallocated(ctx)
+    end
+
+    @tag :staff_consent
+    test "disabled preparation makes no request and logout during verification blocks binding",
+         ctx do
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      proof = Plug.Conn.get_session(verified, :late_replacement_step_up)
+      context = %{late_replacement_step_up: proof}
+
+      input = %Payments.LateSubscriptionPreparation{
+        payment_attempt_id: ctx.input.payment_attempt_id
+      }
+
+      Application.put_env(:store, :paystack_subscription_test_mode, false)
+      {:ok, disabled, _} = live(recycle(verified), ctx.path)
+      refute has_element?(disabled, @prepare)
+
+      assert {:error, _} =
+               PaymentsFacade.prepare_late_subscription_for_admin(ctx.admin, input, context)
+
+      refute_received {:recovery_verify, _, _}
+
+      Application.put_env(:store, :paystack_subscription_test_mode, true)
+      configure_paystack!(ctx.amount, {:pause, self(), {:subscription, ctx.email}})
+
+      task =
+        Task.async(fn ->
+          PaymentsFacade.prepare_late_subscription_for_admin(ctx.admin, input, context)
+        end)
+
+      assert_receive {:paused_verify, verifier}, 5_000
+      assert_received {:recovery_verify, _, false}
+      assert redirected_to(delete(recycle(verified), "/sign-out")) == "/"
+      send(verifier, :resume_verify)
+      assert {:error, _} = Task.await(task)
+      assert [] == late_bindings(ctx.intent.id)
+      assert_unallocated(ctx)
+    end
+
+    @tag :staff_consent
+    @tag extra_line: :physical
+    test "mixed orders cannot prepare even by direct command", ctx do
+      verified =
+        post(ctx.session, "/admin/late-checkouts/replacement-step-up", %{
+          "password" => "Password123!"
+        })
+
+      {:ok, view, _} = live(recycle(verified), ctx.path)
+      refute has_element?(view, @prepare)
+
+      input = %Payments.LateSubscriptionPreparation{
+        payment_attempt_id: ctx.input.payment_attempt_id
+      }
+
+      assert {:error, %{code: "STALE_RECORD"}} =
+               PaymentsFacade.prepare_late_subscription_for_admin(
+                 ctx.admin,
+                 input,
+                 recent_step_up()
+               )
+
+      assert_unallocated(ctx)
+    end
+  end
+
+  defp queue_session(actor) do
+    Phoenix.ConnTest.build_conn()
+    |> Plug.Test.init_test_session(%{})
+    |> Helpers.store_in_session(actor)
+  end
+
+  defp consent_forms(view) do
+    view
+    |> Phoenix.LiveViewTest.render()
+    |> LazyHTML.from_document()
+    |> LazyHTML.query(@consent_form)
+    |> LazyHTML.attribute("id")
+    |> Enum.map(&("#" <> &1))
+  end
+
+  defp consent_params(days) do
+    %{
+      "starts_at" =>
+        Calendar.strftime(DateTime.add(DateTime.utc_now(), days * 86_400), "%Y-%m-%dT%H:%M"),
+      "customer_confirmed" => "true",
+      "availability_confirmed" => "true",
+      "recurring_confirmed" => "true",
+      "start_confirmed" => "true"
+    }
+  end
+
+  defp queue_consents(ctx) do
+    Repo.query!(
+      """
+        SELECT c.id::text,c.supersedes_id::text,c.starts_at,
+          c.unit_amount_minor=r.amount_minor AND c.quantity=l.quantity AND b.payment_attempt_id=$1::text::uuid
+        FROM late_subscription_consents c
+        JOIN late_subscription_bindings b ON b.id=c.binding_id
+        JOIN order_line_items l ON l.id=c.order_line_item_id
+        JOIN plan_revisions r ON r.id=l.subscription_plan_revision_id_snapshot
+        WHERE l.order_id=$2::text::uuid ORDER BY c.confirmed_at
+      """,
+      [ctx.input.payment_attempt_id, ctx.checkout.order_id]
+    ).rows
   end
 
   describe "late subscription consent" do

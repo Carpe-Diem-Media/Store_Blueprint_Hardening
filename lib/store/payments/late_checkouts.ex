@@ -3,7 +3,7 @@ defmodule Store.Payments.LateCheckouts do
   import Ecto.Query, only: [from: 2]
   alias Store.Admin.Authorization
   alias Store.Orders.PhysicalReplacement
-  alias Store.Payments.LateRefundDispatch
+  alias Store.Payments.{LateRefundDispatch, LateSubscriptionBinding}
   alias Store.Payments.Queries.LateCheckoutQuery
   alias Store.Repo
   alias Store.Support.Errors.Error
@@ -14,6 +14,19 @@ defmodule Store.Payments.LateCheckouts do
     else
       {:error, Error.new("FORBIDDEN", "staff access required")}
     end
+  end
+
+  @doc false
+  def no_digital_assets_sql do
+    """
+    NOT EXISTS (
+      SELECT 1 FROM order_line_items li
+      JOIN variants v ON v.id=li.variant_id_snapshot
+      JOIN product_digital_links link ON link.variant_id=v.id OR link.product_id=v.product_id
+      JOIN digital_assets asset ON asset.id=link.digital_asset_id AND asset.status='active'
+      WHERE li.order_id=original.id
+    )
+    """
   end
 
   defp page(%{order_ref: ref, before_id: before_id, limit: limit})
@@ -27,13 +40,11 @@ defmodule Store.Payments.LateCheckouts do
                  (page.provenance='setup_expired' AND allocation.order_id IS NULL
                    AND settled_minor=0 AND reserved_minor=0
                    AND (#{PhysicalReplacement.eligibility_sql()})
-                   AND NOT EXISTS (
-                     SELECT 1 FROM order_line_items li
-                     JOIN variants v ON v.id=li.variant_id_snapshot
-                     JOIN product_digital_links link ON link.variant_id=v.id OR link.product_id=v.product_id
-                     JOIN digital_assets asset ON asset.id=link.digital_asset_id AND asset.status='active'
-                     WHERE li.order_id=original.id
-                   )) AS replacement_eligible,
+                   AND #{no_digital_assets_sql()}) AS replacement_eligible,
+                 ($4::boolean AND page.provenance='setup_expired' AND allocation.order_id IS NULL
+                   AND settled_minor=0 AND reserved_minor=0
+                   AND (#{PhysicalReplacement.subscription_eligibility_sql()})
+                   AND #{no_digital_assets_sql()}) AS subscription_eligible,
                  page.amount_minor - settled_minor - applied_minor AS outstanding_minor,
                  applied_minor AS allocated_minor,
                  reserved_minor, settled_minor, manual_review, local_minor, failed_minor,
@@ -68,7 +79,7 @@ defmodule Store.Payments.LateCheckouts do
           ) balance
           ORDER BY page.payment_attempt_id::uuid DESC
           """,
-          [ref, before_id, limit]
+          [ref, before_id, limit, LateSubscriptionBinding.enabled?()]
         )
 
       integration = LateRefundDispatch.integration()

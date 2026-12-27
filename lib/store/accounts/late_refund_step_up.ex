@@ -1,6 +1,6 @@
 defmodule Store.Accounts.LateRefundStepUp do
   @moduledoc """
-  Separate password proofs for late refunds and physical replacements in one authenticated session.
+  Separate password proofs for late refunds and replacement actions in one authenticated session.
   Only the signed session supplies the token and proof. Never accept either from form fields.
   """
   alias AshAuthentication.{Info, Jwt}

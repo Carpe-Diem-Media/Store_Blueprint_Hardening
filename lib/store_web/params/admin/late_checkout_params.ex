@@ -10,6 +10,26 @@ defmodule StoreWeb.Params.Admin.LateCheckoutParams do
     end
   end
 
+  def consent(%{"starts_at" => <<minute::binary-size(16)>>} = params, input) do
+    case DateTime.from_iso8601(minute <> ":00Z") do
+      {:ok, start, 0} ->
+        {:ok,
+         %{
+           input
+           | starts_at: start,
+             customer_confirmed?: params["customer_confirmed"] == "true",
+             availability_confirmed?: params["availability_confirmed"] == "true",
+             recurring_confirmed?: params["recurring_confirmed"] == "true",
+             start_confirmed?: params["start_confirmed"] == "true"
+         }}
+
+      _ ->
+        :error
+    end
+  end
+
+  def consent(_, _), do: :error
+
   def replacement(params, row) do
     %ReplaceLateCheckoutInput{
       payment_attempt_id: row["payment_attempt_id"],

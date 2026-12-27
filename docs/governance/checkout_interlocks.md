@@ -95,9 +95,11 @@ Copy the finalized owner, lines, adjustments, tax and delivery terms to a new or
 
 ### 4.5 Late subscription authorization evidence
 
-Cancellation preserves the encrypted original payer snapshot. Only explicit internal Test Mode preparation may bind a reusable authorization to an intact, certified late subscription charge. Verify the exact original owner, intent, transaction, checkout reference, ZAR amount and payer. Use the purchased effective or retired revisions, including their price and cadence. Never select the newest revision or card.
+Cancellation preserves the encrypted original payer snapshot. Only explicit Test Mode preparation may bind a reusable authorization to an intact, certified late subscription charge. Verify the exact original owner, intent, transaction, checkout reference, ZAR amount and payer. Use the purchased effective or retired revisions, including their price and cadence. Never select the newest revision or card.
 
-Verify outside the transaction. Lock the original order then its intent and recheck expiry, cancellation, certification, balance, allocation and terms. Acquire the owner binding gate then the global method gate. A first purchase may have no stored identity. An existing identity must be active and belong to the same owner. Encrypt the authorization separately for this owner, intent and transaction. Repeated certification reuses the same evidence. Never overwrite conflicting evidence.
+The staff queue may offer preparation only for subscription-only orders within §4.7. Require an explicit action on the selected payment and current replacement password proof. Resolve the original owner and intent from the certified attempt on the server. Listing, filtering and opening the queue must never prepare evidence.
+
+Verify outside the transaction. Recheck the authenticated staff session, role, proof and order eligibility before persisting evidence under lock. Lock the original order then its intent and recheck expiry, cancellation, certification, balance, allocation and terms. Acquire the owner binding gate then the global method gate. A first purchase may have no stored identity. An existing identity must be active and belong to the same owner. Encrypt the authorization separately for this owner, intent and transaction. Repeated certification reuses the same evidence. Never overwrite conflicting evidence.
 
 Preparation creates no reusable payment method or authority to charge. It neither reserves funds nor records consent. A subscription replacement must recheck eligibility under locks and require explicit recurring consent and an agreed start date before allocation. Keep the physical action closed to subscriptions.
 
@@ -106,6 +108,8 @@ Preparation creates no reusable payment method or authority to charge. It neithe
 Only a current admin or super admin with recent replacement authority may record the original owner's agreement. Require explicit confirmation of customer wishes, availability, recurring consent and the start instant for each purchased subscription line. Bind the agreement to the owner, the [exact prepared charge](#45-late-subscription-authorization-evidence), original line, purchased revision, recurring unit price, quantity, currency, cadence and billing timezone. Preserve the purchased revision when it retires. Record the UTC start and confirmation time. Reject a new start before confirmation or at or beyond a fixed term end.
 
 Lock the original order and intent, verify the intact charge and stored evidence, acquire the owner and method gates and recheck current staff authority. Never fetch credentials from the provider during consent. Write the agreement and staff audit atomically. Keep provider identifiers and credentials out of audit metadata.
+
+The queue presents purchased terms, the billing timezone and the current agreed start. Warn when the current agreement belongs to another payment. Accept only the server-issued form key, four explicit confirmations and the UTC start from the browser. Keep identity, binding, purchased terms and predecessor on the server. Reject stale forms and require a new review. There is no allocation control in this workflow.
 
 Each line has one initial agreement across all charges. A revised agreement needs a fresh request ID and must explicitly name its current predecessor. Retain both records. Repeating the current request with the same actor and terms returns the original receipt after eligibility checks. Reject changed requests and superseded records.
 
