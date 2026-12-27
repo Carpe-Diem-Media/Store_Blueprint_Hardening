@@ -52,6 +52,7 @@ defmodule Store.Orders.PhysicalReplacement do
   AND original.billing_country_code IS NOT NULL AND original.billing_region_code IS NOT NULL
   AND original.shipping_country_code IS NULL AND original.shipping_rate_id IS NULL
   AND original.shipping_total_minor=0 AND original.shipping_tax_minor=0
+  AND EXISTS (SELECT 1 FROM order_line_items WHERE order_id=original.id)
   AND NOT EXISTS (SELECT 1 FROM order_adjustments WHERE order_id=original.id AND kind='shipping')
   AND NOT EXISTS (
     SELECT 1 FROM order_line_items WHERE order_id=original.id AND
@@ -81,6 +82,9 @@ defmodule Store.Orders.PhysicalReplacement do
   def eligibility_sql, do: @eligible
 
   @doc false
+  def digital_eligibility_sql, do: @digital
+
+  @doc false
   def subscription_eligibility_sql, do: @subscription
 
   @doc false
@@ -90,7 +94,6 @@ defmodule Store.Orders.PhysicalReplacement do
   def digital_reference(original_id) do
     case Repo.query!(
            "SELECT order_ref FROM orders original WHERE id=$1::text::uuid AND #{@digital}
-      AND EXISTS (SELECT 1 FROM order_line_items WHERE order_id=original.id)
       AND NOT EXISTS (SELECT 1 FROM late_checkout_allocations WHERE order_id=original.id)",
            [original_id]
          ).rows do

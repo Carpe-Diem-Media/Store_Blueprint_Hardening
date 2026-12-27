@@ -43,6 +43,20 @@ defmodule StoreWeb.Params.Admin.LateCheckoutParams do
     }
   end
 
+  def digital_approval(
+        %{
+          "customer_confirmed" => "true",
+          "availability_confirmed" => "true",
+          "content_confirmed" => "true",
+          "request_id" => key
+        },
+        %ReplaceLateCheckoutInput{delivery: :digital, request_id: key} = reviewed
+      ) do
+    {:ok, %{reviewed | customer_confirmed?: true, availability_confirmed?: true}}
+  end
+
+  def digital_approval(_, _), do: :error
+
   def replacement(params, row) do
     %ReplaceLateCheckoutInput{
       payment_attempt_id: row["payment_attempt_id"],

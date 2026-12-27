@@ -168,9 +168,10 @@ Compare the paid line to its product and variant links. Verify the file is corre
 
 ## Digital replacement review
 
-This is a domain-only Test Mode workflow. There is no staff web action. Use `Store.Payments.Facade.review_late_digital_for_admin/3` with a replacement-scoped step-up, exact attempt and fresh request UUID. Verify the original reference, owner’s wishes, amount, each purchased line, active file, download count and expiry days. A null limit means no cap for that dimension. Verify the file independently if its content is uncertain. The stored fingerprint cannot prove historical bytes.
-
-Only after staff confirmation pass the unchanged server-held review as `digital_approval` with `delivery: :digital` and both confirmations to `replace_late_checkout_for_admin/3`. A stale review requires a fresh comparison and confirmation. Do not send private locators or the approval payload to a browser.
+1. In **Late payment review**, filter by the original order reference. Choose **Confirm for replacements** and enter your password. Only an admin or super admin can approve. Refund confirmation does not unlock replacements.
+2. Choose **Review downloads** for the exact Test Mode payment. Match the order reference, amount and observation time. Check each purchased item and quantity. Use each catalog key in Digital Assets to verify the correct file, type, size and availability. Verify content independently if uncertain. Checkout did not preserve historical file bytes.
+3. Confirm the customer’s wishes, file availability and correct content and limits. Expiry runs from grant issuance. Choose **Create paid digital replacement** only when all three checks pass. This queues delivery to the original owner using the existing payment. The original stays cancelled. Never ask for a new checkout.
+4. If approval pauses, check the latest balance and access. Open a fresh review, recheck all files and limits and reconfirm any change with the customer. If another operator already created a replacement, use its reference and check delivery instead of submitting again.
 
 For capped replacement grants, each successful signed-link authorization uses a slot. Check receipts in `replacement_download_issuances` by grant ID, including when the response was lost. Do not issue a link to test availability or reset receipts. The worker’s download counter does not measure these authorizations. Store cannot confirm a completed file transfer or stop reuse within the signed URL lifetime.
 

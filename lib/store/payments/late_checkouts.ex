@@ -41,6 +41,9 @@ defmodule Store.Payments.LateCheckouts do
                    AND settled_minor=0 AND reserved_minor=0
                    AND (#{PhysicalReplacement.eligibility_sql()})
                    AND #{no_digital_assets_sql()}) AS replacement_eligible,
+                 (page.provenance='setup_expired' AND allocation.order_id IS NULL
+                   AND settled_minor=0 AND reserved_minor=0
+                   AND (#{PhysicalReplacement.digital_eligibility_sql()})) AS digital_eligible,
                  ($4::boolean AND page.provenance='setup_expired' AND allocation.order_id IS NULL
                    AND settled_minor=0 AND reserved_minor=0
                    AND (#{PhysicalReplacement.subscription_eligibility_sql()})
