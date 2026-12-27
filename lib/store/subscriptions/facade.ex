@@ -64,8 +64,8 @@ defmodule Store.Subscriptions.Facade do
     AccessEffectCurrentnessFence,
     AccessEffectTargetOrder,
     AccessRepairDelivery,
-    CompositionSnapshot,
     CancellationEvent,
+    CompositionSnapshot,
     ContractChange,
     MembershipAdmission,
     PaymentMethodAuthorityGate,
@@ -3564,13 +3564,9 @@ defmodule Store.Subscriptions.Facade do
   def rescind_cancellation_for_user(actor, subscription_id, expected_version)
       when is_map(actor) and is_binary(subscription_id) and is_integer(expected_version) and
              expected_version >= 0 do
-    with {:ok, %Subscription{} = subscription} <- read_owned_subscription(actor, subscription_id),
-         {:ok, version} <- cancellation_instruction_version(subscription),
-         :ok <- ensure_cancellation_instruction_version(expected_version, version) do
-      rescind_with_authorized_reload(subscription, actor, version)
-    else
-      {:ok, nil} -> {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
-      {:error, reason} -> {:error, Normalize.normalize(reason)}
+    with {:ok, subscription} <-
+           read_cancellation_instruction(actor, subscription_id, expected_version) do
+      rescind_with_authorized_reload(subscription, actor, expected_version)
     end
   end
 
@@ -6231,10 +6227,21 @@ defmodule Store.Subscriptions.Facade do
     end
   end
 
-  defp ensure_cancellation_instruction_version(version, version), do: :ok
+  defp read_cancellation_instruction(actor, subscription_id, expected_version) do
+    with {:ok, %Subscription{} = subscription} <- read_owned_subscription(actor, subscription_id),
+         {:ok, ^expected_version} <- cancellation_instruction_version(subscription) do
+      {:ok, subscription}
+    else
+      {:ok, nil} ->
+        {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
 
-  defp ensure_cancellation_instruction_version(_, _),
-    do: {:error, Error.new("STALE_RECORD", "cancellation instruction has changed")}
+      {:ok, _version} ->
+        {:error, Error.new("STALE_RECORD", "cancellation instruction has changed")}
+
+      {:error, reason} ->
+        {:error, Normalize.normalize(reason)}
+    end
+  end
 
   defp record_cancellation_transition(previous, updated, :period_end) do
     if previous.cancel_at_period_end,
@@ -6336,18 +6343,9 @@ defmodule Store.Subscriptions.Facade do
          message:
            "subscription changed while the command was in progress; reload and re-evaluate it"
        }} ->
-        case read_owned_subscription(actor, subscription.id) do
-          {:ok, %Subscription{} = fresh_subscription} ->
-            with {:ok, fresh_version} <- cancellation_instruction_version(fresh_subscription),
-                 :ok <- ensure_cancellation_instruction_version(version, fresh_version) do
-              run_rescind_cancellation(fresh_subscription, actor)
-            end
-
-          {:ok, nil} ->
-            {:error, Error.new("SUBSCRIPTION_NOT_FOUND", "subscription not found")}
-
-          {:error, reason} ->
-            {:error, Normalize.normalize(reason)}
+        with {:ok, fresh_subscription} <-
+               read_cancellation_instruction(actor, subscription.id, version) do
+          run_rescind_cancellation(fresh_subscription, actor)
         end
 
       result ->
