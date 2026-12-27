@@ -172,6 +172,8 @@ This is a domain-only Test Mode workflow. There is no staff web action. Use `Sto
 
 Only after staff confirmation pass the unchanged server-held review as `digital_approval` with `delivery: :digital` and both confirmations to `replace_late_checkout_for_admin/3`. A stale review requires a fresh comparison and confirmation. Do not send private locators or the approval payload to a browser.
 
+For capped replacement grants, each successful signed-link authorization uses a slot. Check receipts in `replacement_download_issuances` by grant ID, including when the response was lost. Do not issue a link to test availability or reset receipts. The worker’s download counter does not measure these authorizations. Store cannot confirm a completed file transfer or stop reuse within the signed URL lifetime.
+
 For a paused replacement, compare the allocation’s approved lines with the current asset records, links and effective defaults. Check refunds first. Restore the exact approved plan only when verified safe. Never substitute a new file, edit the approval, reset a grant or broaden a shared default to clear a pause. The original job checks again hourly after its second failed attempt. Existing grants require a fresh signing request after restoration. Expiry starts on issuance and continues during a pause. If restoration is unsafe or impossible, escalate for customer contact and replacement refund review.
 
 ## Verified webhook recovery
@@ -290,7 +292,7 @@ Use the paid replacement order and the original intent from its payment applicat
 
 For a paid physical or digital-only replacement, use the replacement order and its payment application's original intent. Confirm the same owner, cancelled original, setup expiry and exact certified transaction against the allocation. The late review queue cannot refund this allocation. Its password proof applies only to unapplied charges. The ordinary refund requires its own recent admin step-up. With dispatch disabled, a local request reserves the amount and replay cannot submit it.
 
-For downloads, select line items on the paid replacement. There is no shipping charge. Check grant status after settlement. A partial refund follows the configured revocation policy. A full refund must leave no active grant for that replacement. Never issue access manually to bypass a completed refund.
+For a line refund, select lines on the paid replacement. A full refund requires its original paid amount and no selected lines. Use partial scope for a remaining balance. There is no shipping charge. Check grant status after settlement. A partial refund follows the configured revocation policy. A full refund must leave no active grant for that replacement. Never issue access manually to bypass a completed refund.
 
 Match the dispatch transaction to the allocation even if more charges share the checkout reference. Escalate missing or conflicting evidence. After settlement check the replacement's negative adjustment and remaining refundable amount. Only a zero balance closes the replacement. The original stays cancelled and other charges remain separate.
 

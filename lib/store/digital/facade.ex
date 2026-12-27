@@ -140,10 +140,13 @@ defmodule Store.Digital.Facade do
            {:ok, grant} <- fetch_download_grant_for_user(actor, grant_id),
            :ok <- ensure_downloadable(grant),
            :ok <- enforce_signed_url_rate_limit(grant.id, actor_id),
-           {:ok, asset} <- download_asset(grant, ReplacementApproval.lookup(grant.order_id)),
+           approval = ReplacementApproval.lookup(grant.order_id),
+           :ok <- independent_signing(approval),
+           {:ok, asset} <- download_asset(grant, approval),
            {:ok, signed_url} <- sign_asset_url(asset, opts),
-           :ok <- RedirectGuard.validate_signed_url(signed_url) do
-        {:ok, %{grant: grant, signed_url: signed_url}}
+           :ok <- RedirectGuard.validate_signed_url(signed_url),
+           {:ok, authorized} <- authorize_signed_link(actor, grant, approval) do
+        {:ok, %{grant: authorized, signed_url: signed_url}}
       end
 
     :telemetry.execute(
@@ -407,7 +410,9 @@ defmodule Store.Digital.Facade do
   end
 
   defp full_refund?(%Refund{} = refund, %Order{} = order) do
-    refund_scope_kind(refund) == :full_refund or order.state == :refunded
+    order.state == :refunded or
+      (refund_scope_kind(refund) == :full_refund and
+         ReplacementApproval.lookup(order.id) == :ordinary)
   end
 
   defp order_scoped_refund?(%Refund{} = refund) do
@@ -661,12 +666,14 @@ defmodule Store.Digital.Facade do
     end
   end
 
-  defp fetch_download_grant_for_user(actor, grant_id) do
+  defp fetch_download_grant_for_user(actor, grant_id, mode \\ :read) do
     with {:ok, actor_id} <- extract_actor_id(actor) do
       query =
         DownloadGrant
         |> Ash.Query.filter(expr(id == ^grant_id and actor_user_id == ^actor_id))
         |> Ash.Query.limit(1)
+
+      query = if mode == :lock, do: Ash.Query.lock(query, "FOR UPDATE"), else: query
 
       case Ash.read(query, domain: Digital, authorize?: false, context: %{system?: true}) do
         {:ok, [grant]} ->
@@ -708,20 +715,65 @@ defmodule Store.Digital.Facade do
 
   defp expired_at_runtime?(_expires_at), do: false
 
+  defp independent_signing(:ordinary), do: :ok
+
+  defp independent_signing(_) do
+    if Repo.in_transaction?(),
+      do:
+        {:error,
+         Error.new("DIGITAL_GRANT_DENIED", "Link issuance requires an independent commit")},
+      else: :ok
+  end
+
+  defp authorize_signed_link(_, grant, :ordinary), do: {:ok, grant}
+
+  # Signing and redirect checks precede the transaction. Release the URL only
+  # after the same approved asset and a fresh grant have passed the locked checks.
+  defp authorize_signed_link(actor, grant, approval) do
+    Repo.transact(fn ->
+      with {:ok, order} <- fetch_order(grant.order_id, :lock),
+           :ok <- ensure_order_state_paid(order),
+           true <- order.user_id == actor.id,
+           :ok <- ReplacementApproval.lock_catalog(order.id),
+           {:ok, current} <- fetch_download_grant_for_user(actor, grant.id, :lock),
+           true <- same_download?(grant, current),
+           ^approval <- ReplacementApproval.lookup(order.id),
+           {:ok, _asset} <- download_asset(current, approval),
+           :ok <- ensure_downloadable(current),
+           :ok <- ReplacementApproval.record_issuance(current) do
+        {:ok, current}
+      else
+        {:error, _} = error -> error
+        _ -> ReplacementApproval.paused()
+      end
+    end)
+  end
+
+  defp same_download?(before, current) do
+    fields = [:order_id, :order_line_item_id, :digital_asset_id, :max_downloads, :expires_at]
+    Map.take(before, fields) == Map.take(current, fields)
+  end
+
   defp download_asset(grant, :ordinary), do: fetch_active_asset(grant.digital_asset_id)
 
   defp download_asset(grant, approval) do
     with {:ok, lines} <- fetch_order_line_items(grant.order_id),
          {:ok, plan} <- resolve_grant_plan(lines),
-         :ok <- ReplacementApproval.check(approval, lines, plan, digital_config()) do
+         defaults = digital_config(),
+         :ok <- ReplacementApproval.check(approval, lines, plan, defaults) do
       # Sign the very asset compared above. A second locator lookup could select a changed file.
       entries = Map.get(Map.new(plan), grant.order_line_item_id, [])
 
       case Enum.find(entries, &(&1.asset.id == grant.digital_asset_id)) do
         nil -> ReplacementApproval.paused()
-        entry -> {:ok, entry.asset}
+        entry -> approved_asset(grant, entry, defaults)
       end
     end
+  end
+
+  defp approved_asset(grant, entry, defaults) do
+    {_, cap} = ReplacementApproval.limits(entry.link, defaults)
+    if cap == grant.max_downloads, do: {:ok, entry.asset}, else: ReplacementApproval.paused()
   end
 
   defp fetch_active_asset(digital_asset_id) when is_binary(digital_asset_id) do

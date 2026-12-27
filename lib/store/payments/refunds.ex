@@ -150,6 +150,19 @@ defmodule Store.Payments.Refunds do
   defp validate_replacement_scope(%{scope_kind: :shipping_refund}, _, _),
     do: {:error, Error.new("REFUND_NOT_ALLOWED", "Digital replacements have no shipping charge")}
 
+  # Capture has already matched the allocated gross to the finalized total.
+  # Full scope means the entire original base, never just a remaining balance.
+  defp validate_replacement_scope(%{scope_kind: :full_refund} = request, _, order) do
+    if request.line_item_ids == [] and request.requested_amount_minor == order.grand_total_minor,
+      do: :ok,
+      else:
+        {:error,
+         Error.new(
+           "REFUND_NOT_ALLOWED",
+           "Full refund requires the entire replacement without line targets"
+         )}
+  end
+
   defp validate_replacement_scope(%{line_item_ids: []}, _, _), do: :ok
 
   defp validate_replacement_scope(%{line_item_ids: ids}, _, order) do

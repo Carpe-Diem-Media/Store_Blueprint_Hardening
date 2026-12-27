@@ -76,6 +76,29 @@ defmodule Store.Digital.ReplacementApproval do
      })}
   end
 
+  # Called under the grant lock. Receipts count authorized links only; the
+  # legacy download counter belongs to the worker and is never changed here.
+  def record_issuance(%{max_downloads: nil}), do: :ok
+
+  def record_issuance(%{id: id, max_downloads: cap}) do
+    result =
+      Repo.query!(
+        """
+        INSERT INTO replacement_download_issuances (grant_id, slot)
+        SELECT $1::text::uuid, COALESCE(MAX(slot), 0) + 1
+        FROM replacement_download_issuances WHERE grant_id=$1::text::uuid
+        HAVING COALESCE(MAX(slot), 0) < $2::bigint
+        ON CONFLICT (grant_id, slot) DO NOTHING
+        """,
+        [id, cap]
+      )
+
+    case result.num_rows do
+      1 -> :ok
+      0 -> {:error, Error.new("DIGITAL_GRANT_DENIED", "Approved download link limit reached")}
+    end
+  end
+
   def limits(link, config) do
     ttl =
       positive(link.grant_expires_in_days) ||

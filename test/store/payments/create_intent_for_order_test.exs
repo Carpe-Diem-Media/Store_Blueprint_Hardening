@@ -68,6 +68,7 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       context[:jc284_certification_race] -> setup_disposable_database!("certification")
       context[:jc284_reservation_race] -> setup_disposable_database!("reservation")
       context[:jc284_sub_refund_race] -> setup_disposable_database!("sub_refund")
+      context[:jc284_digital_race] -> setup_disposable_database!("digital")
       context[:jc284_after_sale_race] -> setup_disposable_database!("after_sale")
       context[:jc284_tier_race] -> setup_disposable_database!("tier")
       context[:jc284_start_race] -> setup_disposable_database!("start")
@@ -2088,8 +2089,132 @@ defmodule Store.Payments.CreateIntentForOrderTest do
       assert DateTime.diff(grant.expires_at, grant.issued_at) == 5 * 86_400
       assert [] == digital_grants(admin)
       assert {:error, _} = DigitalFacade.issue_signed_download_url_for_user(admin, grant.id)
+      original_config = Application.fetch_env!(:store, :digital)
+
+      try do
+        Application.put_env(
+          :store,
+          :digital,
+          Keyword.put(original_config, :fake_host, "unsafe.invalid")
+        )
+
+        assert {:error, %{code: "DIGITAL_REDIRECT_UNSAFE"}} =
+                 DigitalFacade.issue_signed_download_url_for_user(ctx.buyer, grant.id)
+      after
+        Application.put_env(:store, :digital, original_config)
+      end
+
+      assert [] == issued_slots(grant)
+
+      for _ <- 1..3 do
+        assert {:ok, _} = DigitalFacade.issue_signed_download_url_for_user(ctx.buyer, grant.id)
+      end
+
       assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
       assert digital_grants(ctx.buyer) == grants
+
+      assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} =
+               DigitalFacade.issue_signed_download_url_for_user(ctx.buyer, grant.id)
+
+      assert [[1], [2], [3]] == issued_slots(grant)
+    end
+
+    defp issued_slots(grant) do
+      Repo.query!(
+        "SELECT slot FROM replacement_download_issuances WHERE grant_id=$1::text::uuid ORDER BY slot",
+        [grant.id]
+      ).rows
+    end
+
+    @tag real_connections: true, jc284_digital_race: true
+    test "signing serializes with catalog edits, the last slot and a settling refund", ctx do
+      enable_refund_dispatch!()
+      for link <- ctx.links, do: change_download!(link, %{grant_max_downloads: 1})
+
+      assert {:ok, review} =
+               PaymentsFacade.review_late_digital_for_admin(
+                 ctx.admin,
+                 ctx.input,
+                 recent_step_up()
+               )
+
+      assert {:ok, %{order_id: id}} =
+               replace_late(ctx.admin, %{ctx.input | digital_approval: review})
+
+      assert [job] = grant_jobs(%{"order_id" => id})
+      assert :ok = IssueGrantsForPaidOrderWorker.perform(job)
+      [first, other] = digital_grants(ctx.buyer)
+      sign = fn grant -> DigitalFacade.issue_signed_download_url_for_user(ctx.buyer, grant.id) end
+      asset = Repo.get!(DigitalAsset, first.digital_asset_id)
+
+      # The signer sees the old committed locator until it reaches the catalog lock.
+      {:ok, {changed, stale}} =
+        Repo.transaction(fn ->
+          changed = change_download!(asset, %{storage_object_key: "changed-during-signing.pdf"})
+          [[holder]] = Repo.query!("SELECT pg_backend_pid()").rows
+          {stale, _} = start_blocked_checkout(holder, fn -> sign.(first) end)
+          {changed, stale}
+        end)
+
+      assert {:error, %{code: "DIGITAL_GRANT_DENIED"}} = checkout_result(stale)
+      assert [] == issued_slots(first)
+      change_download!(changed, %{storage_object_key: asset.storage_object_key})
+
+      {:ok, contenders} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM orders WHERE id=$1::text::uuid FOR UPDATE",
+              [id]
+            ).rows
+
+          {one, waiter} = start_blocked_checkout(holder, fn -> sign.(first) end)
+          {two, _} = start_blocked_checkout([holder, waiter], fn -> sign.(first) end)
+          [one, two]
+        end)
+
+      results = Enum.map(contenders, &checkout_result/1)
+      assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+      assert Enum.count(results, &match?({:error, %{code: "DIGITAL_GRANT_DENIED"}}, &1)) == 1
+      assert [[1]] == issued_slots(first)
+
+      attrs = %{
+        order_id: id,
+        payment_intent_id: ctx.intent.id,
+        provider: :paystack,
+        currency: "ZAR",
+        requested_amount_minor: div(ctx.original.grand_total_minor, 2),
+        reason: "return second download",
+        line_item_ids: [other.order_line_item_id]
+      }
+
+      assert {:ok, refund} =
+               Payments.request_refund(attrs, actor: ctx.admin, context: recent_step_up())
+
+      stub_refund_lookup(replacement_refund_data(refund, ctx.intent), "processed")
+
+      # Settlement owns the order lock and waits for this grant. A signer
+      # seeing the still-active grant must wait until revocation commits.
+      {:ok, {settlement, signing}} =
+        Repo.transaction(fn ->
+          [[holder]] =
+            Repo.query!(
+              "SELECT pg_backend_pid() FROM download_grants WHERE id=$1::text::uuid FOR UPDATE",
+              [other.id]
+            ).rows
+
+          {settlement, waiter} =
+            start_blocked_checkout(holder, fn ->
+              Payments.PaystackRefundDispatch.run_for_system(refund.id)
+            end)
+
+          {signing, _} = start_blocked_checkout(waiter, fn -> sign.(other) end)
+          {settlement, signing}
+        end)
+
+      assert :ok = checkout_result(settlement)
+      assert {:error, %{code: "DIGITAL_GRANT_REVOKED"}} = checkout_result(signing)
+      assert [] == issued_slots(other)
     end
 
     @tag :digital_replacement
@@ -2161,6 +2286,17 @@ defmodule Store.Payments.CreateIntentForOrderTest do
 
       assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
                Payments.request_refund(Map.put(attrs, :scope_kind, :shipping_refund), opts)
+
+      full = Map.put(attrs, :scope_kind, :full_refund)
+
+      assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+               Payments.request_refund(%{full | line_item_ids: []}, opts)
+
+      assert {:error, %{code: "REFUND_NOT_ALLOWED"}} =
+               Payments.request_refund(
+                 %{full | requested_amount_minor: ctx.original.grand_total_minor},
+                 opts
+               )
 
       assert {:ok, partial} = Payments.request_refund(attrs, opts)
       stub_refund_lookup(replacement_refund_data(partial, ctx.intent), "processed")
