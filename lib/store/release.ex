@@ -6,6 +6,26 @@ defmodule Store.Release do
   alias Ecto.Migrator
   alias Store.Operations.AllocationRuntimeContract
   alias Store.Operations.Health
+  alias Store.Orders.MembershipWriterBoundary
+
+  @doc "Runs the isolated DEV/TEST writer identity probe."
+  @spec membership_writer_boundary_probe() :: :ok
+  def membership_writer_boundary_probe do
+    case MembershipWriterBoundary.probe() do
+      {:ok, paths} ->
+        IO.puts(Jason.encode!(%{status: "WRITER_IDENTITY_VERIFIED", executable_paths: paths}))
+
+      {:error, :invalid_password} ->
+        System.halt(41)
+
+      {:error, :missing_password} ->
+        System.halt(42)
+    end
+  rescue
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
+  end
 
   @doc """
   Stages the allocation foundation, then checks both runtime principals before

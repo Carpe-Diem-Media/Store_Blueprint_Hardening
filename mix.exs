@@ -3,6 +3,16 @@ defmodule Store.MixProject do
 
   def project do
     [
+      default_release: :store,
+      releases: [
+        store: [],
+        membership_writer: [
+          include_erts: true,
+          runtime_config_path: false,
+          rel_templates_path: "rel/membership_writer",
+          steps: [:assemble, &isolate_writer_config/1]
+        ]
+      ],
       app: :store,
       version: "0.1.0",
       elixir: "~> 1.19",
@@ -14,6 +24,12 @@ defmodule Store.MixProject do
       listeners: [Phoenix.CodeReloader],
       dialyzer: dialyzer()
     ]
+  end
+
+  # Only the clean-boot identity release has no application runtime settings.
+  defp isolate_writer_config(release) do
+    File.write!(Path.join(release.version_path, "sys.config"), "[].\n")
+    release
   end
 
   def cli do
