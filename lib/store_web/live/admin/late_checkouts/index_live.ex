@@ -4,6 +4,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
 
   alias Store.Accounts.LateRefundStepUp
   alias Store.Payments.Facade
+  alias Store.Payments.Inputs.ReplaceLateSubscriptionInput
   alias Store.Payments.LateSubscriptionPreparation
   alias StoreWeb.Params.Admin.LateCheckoutParams
 
@@ -112,7 +113,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
              input,
              replacement_proof(socket)
            ) do
-      {:noreply, assign(socket, preparation: %{row: row, lines: lines})}
+      {:noreply, assign_review(socket, row, lines)}
     else
       _ -> preparation_error(socket)
     end
@@ -136,7 +137,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
 
       {:noreply,
        socket
-       |> assign(preparation: %{preparation | lines: lines})
+       |> assign_review(preparation.row, lines)
        |> put_flash(
          :info,
          "Consent recorded for line #{line.number}. No replacement was created."
@@ -145,6 +146,46 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
       :error -> consent_error(socket)
       {:error, %{code: "VALIDATION_ERROR"}} -> consent_error(socket)
       _ -> preparation_error(socket)
+    end
+  end
+
+  def handle_event("approve_subscription", params, socket) do
+    with %{approval: %ReplaceLateSubscriptionInput{request_id: key} = pending, row: row} <-
+           socket.assigns.preparation,
+         ^key <- params["request_id"],
+         input = LateCheckoutParams.subscription_approval(params, pending),
+         true <- input.customer_confirmed? and input.availability_confirmed?,
+         {:ok, _} <-
+           Facade.replace_late_subscription_for_admin(
+             socket.assigns.current_user,
+             input,
+             replacement_proof(socket)
+           ) do
+      socket
+      |> put_flash(
+        :info,
+        "Paid replacement created for #{row["order_ref"]}. Starts scheduled. No new charge was made."
+      )
+      |> load_page(socket.assigns.query)
+    else
+      false ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Confirm customer approval and availability for the entire replacement."
+         )}
+
+      {:error, %{code: "OUT_OF_STOCK"}} ->
+        socket
+        |> put_flash(
+          :error,
+          "Insufficient stock. Check availability with the customer before preparing again."
+        )
+        |> load_page(socket.assigns.query)
+
+      _ ->
+        preparation_error(socket)
     end
   end
 
@@ -206,6 +247,11 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
            "Check the amount, reason and both confirmations. Reload if the payment has changed."
          )}
     end
+  end
+
+  defp assign_review(socket, row, lines) do
+    approval = ReplaceLateSubscriptionInput.from_review(row["payment_attempt_id"], lines)
+    assign(socket, preparation: %{row: row, lines: lines, approval: approval})
   end
 
   defp consent_error(socket) do
@@ -432,6 +478,19 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
   defp cadence(1, unit), do: "every #{unit}"
   defp cadence(count, unit), do: "every #{count} #{unit}s"
 
+  defp recurring_terms(assigns) do
+    ~H"""
+    <p class="tabular-nums">
+      Quantity {@line.input.quantity} × {amount(
+        @line.input.unit_amount_minor,
+        @line.input.currency
+      )} per unit <strong>{cadence(@line.input.interval_count, @line.input.interval_unit)}</strong>. {term(
+        @line.term
+      )}. {anchor(@line.input.interval_unit, @line.anchor)} Billing timezone {@line.input.billing_timezone}.
+    </p>
+    """
+  end
+
   defp subscription_review(assigns) do
     ~H"""
     <section
@@ -461,14 +520,7 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
           <legend class="mb-2 break-words font-semibold">
             Line {line.number} · {line.title} {line.variant} · Revision {line.version}
           </legend>
-          <p class="tabular-nums">
-            Quantity {line.input.quantity} × {amount(
-              line.input.unit_amount_minor,
-              line.input.currency
-            )} per unit <strong>{cadence(line.input.interval_count, line.input.interval_unit)}</strong>. {term(
-              line.term
-            )}. {anchor(line.input.interval_unit, line.anchor)} Billing timezone {line.input.billing_timezone}.
-          </p>
+          <.recurring_terms line={line} />
           <p :if={line.current_start} class="text-amber-200">
             Current agreement starts {utc(line.current_start)}.
             <span :if={line.other_charge?}>This agreement is for a different payment.</span>
@@ -512,7 +564,72 @@ defmodule StoreWeb.Admin.LateCheckouts.IndexLive do
           </button>
         </fieldset>
       </form>
+      <p :if={!@review.approval} class="border-t border-neutral-700 pt-4 text-neutral-300">
+        To approve a replacement, save a future start for every line on this payment.
+      </p>
+      <.subscription_approval :if={@review.approval} review={@review} />
     </section>
+    """
+  end
+
+  defp subscription_approval(assigns) do
+    ~H"""
+    <form
+      id={"approve-subscription-#{@review.approval.request_id}"}
+      method="post"
+      phx-submit="approve_subscription"
+      class="grid min-w-0 gap-4 border-t border-neutral-600 pt-5"
+    >
+      <input type="hidden" name="request_id" value={@review.approval.request_id} />
+      <h3 class="text-lg font-semibold">
+        Approve subscription replacement · {@review.row["order_ref"]}
+      </h3>
+      <p>Only the saved agreements below will apply. Save any changes before approval.</p>
+      <ul class="divide-y divide-neutral-700 rounded-lg border border-neutral-700 bg-neutral-900 px-3 shadow-inner">
+        <li :for={line <- @review.lines} class="break-words py-3 tabular-nums">
+          <strong>Line {line.number} · {line.title} {line.variant} · Revision {line.version}</strong>
+          <p>Starts {utc(line.current_start)}</p>
+          <.recurring_terms line={line} />
+        </li>
+      </ul>
+      <p>
+        Apply the full Test Mode payment of
+        <strong>{amount(@review.row["available_minor"], @review.row["currency"])}</strong>
+        observed {utc(@review.row["observed_at"])} to a new paid order. Approval consumes stock and schedules activation.
+        The original stays cancelled. No new checkout or debit is needed.
+      </p>
+      <p>
+        Access cannot begin before each agreed start. This payment covers the first period only.
+        Automatic renewal is off by default. Only unchanged plans that run until cancellation can renew.
+        Test Mode billing and replacement renewals must both be enabled at activation and collection.
+        Enabling them after activation cannot add a missing renewal date.
+      </p>
+      <label class="flex items-start gap-2 py-1">
+        <input
+          type="checkbox"
+          name="final_customer_confirmed"
+          value="true"
+          required
+          class="mt-1 focus-visible:outline-2"
+        /> The customer approves all items, recurring terms and start times shown above.
+      </label>
+      <label class="flex items-start gap-2 py-1">
+        <input
+          type="checkbox"
+          name="final_availability_confirmed"
+          value="true"
+          required
+          class="mt-1 focus-visible:outline-2"
+        /> I rechecked availability for every item and quantity.
+      </label>
+      <button
+        type="submit"
+        phx-disable-with="Creating replacement…"
+        class="min-h-11 justify-self-start rounded bg-neutral-100 px-4 py-2 font-medium text-neutral-950 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 active:bg-neutral-300"
+      >
+        Create paid subscription replacement
+      </button>
+    </form>
     """
   end
 

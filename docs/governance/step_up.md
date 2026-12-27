@@ -28,7 +28,7 @@ Sensitive operations must refuse unless within window:
 
 The queue uses a separate CSRF-protected password POST to `/admin/late-checkouts/replacement-step-up`. Both purposes share the admin request limit, account attempt budget, password verification, signed session and login checks below. A replacement confirmation stores only `late_replacement_step_up` for this purpose. Its distinct proof type carries the user, login token ID, application clock ID and monotonic confirmation time in microseconds. Neither proof unlocks the other action or sets a general timestamp.
 
-The same replacement proof authorizes explicit [subscription-only preparation and per-line consent](checkout_interlocks.md#45-late-subscription-authorization-evidence). It grants no general or refund authority. Opening the queue cannot initiate verification. The subscription workflow has no allocation action.
+The same replacement proof authorizes explicit [subscription-only preparation and per-line consent](checkout_interlocks.md#45-late-subscription-authorization-evidence). It grants no general or refund authority. Opening the queue cannot initiate verification. The separate [final subscription approval](checkout_interlocks.md#47-subscription-only-replacement-allocation) rechecks the same replacement proof under lock, including after stock waits. It requires fresh customer and availability confirmations for the whole order.
 
 Bind the proof to the authenticated login on mount. Revalidate the live login, current admin or super admin role, clock and 15-minute window under the original order and intent locks. Only a separate [explicit replacement approval](checkout_interlocks.md#44-linked-physical-replacement) can allocate the charge.
 

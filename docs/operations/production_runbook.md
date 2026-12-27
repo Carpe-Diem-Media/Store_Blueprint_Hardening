@@ -262,7 +262,17 @@ In Test Mode, an admin or super admin can use **Confirm for replacements** in La
 2. For each line, read the purchased item, revision, quantity, recurring unit price, cadence, billing timezone and term to the customer. Confirm availability and agree on the exact start. Enter the start in **UTC**, converting from the customer's time zone first. Check all four confirmations and choose **Record consent**.
 3. Check the saved start for every line. **Revise consent** supersedes the current agreement, even if it belongs to another payment. Reconfirm the terms and start before revising. If the page is stale or the session expires, reopen the queue and prepare again to see the current agreement.
 
-The original remains cancelled. Consent does not reserve the payment or stock, create a replacement, grant access or initiate billing. There is no subscription allocation action in the queue.
+The original remains cancelled. Consent does not reserve the payment or stock, create a replacement, grant access or initiate billing.
+
+### Approve a subscription replacement
+
+After every line has a saved future start on the same payment, review **Approve subscription replacement**. Check the original reference, full amount and observation time. Read back each saved item, quantity, recurring terms and UTC start. Unsaved changes do not apply. Save revisions first and review the updated summary.
+
+Confirm the customer still wants the whole replacement and recheck stock for every quantity. Check both final confirmations and select **Create paid subscription replacement**. The original stays cancelled. Store applies the existing payment, consumes stock, sends a receipt and schedules activation. Give the owner the linked replacement reference. No new checkout, debit or shipment is required.
+
+Access cannot begin before each agreed start. The payment funds only the first period. Fixed terms have no automatic renewal. Unchanged plans that run until cancellation require both Test Mode billing and replacement renewals at activation and collection. Replacement renewals default off. Enabling them later does not fill a missing renewal date. Check [scheduled starts](#replacement-start-review) before promising access or future billing.
+
+If approval fails or the response is interrupted, reload the original reference and check for an existing replacement first. Reconfirm expired starts, review changed agreements and resolve any stock or payment conflict before trying again. Never switch charges to bypass an unavailable balance.
 
 ### Subscription replacement refund requests
 
@@ -332,7 +342,7 @@ the ledger.
 
 ### Replacement start review
 
-Subscription replacement allocation remains internal to Test Mode. The minute worker claims up to 25 due lines. An interrupted claim becomes eligible again after five minutes. Check `late_subscription_starts` by the allocation for the case in the authorized database console. Use only the schedule ID, agreed start, activation time, retry time and review reason. Keep customer and provider details out of incident logs.
+Subscription replacement allocation is limited to Test Mode. The minute worker claims up to 25 due lines. An interrupted claim becomes eligible again after five minutes. Check `late_subscription_starts` by the allocation for the case in the authorized database console. Use only the schedule ID, agreed start, activation time, retry time and review reason. Keep customer and provider details out of incident logs.
 
 - `period_elapsed` means the original paid window closed before activation. Escalate for an owner decision. Do not backdate access, change the start or collect a catch-up charge.
 - `evidence_unavailable` means the allocation, consent, terms or payment authority could not be verified. Escalate without selecting another card or clearing the marker.

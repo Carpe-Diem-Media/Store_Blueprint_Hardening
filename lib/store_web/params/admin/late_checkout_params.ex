@@ -1,6 +1,11 @@
 defmodule StoreWeb.Params.Admin.LateCheckoutParams do
   @moduledoc false
-  alias Store.Payments.Inputs.{ReplaceLateCheckoutInput, ReserveLateRefundInput}
+  alias Store.Payments.Inputs.{
+    ReplaceLateCheckoutInput,
+    ReplaceLateSubscriptionInput,
+    ReserveLateRefundInput
+  }
+
   alias Store.Payments.Queries.LateCheckoutQuery
 
   def query(params) when is_map(params) do
@@ -29,6 +34,14 @@ defmodule StoreWeb.Params.Admin.LateCheckoutParams do
   end
 
   def consent(_, _), do: :error
+
+  def subscription_approval(params, %ReplaceLateSubscriptionInput{} = input) do
+    %{
+      input
+      | customer_confirmed?: params["final_customer_confirmed"] == "true",
+        availability_confirmed?: params["final_availability_confirmed"] == "true"
+    }
+  end
 
   def replacement(params, row) do
     %ReplaceLateCheckoutInput{

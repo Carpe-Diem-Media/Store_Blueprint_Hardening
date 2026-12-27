@@ -109,7 +109,7 @@ Only a current admin or super admin with recent replacement authority may record
 
 Lock the original order and intent, verify the intact charge and stored evidence, acquire the owner and method gates and recheck current staff authority. Never fetch credentials from the provider during consent. Write the agreement and staff audit atomically. Keep provider identifiers and credentials out of audit metadata.
 
-The queue presents purchased terms, the billing timezone and the current agreed start. Warn when the current agreement belongs to another payment. Accept only the server-issued form key, four explicit confirmations and the UTC start from the browser. Keep identity, binding, purchased terms and predecessor on the server. Reject stale forms and require a new review. There is no allocation control in this workflow.
+The queue presents purchased terms, the billing timezone and the current agreed start. Warn when the current agreement belongs to another payment. Accept only the server-issued form key, four explicit confirmations and the UTC start from the browser. Keep identity, binding, purchased terms and predecessor on the server. Reject stale forms and require a new review. Recording or revising consent must never allocate the charge.
 
 Each line has one initial agreement across all charges. A revised agreement needs a fresh request ID and must explicitly name its current predecessor. Retain both records. Repeating the current request with the same actor and terms returns the original receipt after eligibility checks. Reject changed requests and superseded records.
 
@@ -117,7 +117,9 @@ Consent creates no entitlement, payment, stock hold, subscription or instruction
 
 ### 4.7 Subscription-only replacement allocation
 
-The internal admin command accepts only finalized subscription-only orders with no shipping adjustment, standalone membership purchase or digital line. Ordinary fulfillment includes every nondigital line in a shipment, so mixed orders remain ineligible. The physical web action cannot invoke this command.
+The admin command accepts only finalized subscription-only orders with no shipping adjustment, standalone membership purchase or digital line. Ordinary fulfillment includes every nondigital line in a shipment, so mixed orders remain ineligible. The physical web action cannot invoke this command.
+
+The staff queue offers final approval only after every line has a current agreement for the selected payment with a start that has not passed. Show the original reference, amount, observation time, saved terms, UTC starts, stock and access effects and renewal limitations. Bind the exact attempt, owner, binding and complete displayed agreement set to a new server-held request key. Rotate it on preparation and every revision. Accept only the matching key and separate final confirmations of customer wishes and availability. Never infer approval from per-line consent or silently substitute newer agreements.
 
 Use the physical replacement lock order, step-up, confirmations, full balance, stock, application and audit rules. Before acquiring method gates or spending stock, serialize [membership admission](subscription_scheduling_terms.md#membership-admission-before-activation) with ordinary checkout. Check the frozen entitlement tier even when the line has no standalone membership offer. Revalidate the exact owner, charge, encrypted binding and method under the same gates as consent. Copy the frozen lines and revisions. After inventory waits, recheck staff authority and require the exact set of current agreements for that binding, one per original line. Each start must still be at or after the decision time. Roll back the entire replacement on any mismatch. Replay requires the same actor, request, transaction, owner, binding and consent set. A replay returns the existing order without rescheduling it.
 
