@@ -1,51 +1,101 @@
 defmodule Store.Orders.MembershipAllocationWriter do
   @moduledoc """
-  Private writer release only. Finish a complete Order in the caller's
-  authenticated, locked transaction using Commerce preparation or replay.
+  Private writer release only. The caller owns fixed admission and the
+  authenticated, budgeted outer transaction. Only a fresh classification
+  may stage lines. A staged result remains provisional until COMMIT.
   Storage identities are internal and never participate in retry equality.
   """
 
-  alias Store.Orders.MembershipOccurrence
+  alias Store.Orders.{
+    MembershipAcceptanceLock,
+    MembershipAllocationPreparation,
+    MembershipLineSource,
+    MembershipOccurrence
+  }
+
   alias Store.Repo
 
   @type entry :: {MembershipOccurrence.t(), String.t(), %{String.t() => String.t()}}
 
-  @spec finish!(integer(), [entry()], {:prepared, list()} | {:replay, list()} | :conflict) ::
+  @doc "The read-only route never locks or stages, even on a miss."
+  def lookup!(occurrences) do
+    case MembershipOccurrence.resolve_batch_for_system(occurrences) do
+      {:replay, _} = replay -> replay
+      :conflict -> :conflict
+      :new -> :new
+      _ -> Repo.rollback(:replay_failed)
+    end
+  end
+
+  @spec accept!(integer(), [entry()], MembershipLineSource.t()) ::
           {:staged, list()} | {:replay, list()} | no_return()
-  def finish!(backend, entries, result) do
+  def accept!(backend, entries, source) do
+    occurrences = Enum.map(entries, &elem(&1, 0))
+
+    case prepare_batch!(backend, occurrences, source) do
+      {:replay, _} = replay -> replay
+      {:prepared, prepared} -> persist_prepared!(backend, entries, prepared)
+    end
+  end
+
+  # The separate deferred control and TEST binding checks use the two
+  # phases directly. The normal command has no prepared-result argument.
+  @doc false
+  def prepare_batch!(backend, occurrences, source) do
     true = Repo.in_transaction?()
 
-    case result do
+    case MembershipAcceptanceLock.classify_for_system(occurrences, backend) do
+      :fresh ->
+        :ok = MembershipLineSource.stage!(backend, occurrences, source)
+        {:prepared, Enum.map(occurrences, &prepare!/1)}
+
       {:replay, _} = replay ->
         replay
 
       :conflict ->
         Repo.rollback(:conflict)
 
-      {:prepared, prepared} ->
-        bound = bind!(entries, prepared)
+      {:error, reason} ->
+        Repo.rollback(reason)
 
-        sets =
-          Enum.map(bound, fn {set, children, header, rows} ->
-            persist!(backend, set, children, header, rows)
-            dump(set)
-          end)
-
-        # The immediate AFTER UPDATE trigger validates the whole Order.
-        # All transitions must be visible together at statement end.
-        count = length(sets)
-
-        %{connection_id: ^backend, num_rows: ^count} =
-          Repo.query!(
-            """
-            UPDATE public.order_line_component_allocation_sets SET accepted_at=now()
-            WHERE id=ANY($1::uuid[]) AND accepted_at IS NULL
-            """,
-            [sets]
-          )
-
-        {:staged, prepared}
+      _ ->
+        Repo.rollback(:unexpected_membership_evidence)
     end
+  end
+
+  defp prepare!(occurrence) do
+    case MembershipAllocationPreparation.prepare_for_system(occurrence) do
+      {:prepared, header, [_ | _] = rows} -> {header, rows}
+      {:error, reason} -> Repo.rollback(reason)
+      _ -> Repo.rollback(:unexpected_membership_evidence)
+    end
+  end
+
+  @doc false
+  def persist_prepared!(backend, entries, prepared) do
+    true = Repo.in_transaction?()
+    bound = bind!(entries, prepared)
+
+    sets =
+      Enum.map(bound, fn {set, children, header, rows} ->
+        persist!(backend, set, children, header, rows)
+        dump(set)
+      end)
+
+    # The immediate AFTER UPDATE trigger validates the whole Order.
+    # All transitions must be visible together at statement end.
+    count = length(sets)
+
+    %{connection_id: ^backend, num_rows: ^count} =
+      Repo.query!(
+        """
+        UPDATE public.order_line_component_allocation_sets SET accepted_at=now()
+        WHERE id=ANY($1::uuid[]) AND accepted_at IS NULL
+        """,
+        [sets]
+      )
+
+    {:staged, prepared}
   end
 
   # Check the whole batch before inserting even the first header. Never

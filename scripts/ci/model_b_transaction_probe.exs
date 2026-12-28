@@ -121,7 +121,7 @@ defmodule TransactionProbe do
       true = proposal.offer_fingerprint == occurrence.offer_fingerprint
 
       :deferred = mode
-      :staged = CommitProof.construct!(:deferred, backend, @rate, "JC274ZERO")
+      :staged = CommitProof.deferred!(backend)
     end
 
     mode

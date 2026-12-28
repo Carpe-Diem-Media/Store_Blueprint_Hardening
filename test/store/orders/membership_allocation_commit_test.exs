@@ -856,7 +856,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
       winner =
         Task.async(fn ->
           commerce_transaction(repo, fn backend ->
-            {:staged, [_]} = CommitProof.batch!(:commit, backend, entries, rate, code)
+            {:staged, [_]} = CommitProof.batch!(backend, entries, rate, code)
             send(parent, :winner_staged)
 
             receive do
@@ -875,7 +875,6 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
             send(parent, {:contender, backend})
 
             CommitProof.batch!(
-              :commit,
               backend,
               [{other, UUIDv7.generate(), %{mapping.component_instance_id => UUIDv7.generate()}}],
               rate,
@@ -922,7 +921,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
     attempt = fn ->
       commerce_transaction(repo, fn backend ->
-        CommitProof.batch!(:commit, backend, entries, rate, :fixed)
+        CommitProof.batch!(backend, entries, rate, :fixed)
       end)
     end
 
@@ -945,7 +944,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
     attempt = fn batch ->
       commerce_transaction(repo, fn backend ->
-        CommitProof.batch!(:commit, backend, batch, rate, code)
+        CommitProof.batch!(backend, batch, rate, code)
       end)
     end
 
@@ -985,11 +984,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
         {:prepared, [a, b]} =
           Store.MembershipTransactionProof.stage_batch!([p, second], rate, code)
 
-        MembershipAllocationWriter.finish!(
-          backend,
-          entries,
-          {:prepared, transform.(a, b)}
-        )
+        MembershipAllocationWriter.persist_prepared!(backend, entries, transform.(a, b))
       end)
     end
 
@@ -1005,7 +1000,25 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
       assert commerce_counts(repo, p.order_id) == [0, 0, 0]
     end
 
-    assert {:ok, {:staged, [_, _]}} = finish.(fn a, b -> [b, a] end)
+    assert {:error, :reversed_preparation_verified} =
+             commerce_transaction(repo, fn backend ->
+               {:prepared, [a, b]} =
+                 Store.MembershipTransactionProof.stage_batch!([p, second], rate, code)
+
+               assert {:staged, [_, _]} =
+                        MembershipAllocationWriter.persist_prepared!(backend, entries, [b, a])
+
+               assert {:ok, %{id: ^first_set}, [%{id: ^child}]} =
+                        MembershipOccurrence.resolve_for_system(p)
+
+               assert {:ok, %{id: ^set}, [%{id: ^second_child}]} =
+                        MembershipOccurrence.resolve_for_system(second)
+
+               Store.Repo.rollback(:reversed_preparation_verified)
+             end)
+
+    assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+    assert {:ok, {:staged, [_, _]}} = attempt.(entries)
     assert commerce_counts(repo, p.order_id) == [2, 2, 2]
 
     replay_entries =
@@ -1093,7 +1106,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
     attempt = fn proposal, child_ids ->
       commerce_transaction(repo, fn backend ->
-        CommitProof.batch!(:commit, backend, [{proposal, set, child_ids}], rate, code)
+        CommitProof.batch!(backend, [{proposal, set, child_ids}], rate, code)
       end)
     end
 

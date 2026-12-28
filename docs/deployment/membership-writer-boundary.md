@@ -168,15 +168,19 @@ isolation and timeouts. The ordinary runtime UID uses its own login to prove
 denial through the facade, with forged system claims and with Ash
 authorization disabled. The harness checks for zero writes in that transaction.
 
-Only the isolated fixture supplies the implementation that can stage the
-compiled synthetic occurrence. Read-only sessions can only compare stored
-evidence, even on a miss. The deferred failure control runs separately inside
-the fixture so the action exposes no fault switch.
+The isolated fixture checks the compiled proposal before writable work.
+Read-only sessions only compare immutable evidence, even on a miss. The
+provisioner installs `MembershipAllocationWriter` in the private release.
+The ordinary Store release contains neither its source nor its BEAM module.
 
-The fixture stages every marked line before preparing any occurrence. The
-provisioner installs `MembershipAllocationWriter` separately in the private
-release. The ordinary Store release contains neither its source nor its BEAM
-module. The writer binds every prepared header to the Order and occurrence,
+The writer classifies the complete Order. Only a fresh classification calls
+the fixed synthetic `MembershipLineSource` to stage every marked line.
+The writer then prepares each occurrence from persisted Commerce evidence.
+The normal command accepts no callback, prepared result or fault switch.
+The deferred control runs separately and alters the tax flag between
+preparation and persistence to exercise the database check at COMMIT.
+
+The writer binds every prepared header to the Order and occurrence,
 checks each component mapping and assigns child IDs by instance. Replay
 returns the stored identities and ignores proposed storage IDs. The writer
 inserts every header and child before one acceptance update because the
