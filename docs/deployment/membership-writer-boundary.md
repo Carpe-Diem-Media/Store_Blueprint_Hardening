@@ -110,6 +110,20 @@ and one persisted Order line. Their amounts are 60, 25 and 15 minor units.
 The proposal lists them in reverse instance order. The writer binds each
 child ID to its instance UUID before inserting the prepared rows.
 
+The fixed proposal uses `MembershipFullCharge` to derive the target fingerprint
+from the subscription UUID, UTC effective boundary and complete v2 component
+descriptors. Every target instance must have exactly one charge mapping.
+The accepted offer fingerprint identifies a separate Pricing revision.
+Commerce checks the offer components, persisted lines and amounts independently.
+A matching set of UUIDs does not authorize a purchase or a change to access.
+
+Partial charges remain unsupported. They require an immutable Subscriptions
+change or renewal decision identifying the full target, effective boundary and
+chargeable instances. The scalar contract and the v2 codec lack that decision.
+Pricing must own the accepted offer and calculation basis. Orders must bind
+the selected instances to actual lines and immutable allocation evidence.
+The writer cannot infer a delta from omitted mappings.
+
 Separate clusters supply an enabled zero rate and
 a 750-basis-point rate. On the positive case Pricing rounds 7.5 minor units
 up to 8. Proportional floors give 4, 2 and 1. The 60-unit component has the
