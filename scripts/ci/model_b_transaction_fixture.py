@@ -12,7 +12,7 @@ from model_b_allocation_lock_security import install_fixture_grants
 from model_b_writer_fixture import BUILDER, PROOF, container, docker, transfer
 
 
-def provision(pg, runner, sql, runtime, *, commit=False):
+def provision(pg, runner, sql, runtime, *, commit=False, positive=False):
     # Only the disposable migration container shares PG's loopback. The protected
     # runner never receives a migrator password or a migration script.
     migrator, direct = (secrets.token_urlsafe(40) for _ in range(2))
@@ -75,14 +75,15 @@ def provision(pg, runner, sql, runtime, *, commit=False):
         deploy("digital_checkout_runtime_grants.sql")
         migrate("contract")
 
-    owner("""
+    code, bps, tax = ("JC274POS", 750, 8) if positive else ("JC274ZERO", 0, 0)
+    owner(f"""
         INSERT INTO public.orders(id,order_ref,currency_code,totals_finalized_at,
           shipping_country_code,tax_as_of,items_subtotal_minor,grand_total_minor,tax_total_minor)
           VALUES('01940000-0000-7000-8000-000000000001','JC274ROLLBACK','USD',now(),'US',
-                 timestamp '2026-01-01 00:00:00.123400',100,100,0);
+                 timestamp '2026-01-01 00:00:00.123400',100,{100 + tax},{tax});
         INSERT INTO public.tax_rates(id,code,country_code,product_tax_category,rate_basis_points,
           active,shipping_taxable,precedence_rank,starts_at,ends_at,inserted_at,updated_at)
-          VALUES('01940000-0000-7000-8000-000000000004','JC274ZERO','US','STANDARD',0,true,true,100,
+          VALUES('01940000-0000-7000-8000-000000000004','{code}','US','STANDARD',{bps},true,true,100,
                  timestamp '2026-01-01 00:00:00.123400',timestamp '2026-01-02 00:00:00.000001',now(),now());
         INSERT INTO public.membership_offer_revisions(id,offer_key,revision,currency)
           VALUES('01940000-0000-7000-8000-000000000002','JC274',1,'USD');
@@ -141,7 +142,7 @@ def hold_order(pg, admin, *, block_child=False):
                 raise RuntimeError("lock holder failed")
 
 
-def committed_snapshot(sql, before):
+def committed_snapshot(sql, before, *, positive):
     """Independent psql session. Only the line, set and child may have changed."""
     after = snapshot(sql)
     original, current = json.loads(before), json.loads(after)
@@ -151,8 +152,11 @@ def committed_snapshot(sql, before):
         current[index] = None
     if original != current:
         raise RuntimeError("unrelated fixture changes")
+    # Compare every persisted amount with the independent fixture expectation.
+    expected = "JC274POS|750|8|108" if positive else "JC274ZERO|0|0|100"
     if sql("""
-        SELECT count(*) FROM public.order_line_component_allocation_sets s
+        SELECT r.code, r.rate_basis_points, l.tax_minor, o.grand_total_minor
+        FROM public.order_line_component_allocation_sets s
         JOIN public.order_line_component_allocations a ON a.allocation_set_id=s.id
         JOIN public.order_line_items l ON l.id=a.order_line_item_id
         JOIN public.orders o ON o.id=s.order_id AND o.id=l.order_id
@@ -164,12 +168,20 @@ def committed_snapshot(sql, before):
           AND s.pricing_fingerprint ~ '^[0-9a-f]{64}$'
           AND s.pricing_fingerprint NOT IN (s.target_fingerprint,s.allocation_fingerprint)
           AND l.quantity=1 AND l.currency='USD' AND l.line_total_minor=100
-          AND l.net_line_total_minor=100 AND l.discount_allocated_minor=0 AND l.tax_minor=0
+          AND l.net_line_total_minor=100 AND l.discount_allocated_minor=0
+          AND o.items_subtotal_minor=100 AND o.tax_total_minor=l.tax_minor
+          AND o.shipping_total_minor=0 AND o.shipping_tax_minor=0
+          AND a.gross_minor=100 AND a.net_minor=100 AND a.discount_minor=0 AND a.tax_minor=l.tax_minor
+          AND l.tax_rate_bps_snapshot=r.rate_basis_points AND l.tax_rate_code_snapshot=r.code
+          AND s.tax_context->'tax_enabled'='true'::jsonb
+          AND s.tax_context#>'{lines,0,rate_bps}'=to_jsonb(r.rate_basis_points)
+          AND s.tax_context#>'{lines,0,tax_minor}'=to_jsonb(l.tax_minor)
+          AND s.tax_context#>'{lines,0,net_minor}'=to_jsonb(l.net_line_total_minor)
           AND l.membership_occurrence_key_snapshot=s.occurrence_key
           AND l.membership_offer_revision_id_snapshot=s.offer_revision_id
           AND s.tax_context->'as_of'=to_jsonb(o.tax_as_of)
           AND s.tax_context#>'{lines,0,source}'=(to_jsonb(r)-'inserted_at'-'updated_at')
           AND s.tax_context#>>'{lines,0,line_id}'=l.id::text
-    """) != "1":
+    """) != expected:
         raise RuntimeError("independent acceptance readback failed")
     return after
