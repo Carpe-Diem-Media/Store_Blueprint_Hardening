@@ -134,7 +134,10 @@ def main():
         if process.returncode and not contention:
             raise RuntimeError("writer failed")
         result = json.loads(output)
-        if (result.get("status") != ("MANIFEST_LOCK_TIMEOUT" if contention else MARKER)
+        expected = "MANIFEST_LOCK_TIMEOUT" if contention else MARKER
+        if not contention and MARKER == "WRITER_COMMIT_VERIFIED" and result.get("status") == "WRITER_RETRY_VERIFIED":
+            expected = "WRITER_RETRY_VERIFIED"
+        if (result.get("status") != expected
                 or not isinstance(result.get("executable_paths"), list)
                 or not result["executable_paths"]):
             raise RuntimeError("writer attestation failed")
@@ -149,7 +152,7 @@ def main():
     if contention:
         print("MANIFEST_LOCK_TIMEOUT", file=sys.stderr)
         sys.exit(43)
-    print(MARKER)
+    print(expected)
 
 
 if __name__ == "__main__":

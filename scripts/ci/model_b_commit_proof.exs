@@ -75,8 +75,10 @@ defmodule CommitProof do
   # No rate, mode, storage identity or function is accepted from Ash.
   def accept_complete(proposal, {backend, _}, :read_write) do
     if proposal == occurrence() do
-      :ok = construct!(:commit, backend, @rate, "JC274ZERO")
-      {:ok, %{status: :staged}}
+      case construct!(:commit, backend, @rate, :fixed) do
+        :staged -> {:ok, %{status: :staged}}
+        {:replay, evidence} -> {:ok, %{status: :replay, evidence: evidence}}
+      end
     else
       {:error, Forbidden.exception([])}
     end
@@ -92,16 +94,20 @@ defmodule CommitProof do
   end
 
   def construct!(mode, backend, rate_id, rate_code) do
-    {:staged, [{h, row}]} =
-      batch!(mode, backend, [{occurrence(), @set, @child}], rate_id, rate_code)
+    case batch!(mode, backend, [{occurrence(), @set, @child}], rate_id, rate_code) do
+      {:staged, [{h, row}]} -> verify_staged!(h, row)
+      {:replay, [{%{id: @set}, [%{id: @child}]}]} = replay when mode == :commit -> replay
+    end
+  end
 
+  defp verify_staged!(h, row) do
     %{
       order_id: @order,
       offer_revision_id: @revision,
       occurrence_key: @occurrence,
       currency: "USD",
       allocation_rule_version: "v1",
-      tax_context: %{"tax_enabled" => true}
+      tax_context: %{"tax_enabled" => true, "lines" => [%{"tax_minor" => tax}]}
     } = h
 
     %{
@@ -112,10 +118,10 @@ defmodule CommitProof do
       gross_minor: 100,
       discount_minor: 0,
       net_minor: 100,
-      tax_minor: 0
+      tax_minor: ^tax
     } = row
 
-    :ok
+    :staged
   end
 
   # Only TEST calls this with multiple entries. The protected command above

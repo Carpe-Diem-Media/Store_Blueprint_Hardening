@@ -483,10 +483,13 @@ def positive_and_inspection(config, launcher=LAUNCHER, marker=b'WRITER_IDENTITY_
         if process.returncode == 44 and not out and not err:
             sys.exit(44)
         raise RuntimeError('unexpected timeout diagnostic')
+    if launcher == PROFILES['commit'] and out.strip() == b'WRITER_RETRY_VERIFIED':
+        marker = b'WRITER_RETRY_VERIFIED'
     if process.returncode != 0 or out.strip() != marker:
         raise RuntimeError('authorized writer attestation failed')
     print(f'PASS actual_writer_uid={UIDS[1]} runtime_uid={UIDS[2]} argv_redacted environment_denied', flush=True)
     print('PASS authorized_operator restricted_database_identity no_listeners', flush=True)
+    return marker
 
 
 def protected_transaction(config, profile):
@@ -505,9 +508,11 @@ def protected_transaction(config, profile):
         denied(as_user(user, 'test', '-r', str(ROOT / 'release/model_b_transaction_probe.exs')))
     sudo_denied('jc381_runtime', str(launcher))
     sudo_denied('jc381_operator', str(launcher), 'extra')
-    positive_and_inspection(config, launcher, f'WRITER_{profile.upper()}_VERIFIED'.encode())
+    outcome = positive_and_inspection(config, launcher, f'WRITER_{profile.upper()}_VERIFIED'.encode())
     verify_quiescent()
-    if profile == 'rollback':
+    if outcome == b'WRITER_RETRY_VERIFIED':
+        print('PASS restricted_retry_verified', flush=True)
+    elif profile == 'rollback':
         print('PASS restricted_manifest_lock_recheck_tax_one_backend_rollback', flush=True)
     else:
         print(f'PASS restricted_{profile}_verified', flush=True)

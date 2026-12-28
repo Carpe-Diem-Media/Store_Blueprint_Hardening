@@ -52,7 +52,7 @@ defmodule Store.MembershipTransactionProof do
 
       insert_line!(backend, proposal, line, 1, rate_id, rate_code)
       {:ok, context} = MembershipTaxEvaluation.freeze_for_system(order, proposal.occurrence_key)
-      roundtrip!(context, order, line, rate_id)
+      roundtrip!(context, order, line, rate_id, 0, 0)
       ^identity = transaction_identity()
       verify!(ref, backend, [:insert, :orders, :lines, :headers, :rates, :freeze, :roundtrip])
       {:ok, identity}
@@ -62,38 +62,61 @@ defmodule Store.MembershipTransactionProof do
   # One fixed-price synthetic line per occurrence. Only the isolated TEST
   # suite supplies multiple occurrences. The operator profile supplies one.
   def stage_batch!(occurrences, rate_id, rate_code) do
-    observe_queries(fn ref ->
-      {backend, _} = identity = transaction_identity()
+    {backend, _} = identity = transaction_identity()
 
-      result =
+    result =
+      observe_queries(fn ref ->
         case MembershipAcceptanceLock.classify_for_system(occurrences, backend) do
           :fresh ->
             verify_fresh!(ref, backend)
 
-            stage_lines!(occurrences, ref, backend, rate_id, rate_code)
+            {code, bps, tax} = resolve_rate!(ref, backend, rate_id, rate_code)
+            stage_lines!(occurrences, ref, backend, rate_id, {code, bps, tax})
 
-            prepared = Enum.map(occurrences, &prepare!(ref, backend, &1, rate_id))
+            prepared = Enum.map(occurrences, &prepare!(ref, backend, &1, rate_id, bps, tax))
             {:prepared, prepared}
 
           {:error, reason} ->
             verify_read_only!(ref, backend)
             Repo.rollback(reason)
 
+          {:replay, _} = replay when rate_code == :fixed ->
+            # A sequential retry sees committed evidence on its very first read.
+            verify!(ref, backend, [:replay], :strict)
+            replay
+
           classified ->
             verify_read_only!(ref, backend)
             classified
         end
+      end)
 
-      ^identity = transaction_identity()
-      result
-    end)
+    ^identity = transaction_identity()
+    result
   end
 
-  defp stage_lines!(occurrences, ref, backend, rate_id, rate_code) do
+  defp resolve_rate!(ref, backend, rate_id, :fixed) do
+    %{connection_id: ^backend, rows: [[code, bps]]} =
+      Repo.query!(
+        "SELECT code, rate_basis_points FROM public.tax_rates WHERE id = $1",
+        [Ecto.UUID.dump!(rate_id)]
+      )
+
+    verify!(ref, backend, [:rates])
+
+    case {code, bps} do
+      {"JC274ZERO", 0} -> {code, bps, 0}
+      {"JC274POS", 750} -> {code, bps, 8}
+    end
+  end
+
+  defp resolve_rate!(_ref, _backend, _rate_id, code) when is_binary(code), do: {code, 0, 0}
+
+  defp stage_lines!(occurrences, ref, backend, rate_id, {code, bps, tax}) do
     Enum.with_index(occurrences, 1)
     |> Enum.each(fn {p, number} ->
       [mapping] = p.mappings
-      insert_line!(backend, p, mapping.order_line_item_id, number, rate_id, rate_code)
+      insert_line!(backend, p, mapping.order_line_item_id, number, rate_id, {code, bps, tax})
       verify!(ref, backend, [:insert])
     end)
   end
@@ -116,10 +139,10 @@ defmodule Store.MembershipTransactionProof do
     verify!(ref, backend, [:replay] ++ reads ++ [:lock] ++ reads ++ [:replay])
   end
 
-  defp prepare!(ref, backend, p, rate_id) do
+  defp prepare!(ref, backend, p, rate_id, bps, tax) do
     case MembershipAllocationPreparation.prepare_for_system(p) do
       {:prepared, header, [row]} ->
-        roundtrip!(header.tax_context, p.order_id, row.order_line_item_id, rate_id)
+        roundtrip!(header.tax_context, p.order_id, row.order_line_item_id, rate_id, bps, tax)
 
         verify!(ref, backend, [
           :replay,
@@ -144,7 +167,11 @@ defmodule Store.MembershipTransactionProof do
     end
   end
 
-  defp insert_line!(backend, proposal, line, number, rate_id, rate_code) do
+  defp insert_line!(backend, proposal, line, number, rate_id, rate_code)
+       when is_binary(rate_code),
+       do: insert_line!(backend, proposal, line, number, rate_id, {rate_code, 0, 0})
+
+  defp insert_line!(backend, proposal, line, number, rate_id, {rate_code, bps, tax}) do
     order = proposal.order_id
     revision = proposal.offer_revision_id
 
@@ -157,7 +184,7 @@ defmodule Store.MembershipTransactionProof do
            tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
            tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
            inserted_at, updated_at)
-        VALUES ($1,$2,$7,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,0,0,$5,$6,now(),now())
+        VALUES ($1,$2,$7,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,$8,$9,$5,$6,now(),now())
         """,
         [
           Ecto.UUID.dump!(line),
@@ -166,15 +193,22 @@ defmodule Store.MembershipTransactionProof do
           rate_code,
           Ecto.UUID.dump!(revision),
           Ecto.UUID.dump!(proposal.occurrence_key),
-          number
+          number,
+          bps,
+          tax
         ]
       )
 
     :ok
   end
 
-  defp roundtrip!(context, order, line, rate_id) do
-    %{"lines" => [%{"line_id" => ^line, "rate_id" => ^rate_id, "tax_minor" => 0}]} = context
+  defp roundtrip!(context, order, line, rate_id, bps, tax) do
+    %{
+      "lines" => [
+        %{"line_id" => ^line, "rate_id" => ^rate_id, "rate_bps" => ^bps, "tax_minor" => ^tax}
+      ]
+    } = context
+
     # Round-trip the actual bind value without creating an allocation header.
     %{rows: [[true]]} =
       Repo.query!(
@@ -249,14 +283,14 @@ defmodule Store.MembershipTransactionProof do
     end
   end
 
-  defp verify!(ref, backend, expected) do
+  defp verify!(ref, backend, expected, mode \\ :normal) do
     receive do
-      {^ref, ^backend, :other} ->
+      {^ref, ^backend, :other} when mode == :normal ->
         verify!(ref, backend, expected)
 
       {^ref, ^backend, operation} ->
         [^operation | remaining] = expected
-        verify!(ref, backend, remaining)
+        verify!(ref, backend, remaining, mode)
 
       {^ref, _, _} ->
         raise "backend changed"

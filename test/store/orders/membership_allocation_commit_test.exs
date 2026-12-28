@@ -901,6 +901,35 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
   end
 
   @tag :commerce_transaction
+  test "fixed positive tax survives a retry after the selected rate is retired", %{repo: repo} do
+    {[{p, set, child}] = entries, rate, _} = commerce_fixture!(repo, "IE", 1)
+    rate_id = Ecto.UUID.dump!(rate)
+
+    SQL.query!(repo, "UPDATE tax_rates SET code='JC274POS', rate_basis_points=750 WHERE id=$1", [
+      rate_id
+    ])
+
+    SQL.query!(repo, "UPDATE orders SET grand_total_minor=108, tax_total_minor=8 WHERE id=$1", [
+      Ecto.UUID.dump!(p.order_id)
+    ])
+
+    attempt = fn ->
+      commerce_transaction(repo, fn backend ->
+        CommitProof.batch!(:commit, backend, entries, rate, :fixed)
+      end)
+    end
+
+    assert {:ok, {:staged, [{%{tax_context: frozen}, %{tax_minor: 8}}]}} = attempt.()
+    assert %{"tax_enabled" => true, "lines" => [%{"rate_bps" => 750, "tax_minor" => 8}]} = frozen
+    %{num_rows: 1} = SQL.query!(repo, "UPDATE tax_rates SET active=false WHERE id=$1", [rate_id])
+
+    assert {:ok, {:replay, [{%{id: ^set, tax_context: ^frozen}, [%{id: ^child, tax_minor: 8}]}]}} =
+             attempt.()
+
+    assert commerce_counts(repo, p.order_id) == [1, 1, 1]
+  end
+
+  @tag :commerce_transaction
   test "a later child failure rolls back both occurrences and a clean retry commits both", %{
     repo: repo
   } do

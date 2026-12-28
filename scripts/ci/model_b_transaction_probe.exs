@@ -80,18 +80,24 @@ defmodule TransactionProbe do
     %{command: :set} = Repo.query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, " <> access)
     Proof.budgets!()
     identity = attest!(mode)
-    perform!(mode, identity)
+    outcome = perform!(mode, identity)
     ^identity = attest!(mode)
     paths = MembershipWriterBoundary.runtime_evidence!()
     if mode == :rollback, do: Repo.rollback({:verified, paths})
     if mode == :deferred, do: Process.put(:awaiting_commit, paths)
-    {mode, paths}
+    {outcome, paths}
   end
 
-  defp perform!(:replay, _identity), do: CommitProof.replay!()
+  defp perform!(:replay, _identity) do
+    CommitProof.replay!()
+    :replay
+  end
 
   defp perform!(:commit, _identity) do
-    {:ok, %{status: :staged}} = CommitProof.submit!(CommitProof.occurrence())
+    case CommitProof.submit!(CommitProof.occurrence()) do
+      {:ok, %{status: :staged}} -> :commit
+      {:ok, %{status: :replay}} -> :retry
+    end
   end
 
   defp perform!(mode, {backend, _} = identity) do
@@ -115,8 +121,10 @@ defmodule TransactionProbe do
       true = proposal.offer_fingerprint == occurrence.offer_fingerprint
 
       :deferred = mode
-      :ok = CommitProof.construct!(:deferred, backend, @rate, "JC274ZERO")
+      :staged = CommitProof.construct!(:deferred, backend, @rate, "JC274ZERO")
     end
+
+    mode
   end
 
   defp attest!(mode) do
@@ -144,23 +152,27 @@ defmodule TransactionProbe do
     _, _ -> System.halt(1)
   end
 
+  defp result!(profile, {:error, :writer_transaction_timeout}) do
+    if profile == :commit and Process.delete(:child_lock_timeout) == true do
+      IO.puts("CHILD_LOCK_TIMEOUT_55P03")
+    end
+
+    System.halt(44)
+  end
+
   defp result!(mode, result) do
     case {mode, result} do
       {:rollback, {:error, {:verified, paths}}} ->
         {"WRITER_ROLLBACK_VERIFIED", paths}
-
-      {profile, {:error, :writer_transaction_timeout}} ->
-        if profile == :commit and Process.delete(:child_lock_timeout) == true do
-          IO.puts("CHILD_LOCK_TIMEOUT_55P03")
-        end
-
-        System.halt(44)
 
       {_, {:error, :manifest_lock_timeout}} ->
         {"MANIFEST_LOCK_TIMEOUT", MembershipWriterBoundary.runtime_evidence!()}
 
       {:commit, {:ok, {:commit, paths}}} ->
         {"WRITER_COMMIT_VERIFIED", paths}
+
+      {:commit, {:ok, {:retry, paths}}} ->
+        {"WRITER_RETRY_VERIFIED", paths}
 
       {:replay, {:ok, {:replay, paths}}} ->
         {"WRITER_REPLAY_VERIFIED", paths}

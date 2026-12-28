@@ -108,7 +108,7 @@ def address(cid):
     return str(ipaddress.IPv4Address(ip))
 
 
-def exercise(stack, network, runner, *, profile=None):
+def exercise(stack, network, runner, *, profile=None, positive=False):
     admin, writer, runtime = (secrets.token_urlsafe(40) for _ in range(3))
     pg = container(stack, "--network", network, "--network-alias", "jc381-scram-proof",
                    "--tmpfs", "/var/lib/postgresql:rw,mode=0755", "-e", f"POSTGRES_DB={DATABASE}",
@@ -170,7 +170,7 @@ def exercise(stack, network, runner, *, profile=None):
     print("PASS PG18 SCRAM route", rule, flush=True)
     if profile:
         from model_b_transaction_fixture import committed_snapshot, hold_order, provision, snapshot
-        provision(pg, runner, sql, runtime, commit=profile != "rollback")
+        provision(pg, runner, sql, runtime, commit=profile != "rollback", positive=positive)
         before = snapshot(sql)
     config = dict(host=address(pg), port=5432, database=DATABASE, password=writer, runtime_password=runtime,
                   release=f"{PROOF}/membership_writer", canary="JC381_BUILD_SENTINEL_4d0ecd6")
@@ -199,7 +199,7 @@ def exercise(stack, network, runner, *, profile=None):
                 raise RuntimeError("expected MANIFEST_LOCK_TIMEOUT")
         print("PASS MANIFEST_LOCK_TIMEOUT 55P03 no mutation or writer session", flush=True)
 
-    if profile == "commit":
+    if profile == "commit" and not positive:
         # SHARE permits the reads but blocks the child INSERT inside Ash.
         with hold_order(pg, admin, block_child=True):
             blocked = invoke(profile)
@@ -209,7 +209,7 @@ def exercise(stack, network, runner, *, profile=None):
             raise RuntimeError("protected transaction timeout left partial data")
         print("PASS Ash child lock timeout 44 55P03 no mutation or writer session", flush=True)
 
-    def verify(mode):
+    def verify(mode, *, expected=None):
         result = invoke(mode)
         if result.returncode == 43:
             raise RuntimeError("MANIFEST_LOCK_TIMEOUT")
@@ -225,15 +225,19 @@ def exercise(stack, network, runner, *, profile=None):
             if "PASS restricted_manifest_lock_recheck_tax_one_backend_rollback" not in result.stdout:
                 raise RuntimeError("rollback proof missing")
             print("PASS rollback no residual lines or changes to fixture data")
-        elif mode and f"PASS restricted_{mode}_verified" not in result.stdout:
+        elif mode and f"PASS restricted_{expected or mode}_verified" not in result.stdout.splitlines():
             raise RuntimeError("protected transaction evidence missing")
 
     verify(profile)
     if profile == "deferred":
         print("PASS deferred tax 23514 at COMMIT after accepted_at, unchanged fixture")
     elif profile == "commit":
-        accepted = committed_snapshot(sql, before)
-        print("PASS independent COMMIT readback")
+        accepted = committed_snapshot(sql, before, positive=positive)
+        print("PASS independent COMMIT readback", "750bps tax=8" if positive else "0bps tax=0")
+        verify("commit", expected="retry")
+        if snapshot(sql) != accepted:
+            raise RuntimeError("immutable retry changed fixture")
+        print("PASS same-command retry immutable lookup only, unchanged fixture")
         verify("replay")
         if snapshot(sql) != accepted:
             raise RuntimeError("immutable replay changed fixture")
@@ -248,14 +252,16 @@ def main():
         for image in (BUILDER, POSTGRES):
             docker("pull", "--platform", "linux/amd64", image, timeout=600)
         builder = build(stack)
-        profiles = {(): [None], ("--rollback",): ["rollback"],
-                    ("--commit",): ["rollback", "deferred", "commit"]}
-        for profile in profiles[tuple(sys.argv[1:])]:
+        # Only the owner seed differs. Both commit cases install the same command.
+        profiles = {(): [(None, False)], ("--rollback",): [("rollback", False)],
+                    ("--commit",): [("rollback", False), ("deferred", False),
+                                    ("commit", False), ("commit", True)]}
+        for profile, positive in profiles[tuple(sys.argv[1:])]:
             with ExitStack() as fixture:
                 network = docker("network", "create", "--internal", "jc381-" + secrets.token_hex(8))
                 fixture.callback(docker, "network", "rm", network)
                 runner = prepare_runner(fixture, network, builder)
-                exercise(fixture, network, runner, profile=profile)
+                exercise(fixture, network, runner, profile=profile, positive=positive)
 
 
 if __name__ == "__main__":
