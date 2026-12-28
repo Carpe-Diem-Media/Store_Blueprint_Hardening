@@ -95,6 +95,34 @@ The fixture rejects surviving processes and removes its disposable resources.
 No allocation is accepted. The proof grants no authority to commit, collect,
 change a subscription or start a production writer.
 
+## JC-274 synthetic acceptance
+
+Run `python3 scripts/ci/model_b_writer_fixture.py --commit` only in the
+disposable environment above. It reuses one isolated release build and runs
+the rollback proof first. The failure and success cases each get a fresh
+network, runner and PostgreSQL 18 cluster. The provisioner installs one fixed
+zero-argument transaction command at a time. Each launch repeats the identity,
+credential, native library and cleanup checks.
+
+The fixture stages one 100-minor-unit USD line under the existing manifest
+locks, with no discount and an enabled zero rate. It verifies the accepted
+offer and derives the Pricing provenance fingerprint. The target digest
+uses the synthetic subscription UUID, effective boundary in microseconds and
+canonical v2 component descriptors. It excludes the snapshot source version.
+A separate v1 allocation digest binds that target, Order, occurrence, offer
+revision and fingerprint, currency, rule and binary-UUID-ordered component
+amounts and mappings. No subscription or payment record is created.
+
+The negative case changes only the frozen tax-enabled flag. All inserts and
+the acceptance update must succeed before the deferred tax trigger rejects
+COMMIT with the expected check violation. The harness compares all ten tables
+with their original contents. In the positive case, an independent connection
+reads the committed line, header and child. A fresh read-only writer compares
+the proposal with immutable evidence, returns the stored rows for an exact
+replay and rejects a changed target and a changed evaluation-line mapping.
+It never consults current rates. A final snapshot must match the committed
+state. This evidence covers only the fixed synthetic case.
+
 ## Performance & Scaling Review
 
 The cold identity path uses one bounded connection and one catalog query
@@ -108,6 +136,11 @@ builds and checks the evidence for all marked lines together. The fixture adds
 one read to check the JSONB round trip. The observer retains
 only query categories and backend identifiers. It adds no production queries,
 caches, workers or indexes.
+
+The acceptance fixture adds one offer-component read, two inserts and one
+acceptance update after staging. Replay uses a single indexed occurrence
+lookup with its child and immutable offer revision. Full-table snapshots
+are confined to the disposable one-Order fixture.
 
 ## Runtime Resource Safety Review
 

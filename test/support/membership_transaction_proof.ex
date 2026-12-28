@@ -1,6 +1,6 @@
 defmodule Store.MembershipTransactionProof do
   @moduledoc """
-  TEST-only routing check shared by the sandbox and the isolated rollback fixture.
+  TEST-only routing check shared by the sandbox and the isolated writer fixtures.
   The caller owns the transaction and must authenticate the connection separately.
   """
   alias Store.Orders.{MembershipAcceptanceManifest, MembershipTaxEvaluation}
@@ -15,6 +15,11 @@ defmodule Store.MembershipTransactionProof do
   end
 
   def exercise!(proposal, rate_id, rate_code) do
+    {:ok, identity, _context} = stage!(proposal, rate_id, rate_code, UUIDv7.generate())
+    {:ok, identity}
+  end
+
+  def stage!(proposal, rate_id, rate_code, line) do
     ref = make_ref()
     :ok = :telemetry.attach(ref, [:store, :repo, :query], &__MODULE__.observe/4, {self(), ref})
 
@@ -43,8 +48,6 @@ defmodule Store.MembershipTransactionProof do
       verify!(ref, backend, [:lock])
       :ok = MembershipAcceptanceManifest.recheck(manifest)
       verify!(ref, backend, [:orders, :lines, :headers, :offers])
-
-      line = UUIDv7.generate()
 
       %{num_rows: 1} =
         Repo.query!(
@@ -87,7 +90,7 @@ defmodule Store.MembershipTransactionProof do
 
       ^identity = transaction_identity()
       verify!(ref, backend, [:insert, :orders, :lines, :headers, :rates, :freeze, :roundtrip])
-      {:ok, identity}
+      {:ok, identity, context}
     after
       :telemetry.detach(ref)
     end

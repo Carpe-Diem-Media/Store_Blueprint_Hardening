@@ -25,7 +25,8 @@ ROOT = pathlib.Path('/opt/store-membership-writer')
 NAMES = ('jc381_operator', 'jc381_writer', 'jc381_runtime')
 UIDS = (25101, 25102, 25103)
 LAUNCHER = pathlib.Path('/opt/jc381-writer-launch')
-ROLLBACK = pathlib.Path('/opt/jc274-rollback-launch')
+PROFILES = {name: pathlib.Path(f'/opt/jc274-{name}-launch')
+            for name in ('rollback', 'commit', 'deferred', 'replay')}
 SUDOERS = pathlib.Path('/etc/sudoers.d/jc381-writer-boundary')
 
 
@@ -428,7 +429,7 @@ def positive_and_inspection(config, launcher=LAUNCHER, marker=b'WRITER_IDENTITY_
     out, err = process.communicate(timeout=30)
     if secret in out + err or cookie in out + err:
         raise RuntimeError('sensitive output')
-    if launcher == ROLLBACK and process.returncode in (43, 44):
+    if launcher in PROFILES.values() and process.returncode in (43, 44):
         verify_quiescent()
         if process.returncode == 43 and not out and err.strip() == b'MANIFEST_LOCK_TIMEOUT':
             sys.exit(43)
@@ -439,24 +440,28 @@ def positive_and_inspection(config, launcher=LAUNCHER, marker=b'WRITER_IDENTITY_
     print('PASS authorized_operator restricted_database_identity no_listeners', flush=True)
 
 
-def protected_rollback(config):
+def protected_transaction(config, profile):
+    launcher = PROFILES[profile]
     # Same audited supervisor, different fixed path and output contract. Only
     # installed after the identity proof and its negative controls pass.
-    with ROLLBACK.open('xb') as stream:
+    with launcher.open('xb') as stream:
         stream.write(LAUNCHER.read_bytes())
-    os.chmod(ROLLBACK, 0o755)
+    os.chmod(launcher, 0o755)
     with SUDOERS.open('a', encoding='ascii') as stream:
-        stream.write('jc381_operator ALL=(root) NOPASSWD: NOSETENV: /opt/jc274-rollback-launch ""\n')
+        stream.write(f'jc381_operator ALL=(root) NOPASSWD: NOSETENV: {launcher} ""\n')
     command(['visudo', '-cf', str(SUDOERS)])
     for user in ('jc381_operator', 'jc381_runtime'):
-        denied(as_user(user, str(ROLLBACK)))
-        denied(as_user(user, 'test', '-w', str(ROLLBACK)))
+        denied(as_user(user, str(launcher)))
+        denied(as_user(user, 'test', '-w', str(launcher)))
         denied(as_user(user, 'test', '-r', str(ROOT / 'release/model_b_transaction_probe.exs')))
-    sudo_denied('jc381_runtime', str(ROLLBACK))
-    sudo_denied('jc381_operator', str(ROLLBACK), 'extra')
-    positive_and_inspection(config, ROLLBACK, b'WRITER_ROLLBACK_VERIFIED')
+    sudo_denied('jc381_runtime', str(launcher))
+    sudo_denied('jc381_operator', str(launcher), 'extra')
+    positive_and_inspection(config, launcher, f'WRITER_{profile.upper()}_VERIFIED'.encode())
     verify_quiescent()
-    print('PASS restricted_manifest_lock_recheck_tax_one_backend_rollback', flush=True)
+    if profile == 'rollback':
+        print('PASS restricted_manifest_lock_recheck_tax_one_backend_rollback', flush=True)
+    else:
+        print(f'PASS restricted_{profile}_verified', flush=True)
 
 
 def main():
@@ -469,8 +474,11 @@ def main():
     source = pathlib.Path(cfg.pop('release')).resolve(strict=True)
     canary = cfg.pop('canary').encode()
     runtime_password = cfg.pop('runtime_password')
+    profile = cfg.pop('profile', None)
+    if profile is not None and profile not in PROFILES:
+        raise RuntimeError('unknown protected profile')
     audit_release(source, canary)
-    if any(os.path.lexists(p) for p in (ROOT, SUDOERS, LAUNCHER, ROLLBACK)):
+    if any(os.path.lexists(p) for p in (ROOT, SUDOERS, LAUNCHER, *PROFILES.values())):
         raise RuntimeError('fixture destination already exists')
     verify_quiescent()
     created = []
@@ -492,12 +500,13 @@ def main():
         failure_and_cleanup()
         timeout_and_detached_cleanup()
         verify_quiescent()
-        if (source / 'model_b_transaction_probe.exs').is_file():
-            protected_rollback(cfg)
+        if profile is not None:
+            protected_transaction(cfg, profile)
         print('PASS all_fixture_uids_and_elevated_descendants_reaped', flush=True)
     finally:
         SUDOERS.unlink(missing_ok=True)
-        ROLLBACK.unlink(missing_ok=True)
+        if profile is not None:
+            PROFILES[profile].unlink(missing_ok=True)
         LAUNCHER.unlink(missing_ok=True)
         if ROOT.exists():
             shutil.rmtree(ROOT)

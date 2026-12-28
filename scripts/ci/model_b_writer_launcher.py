@@ -18,11 +18,15 @@ VERSION = RELEASE + "/releases/0.1.0"
 LAUNCHER = "/opt/jc381-writer-launch"
 EXPR = "Store.Release.membership_writer_boundary_probe()"
 MARKER = "WRITER_IDENTITY_VERIFIED"
-# Only the separate root-installed fixture command selects the rollback proof.
-if __file__ == "/opt/jc274-rollback-launch":
+# Only a fixed root-installed path can select a transaction profile.
+PROFILES = {f"/opt/jc274-{name}-launch": name
+            for name in ("rollback", "commit", "deferred", "replay")}
+if __file__ in PROFILES:
     LAUNCHER = __file__
-    EXPR = 'Code.require_file("/opt/store-membership-writer/release/model_b_transaction_probe.exs")'
-    MARKER = "WRITER_ROLLBACK_VERIFIED"
+    profile = PROFILES[__file__]
+    EXPR = ('Code.require_file("/opt/store-membership-writer/release/model_b_transaction_probe.exs"); '
+            f'TransactionProbe.main!(:{profile})')
+    MARKER = f"WRITER_{profile.upper()}_VERIFIED"
 
 
 def secure_path(path):
@@ -121,9 +125,9 @@ def main():
         output, _ = process.communicate(timeout=15)
         if process.returncode in (41, 42):
             sys.exit(process.returncode)
-        rollback = MARKER == "WRITER_ROLLBACK_VERIFIED"
-        contention = rollback and process.returncode == 43
-        if rollback and process.returncode == 44:
+        transaction = LAUNCHER in PROFILES
+        contention = transaction and process.returncode == 43
+        if transaction and process.returncode == 44:
             sys.exit(44)
         if process.returncode and not contention:
             raise RuntimeError("writer failed")
