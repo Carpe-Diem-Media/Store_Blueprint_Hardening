@@ -5,8 +5,8 @@ defmodule CommitProof do
 
   alias Store.Orders.{
     Facade,
-    MembershipAllocationFingerprint,
     MembershipAllocationWriter,
+    MembershipFullCharge,
     MembershipOccurrence
   }
 
@@ -52,7 +52,9 @@ defmodule CommitProof do
   @set "01940000-0000-7000-8000-000000000011"
   @boundary ~U[2026-01-01 00:00:00.123400Z]
 
-  defp target(scope) do
+  def occurrence, do: occurrence("fixture")
+
+  defp occurrence(scope) do
     descriptors =
       for c <- @components do
         %{
@@ -64,11 +66,6 @@ defmodule CommitProof do
         }
       end
 
-    {:ok, target} = MembershipAllocationFingerprint.target(@subscription, @boundary, descriptors)
-    target
-  end
-
-  def occurrence do
     definitions =
       for c <- @components do
         %{
@@ -89,16 +86,20 @@ defmodule CommitProof do
         }
       end
 
-    %MembershipOccurrence{
+    charge = %MembershipFullCharge{
+      subscription_id: @subscription,
+      effective_at: @boundary,
+      components: descriptors,
       order_id: @order,
       occurrence_key: @occurrence,
       offer_revision_id: @revision,
       offer_fingerprint:
         MembershipOfferRevision.Fingerprint.compute("JC274", 1, "USD", definitions),
-      target_fingerprint: target("fixture"),
-      allocation_rule_version: "v1",
       mappings: mappings
     }
+
+    {:ok, proposal} = MembershipFullCharge.to_occurrence(charge)
+    proposal
   end
 
   def submit!(proposal) do
@@ -224,7 +225,7 @@ defmodule CommitProof do
     {:ok, %{status: :replay, evidence: ^evidence}} =
       submit!(%{p | mappings: Enum.reverse(p.mappings)})
 
-    {:ok, %{status: :conflict}} = submit!(%{p | target_fingerprint: target("changed")})
+    {:ok, %{status: :conflict}} = submit!(occurrence("changed"))
 
     [first, second | rest] = p.mappings
 
