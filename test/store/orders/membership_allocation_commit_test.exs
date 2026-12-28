@@ -949,7 +949,6 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
     end
 
     # A valid proposal shape can still name the wrong accepted definition.
-    # This failure is returned by preparation after all lines were staged.
     [mapping] = second.mappings
     [first_mapping] = p.mappings
     child = Map.fetch!(child_ids, first_mapping.component_instance_id)
@@ -958,6 +957,16 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
     assert {:error, :invalid_membership_allocation} =
              attempt.([first, {invalid, set, collision_ids}])
+
+    assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+
+    overlap = %{
+      second
+      | mappings: [%{mapping | order_line_item_id: first_mapping.order_line_item_id}]
+    }
+
+    assert {:error, :invalid_membership_allocation} =
+             attempt.([first, {overlap, set, second_ids}])
 
     assert commerce_counts(repo, p.order_id) == [0, 0, 0]
 

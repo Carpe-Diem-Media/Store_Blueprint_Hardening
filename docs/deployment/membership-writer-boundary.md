@@ -170,12 +170,24 @@ authorization disabled. The harness checks for zero writes in that transaction.
 
 The isolated fixture checks the compiled proposal before writable work.
 Read-only sessions only compare immutable evidence, even on a miss. The
-provisioner installs `MembershipAllocationWriter` in the private release.
-The ordinary Store release contains neither its source nor its BEAM module.
+provisioner installs `MembershipAllocationWriter` and `MembershipLineSource`
+in the private release. The ordinary Store release excludes both scripts
+and their BEAM modules.
 
-The writer classifies the complete Order. Only a fresh classification calls
-the fixed synthetic `MembershipLineSource` to stage every marked line.
-The writer then prepares each occurrence from persisted Commerce evidence.
+Only a fresh classification stages lines after the complete Order lock and
+recheck. The fixed command and TEST supply one typed presentation per mapped
+line UUID with its positive Order-unique line number, SKU and product title.
+Checkout takes these labels from the variant and product. The writer cannot
+read Catalog. A real command would need authenticated purchase, line identity,
+numbering and presentation evidence. An offer key cannot supply those facts.
+
+The writer uses the finalized Order currency and checks the accepted offer
+revision and fingerprint. Every definition contributes its gross amount once.
+Components sharing a line must belong to one occurrence and agree on normalized
+tax treatment. Each line has quantity one and zero discount. Pricing selects
+enabled tax from the stored shipping jurisdiction and Order `tax_as_of`.
+Commerce independently freezes the persisted line snapshots and reconciles
+Order totals before allocation persistence.
 The normal command accepts no callback, prepared result or fault switch.
 The deferred control runs separately and alters the tax flag between
 preparation and persistence to exercise the database check at COMMIT.
@@ -235,9 +247,9 @@ caches, workers or indexes.
 
 Each authorized action adds one transaction identity query.
 The acceptance fixture checks for prior evidence before and after locking
-and inside preparation. Only fresh staging reads the fixed rate snapshot
-by primary key after locking. One Order aggregate and two bounded offer reads validate the
-persisted sources. One header insert, three child inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence
+and inside preparation. Fresh staging reads the Order and rate candidates
+once per batch and the accepted revision and components once per occurrence.
+Preparation independently validates the persisted sources and Order totals. One header insert, three child inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence
 lookup with its children and immutable offer revision. Full-table snapshots
 are confined to the disposable one-Order fixture.
 

@@ -42,7 +42,7 @@ defmodule Store.Orders.MembershipAllocationPreparation do
            MembershipTaxEvaluation.freeze_with_sources_for_system(p.order_id, p.occurrence_key),
          true <- complete_lines?(p, lines),
          :ok <- reconcile_order(order.id),
-         {:ok, revision, components} <- offer(p, order.currency_code),
+         {:ok, revision, components} <- accepted_offer_for_system(p, order.currency_code),
          true <- matching_categories?(p.mappings, lines, components),
          {:ok, pricing} <- evaluate(p.mappings, order, lines, revision, components),
          {:ok, rows} <- allocate(p.mappings, lines, pricing.components) do
@@ -98,7 +98,8 @@ defmodule Store.Orders.MembershipAllocationPreparation do
     end
   end
 
-  defp offer(p, currency) do
+  @doc false
+  def accepted_offer_for_system(p, currency) do
     id = p.offer_revision_id
 
     with {:ok, %{status: "accepted", currency: ^currency} = revision} <-
