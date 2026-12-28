@@ -232,12 +232,56 @@ def ordinary_probe_denial(store, host, runtime_password):
             Postgrex.SimpleConnection.start_link(Store.Orders.MembershipWriterBoundary,
               self(), [username: role, sync_connect: true, auto_reconnect: false] ++ opts)
         end
+        # Match the protected transaction settings with only the ordinary login.
+        # Neither Ash context nor skipping policy evaluation may substitute for it.
+        alias Store.Orders.{Facade, MembershipOccurrence, MembershipWriterBoundary,
+                            OrderLineComponentAllocationSet}
+        alias Store.Repo
+        for app <- [:ecto_sql, :ash], do: ({:ok, _} = Application.ensure_all_started(app))
+        {:ok, pool} = Repo.start_link(Keyword.merge(opts, username: "model_b_runtime",
+          name: nil, pool_size: 1, log: false,
+          parameters: [default_transaction_read_only: "on", transaction_timeout: "10s"]))
+        previous = Repo.put_dynamic_repo(pool)
+        try do
+          {:error, :denied} = Repo.transaction(fn ->
+            Repo.query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE")
+            Repo.query!("SET LOCAL lock_timeout='1s'")
+            Repo.query!("SET LOCAL statement_timeout='5s'")
+            Repo.query!("SET LOCAL idle_in_transaction_session_timeout='5s'")
+            %{rows: [["model_b_runtime", "model_b_runtime"]]} =
+              Repo.query!("SELECT current_user, session_user")
+            :denied = MembershipWriterBoundary.transaction_identity()
+            id = "01940000-0000-7000-8000-000000000001"
+            p = %MembershipOccurrence{order_id: id, occurrence_key: id, offer_revision_id: id,
+              offer_fingerprint: String.duplicate("a", 64), target_fingerprint: String.duplicate("b", 64),
+              allocation_rule_version: "v1",
+              mappings: [%MembershipOccurrence.Mapping{offer_component_id: id,
+                component_instance_id: id, evaluation_line_id: id, order_line_item_id: id}]}
+            :ok = MembershipOccurrence.validate(p)
+            {:error, %Ash.Error.Forbidden{}} = Facade.accept_complete_for_system([p])
+            for authorize <- [true, false] do
+              actor = %{system?: true}
+              input = Ash.ActionInput.for_action(OrderLineComponentAllocationSet,
+                :accept_complete, %{occurrences: [p]}, domain: Store.Orders,
+                actor: actor, context: %{system?: true})
+              true = input.valid?
+              {:error, %Ash.Error.Forbidden{}} = Ash.run_action(input,
+                domain: Store.Orders, actor: actor, authorize?: authorize)
+            end
+            %{rows: [[0]]} = Repo.query!("SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_xact_user_tables")
+            Repo.rollback(:denied)
+          end)
+        after
+          Repo.put_dynamic_repo(previous)
+          Supervisor.stop(pool)
+        end
         IO.puts("CROSS_LOGIN_DENIED")
         """
         result = subprocess.run([*vm, cross_login], cwd='/', timeout=30, capture_output=True,
                                 input=json.dumps([host, runtime_password]).encode())
         if result.returncode or result.stdout.strip() != b'CROSS_LOGIN_DENIED':
             raise RuntimeError('ordinary credential cross-login denial failed')
+    print('PASS runtime_accept_complete_denied facade forged_actor bypass no_dml', flush=True)
     print('PASS runtime_login writer_migrator_admin_denied_28P01', flush=True)
     print('PASS ordinary_vm exported_probe_denied credential_eacces', flush=True)
 
@@ -433,7 +477,12 @@ def positive_and_inspection(config, launcher=LAUNCHER, marker=b'WRITER_IDENTITY_
         verify_quiescent()
         if process.returncode == 43 and not out and err.strip() == b'MANIFEST_LOCK_TIMEOUT':
             sys.exit(43)
-        sys.exit(44)
+        if process.returncode == 44 and not out and err == b'CHILD_LOCK_TIMEOUT_55P03\n':
+            print('CHILD_LOCK_TIMEOUT_55P03', file=sys.stderr)
+            sys.exit(44)
+        if process.returncode == 44 and not out and not err:
+            sys.exit(44)
+        raise RuntimeError('unexpected timeout diagnostic')
     if process.returncode != 0 or out.strip() != marker:
         raise RuntimeError('authorized writer attestation failed')
     print(f'PASS actual_writer_uid={UIDS[1]} runtime_uid={UIDS[2]} argv_redacted environment_denied', flush=True)

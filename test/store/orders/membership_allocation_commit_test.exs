@@ -732,7 +732,13 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
             {OrderLineComponentAllocationSet, Ecto.UUID.load!(f.set)},
             {OrderLineComponentAllocation, Ecto.UUID.load!(row_id)}
           ] do
-        assert Enum.map(Info.actions(resource), & &1.type) == [:read]
+        expected =
+          if resource == OrderLineComponentAllocationSet,
+            do: [read: :read, accept_complete: :action],
+            else: [read: :read]
+
+        assert Enum.sort(Enum.map(Info.actions(resource), &{&1.name, &1.type})) ==
+                 Enum.sort(expected)
 
         for role <- [:owner, :admin, :support, :super_admin] do
           assert {:ok, %{id: ^id}} = Ash.get(resource, id, actor: actors[role], authorize?: true)

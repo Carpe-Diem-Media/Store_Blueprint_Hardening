@@ -135,6 +135,20 @@ once and reads the manifest and occurrence evidence again. A concurrent
 winner can now resolve as replay or conflict. Unrelated drift aborts fresh
 work before staging. There is no Order-wide revision count limit.
 
+The protected command calls the private Ash action
+`OrderLineComponentAllocationSet.accept_complete` through
+`Store.Orders.Facade.accept_complete_for_system/1`. The facade validates the
+typed proposal before Ash casting. The action requires system authorization
+and checks the active transaction's actual login, role flags, database,
+isolation and timeouts. The ordinary runtime UID uses its own login to prove
+denial through the facade, with forged system claims and with Ash
+authorization disabled. The harness checks for zero writes in that transaction.
+
+Only the isolated fixture supplies the implementation that can stage the
+compiled synthetic occurrence. Read-only sessions can only compare stored
+evidence, even on a miss. The deferred failure control runs separately inside
+the fixture so the action exposes no fault switch.
+
 The fixture stages every marked line before preparing any occurrence. It
 inserts every header and child before one acceptance update because the
 immediate trigger validates the whole Order at statement end. Only the outer
@@ -145,7 +159,13 @@ tests do not establish concurrent protected invocation. All writes remain
 fixture-only. No external input, production acceptance action or lifecycle
 transition is enabled.
 
-The negative case changes only the frozen tax-enabled flag. All inserts and
+A second session holds a SHARE lock on the child table to block the nested
+insert. The action rolls back on timeout before Ash wraps the database error.
+The fixture requires exit 44 and a marker for SQLSTATE `55P03` from that
+insert on the attested backend, no writer session and an unchanged snapshot.
+The manifest contention control retains its separate exit 43.
+
+The deferred failure case changes only the frozen tax-enabled flag. All inserts and
 the acceptance update must succeed before the deferred tax trigger rejects
 COMMIT with the expected check violation. The harness compares all ten tables
 with their original contents. In the positive case, an independent connection
@@ -169,6 +189,7 @@ one read to check the JSONB round trip. The observer retains
 only query categories and backend identifiers. It adds no production queries,
 caches, workers or indexes.
 
+Each authorized action adds one transaction identity query.
 The acceptance fixture checks for prior evidence before and after locking
 and inside preparation. One Order aggregate and two bounded offer reads validate the
 persisted sources. Two inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence

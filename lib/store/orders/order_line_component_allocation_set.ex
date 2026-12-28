@@ -96,6 +96,23 @@ defmodule Store.Orders.OrderLineComponentAllocationSet do
 
   actions do
     defaults([:read])
+
+    action :accept_complete, :map do
+      public?(false)
+      transaction?(false)
+
+      argument :occurrences, {:array, :struct} do
+        allow_nil?(false)
+
+        constraints(
+          min_length: 1,
+          nil_items?: false,
+          items: [instance_of: Store.Orders.MembershipOccurrence]
+        )
+      end
+
+      run(Store.Orders.Actions.AcceptComplete)
+    end
   end
 
   postgres do
@@ -129,6 +146,11 @@ defmodule Store.Orders.OrderLineComponentAllocationSet do
   end
 
   policies do
+    policy action(:accept_complete) do
+      access_type(:runtime)
+      authorize_if(context_equals(:system?, true))
+    end
+
     policy action_type(:read) do
       authorize_if(context_equals(:system?, true))
       forbid_if(actor_absent())

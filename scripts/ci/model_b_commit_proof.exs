@@ -1,13 +1,15 @@
 # Fixed DEV/TEST occurrence only. No application entrypoint or external proposal.
 defmodule CommitProof do
+  alias Ash.Error.Forbidden
   alias Store.MembershipTransactionProof
-  alias Store.Orders.{MembershipAllocationFingerprint, MembershipOccurrence}
+  alias Store.Orders.{Facade, MembershipAllocationFingerprint, MembershipOccurrence}
   alias Store.Pricing.MembershipOfferRevision
   alias Store.Repo
 
   @order "01940000-0000-7000-8000-000000000001"
   @revision "01940000-0000-7000-8000-000000000002"
   @occurrence "01940000-0000-7000-8000-000000000003"
+  @rate "01940000-0000-7000-8000-000000000004"
   @component "01940000-0000-7000-8000-000000000005"
   @definition "01940000-0000-7000-8000-000000000006"
   @instance "01940000-0000-7000-8000-000000000007"
@@ -60,6 +62,33 @@ defmodule CommitProof do
         }
       ]
     }
+  end
+
+  def submit!(proposal) do
+    case Facade.accept_complete_for_system([proposal]) do
+      {:ok, result} -> {:ok, result}
+      {:error, _} -> Repo.rollback(:acceptance_denied)
+    end
+  end
+
+  # Only the private proof file contains the synthetic persistence path.
+  # No rate, mode, storage identity or function is accepted from Ash.
+  def accept_complete(proposal, {backend, _}, :read_write) do
+    if proposal == occurrence() do
+      :ok = construct!(:commit, backend, @rate, "JC274ZERO")
+      {:ok, %{status: :staged}}
+    else
+      {:error, Forbidden.exception([])}
+    end
+  end
+
+  def accept_complete(proposal, {backend, _}, :read_only) do
+    case MembershipTransactionProof.replay!(backend, proposal) do
+      {:replay, evidence} -> {:ok, %{status: :replay, evidence: evidence}}
+      :conflict -> {:ok, %{status: :conflict}}
+      :new -> {:ok, %{status: :missing}}
+      {:error, _} -> Repo.rollback(:replay_failed)
+    end
   end
 
   def construct!(mode, backend, rate_id, rate_code) do
@@ -152,6 +181,10 @@ defmodule CommitProof do
         ]
       )
 
+    insert_child!(backend, set, child, row)
+  end
+
+  defp insert_child!(backend, set, child, row) do
     %{connection_id: ^backend, num_rows: 1} =
       Repo.query!(
         """
@@ -172,18 +205,24 @@ defmodule CommitProof do
           &dump/1
         ) ++ [row.gross_minor, row.discount_minor, row.net_minor, row.tax_minor]
       )
+  rescue
+    error in Postgrex.Error ->
+      if error.connection_id == backend and error.postgres[:pg_code] == "55P03" do
+        Process.put(:child_lock_timeout, true)
+      end
+
+      reraise error, __STACKTRACE__
   end
 
-  def replay!(backend) do
+  def replay! do
     p = occurrence()
-    {:replay, [{%{id: @set}, [%{id: @child}]}]} = MembershipTransactionProof.replay!(backend, p)
-
-    :conflict =
-      MembershipTransactionProof.replay!(backend, %{p | target_fingerprint: target("changed")})
+    {:ok, %{status: :replay, evidence: [{%{id: @set}, [%{id: @child}]}]}} = submit!(p)
+    {:ok, %{status: :conflict}} = submit!(%{p | target_fingerprint: target("changed")})
 
     [mapping] = p.mappings
     changed = %{mapping | evaluation_line_id: "01940000-0000-7000-8000-000000000013"}
-    :conflict = MembershipTransactionProof.replay!(backend, %{p | mappings: [changed]})
+    {:ok, %{status: :conflict}} = submit!(%{p | mappings: [changed]})
+    {:ok, %{status: :missing}} = submit!(%{p | order_id: "01940000-0000-7000-8000-000000000014"})
   end
 
   defp dump(id), do: Ecto.UUID.dump!(id)
