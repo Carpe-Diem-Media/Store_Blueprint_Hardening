@@ -125,13 +125,25 @@ discounts and other adjustments. Shipping
 and shipping tax remain Order-level values. Each group receives only the tax
 already attributed to its own line.
 
-The Commerce functions are read-only. They do not authenticate an operator,
-take the manifest locks, authorize a target or commit an allocation. The
-protected fixture retains those transaction controls and remains the only
-writer for this proof. An accepted occurrence resolves from its stored header,
-children and immutable offer before fresh evaluation. A different mapping or
-target conflicts. A new occurrence still requires the complete manifest
-protocol. No external acceptance transport or lifecycle action is enabled.
+The isolated writer owns authentication, budgets and the outer transaction.
+Commerce resolves all proposed keys for one Order in one statement snapshot.
+An exact replay returns the stored headers and children in proposal order.
+Omitted siblings, changed mappings or targets, and mixed accepted/new batches
+conflict. Single-occurrence lookups still resolve only the requested key. On a
+miss, Commerce derives the complete revision manifest, calls the lock helper
+once and reads the manifest and occurrence evidence again. A concurrent
+winner can now resolve as replay or conflict. Unrelated drift aborts fresh
+work before staging. There is no Order-wide revision count limit.
+
+The fixture stages every marked line before preparing any occurrence. It
+inserts every header and child before one acceptance update because the
+immediate trigger validates the whole Order at statement end. Only the outer
+COMMIT establishes success. The protected command still supplies one fixed
+occurrence. Separate ordinary TEST connections exercise blocked contenders
+and a two-revision batch, including rollback after a later failure. Those
+tests do not establish concurrent protected invocation. All writes remain
+fixture-only. No external input, production acceptance action or lifecycle
+transition is enabled.
 
 The negative case changes only the frozen tax-enabled flag. All inserts and
 the acceptance update must succeed before the deferred tax trigger rejects
@@ -157,8 +169,8 @@ one read to check the JSONB round trip. The observer retains
 only query categories and backend identifiers. It adds no production queries,
 caches, workers or indexes.
 
-The acceptance fixture checks for prior evidence before staging and inside
-preparation. One Order aggregate and two bounded offer reads validate the
+The acceptance fixture checks for prior evidence before and after locking
+and inside preparation. One Order aggregate and two bounded offer reads validate the
 persisted sources. Two inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence
 lookup with its child and immutable offer revision. Full-table snapshots
 are confined to the disposable one-Order fixture.

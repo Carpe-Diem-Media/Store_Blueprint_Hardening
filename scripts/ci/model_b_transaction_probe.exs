@@ -110,10 +110,7 @@ defmodule TransactionProbe do
       occurrence = CommitProof.occurrence()
       true = proposal.offer_fingerprint == occurrence.offer_fingerprint
 
-      {:ok, ^identity, prepared} =
-        Proof.stage!(proposal, @rate, "JC274ZERO", CommitProof.line_id(), occurrence)
-
-      CommitProof.construct!(mode, backend, prepared)
+      :ok = CommitProof.construct!(mode, backend, @rate, "JC274ZERO")
     end
   end
 
@@ -150,23 +147,7 @@ defmodule TransactionProbe do
 
     if mode != :rollback, do: Code.require_file("model_b_commit_proof.exs", __DIR__)
 
-    {status, paths} =
-      case {mode, run!(mode)} do
-        {:rollback, {:error, {:verified, paths}}} ->
-          {"WRITER_ROLLBACK_VERIFIED", paths}
-
-        {_, {:error, :manifest_lock_timeout}} ->
-          {"MANIFEST_LOCK_TIMEOUT", MembershipWriterBoundary.runtime_evidence!()}
-
-        {:commit, {:ok, {:commit, paths}}} ->
-          {"WRITER_COMMIT_VERIFIED", paths}
-
-        {:replay, {:ok, {:replay, paths}}} ->
-          {"WRITER_REPLAY_VERIFIED", paths}
-
-        {:deferred, {:error, {:rejected_at_commit, paths}}} ->
-          {"WRITER_DEFERRED_VERIFIED", paths}
-      end
+    {status, paths} = result!(mode, run!(mode))
 
     IO.puts(Jason.encode!(%{status: status, executable_paths: paths}))
     if status == "MANIFEST_LOCK_TIMEOUT", do: System.halt(43)
@@ -176,5 +157,24 @@ defmodule TransactionProbe do
       System.halt(1)
   catch
     _, _ -> System.halt(1)
+  end
+
+  defp result!(mode, result) do
+    case {mode, result} do
+      {:rollback, {:error, {:verified, paths}}} ->
+        {"WRITER_ROLLBACK_VERIFIED", paths}
+
+      {_, {:error, :manifest_lock_timeout}} ->
+        {"MANIFEST_LOCK_TIMEOUT", MembershipWriterBoundary.runtime_evidence!()}
+
+      {:commit, {:ok, {:commit, paths}}} ->
+        {"WRITER_COMMIT_VERIFIED", paths}
+
+      {:replay, {:ok, {:replay, paths}}} ->
+        {"WRITER_REPLAY_VERIFIED", paths}
+
+      {:deferred, {:error, {:rejected_at_commit, paths}}} ->
+        {"WRITER_DEFERRED_VERIFIED", paths}
+    end
   end
 end

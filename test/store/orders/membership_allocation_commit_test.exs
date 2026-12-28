@@ -7,14 +7,23 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
   alias Ash.Resource.Info
   alias Ecto.Adapters.SQL
-  alias Store.Orders.{OrderLineComponentAllocation, OrderLineComponentAllocationSet}
+
+  alias Store.Orders.{
+    MembershipOccurrence,
+    OrderLineComponentAllocation,
+    OrderLineComponentAllocationSet
+  }
+
   alias Store.Pricing.TaxShippingEvaluator
   alias Store.Support.ID.UUIDv7
   alias Store.TestSupport.IsolatedMigrationDatabase
 
   @moduletag :real_connections
+  @compile {:no_warn_undefined, CommitProof}
 
   setup_all do
+    Code.require_file("scripts/ci/model_b_commit_proof.exs")
+
     db =
       IsolatedMigrationDatabase.start!(
         "jc274_allocation_commit",
@@ -815,6 +824,194 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
                "INSERT INTO public.order_adjustments(id,order_id,sequence_no,currency,kind,amount_minor,inserted_at,updated_at) VALUES($1,$2,99,\'USD\',\'discount\',-1,now(),now())",
                [Ecto.UUID.dump!(UUIDv7.generate()), f.order]
              )
+  end
+
+  @tag :commerce_transaction
+  test "a waiting writer replays the winner or refuses a different target without staging", %{
+    repo: repo
+  } do
+    for {country, change} <- [{"NZ", :same}, {"AU", :target}, {"CA", :unrelated}] do
+      {[{p, set, child}] = entries, rate, code} = commerce_fixture!(repo, country, 1)
+
+      other =
+        case change do
+          :same -> p
+          :target -> %{p | target_fingerprint: String.duplicate("b", 64)}
+          :unrelated -> %{p | occurrence_key: UUIDv7.generate()}
+        end
+
+      parent = self()
+
+      winner =
+        Task.async(fn ->
+          commerce_transaction(repo, fn backend ->
+            {:staged, [_]} = CommitProof.batch!(:commit, backend, entries, rate, code)
+            send(parent, :winner_staged)
+
+            receive do
+              :commit -> :done
+            after
+              4000 -> raise "winner barrier timeout"
+            end
+          end)
+        end)
+
+      assert_receive :winner_staged, 5000
+
+      contender =
+        Task.async(fn ->
+          commerce_transaction(repo, fn backend ->
+            send(parent, {:contender, backend})
+
+            CommitProof.batch!(
+              :commit,
+              backend,
+              [{other, UUIDv7.generate(), UUIDv7.generate()}],
+              rate,
+              code
+            )
+          end)
+        end)
+
+      assert_receive {:contender, backend}, 2000
+
+      try do
+        assert_lock_wait!(repo, backend, System.monotonic_time(:millisecond) + 900)
+      after
+        send(winner.pid, :commit)
+      end
+
+      assert {:ok, :done} = Task.await(winner)
+      result = Task.await(contender)
+
+      case change do
+        :same -> assert {:ok, {:replay, [{%{id: ^set}, [%{id: ^child}]}]}} = result
+        :target -> assert {:error, :conflict} = result
+        :unrelated -> assert {:error, :conflict} = result
+      end
+
+      assert commerce_counts(repo, p.order_id) == [1, 1, 1]
+    end
+  end
+
+  @tag :commerce_transaction
+  test "a later child failure rolls back both occurrences and a clean retry commits both", %{
+    repo: repo
+  } do
+    {[{p, _, child} = first, {second, set, _}] = entries, rate, code} =
+      commerce_fixture!(repo, "GB", 2)
+
+    attempt = fn batch ->
+      commerce_transaction(repo, fn backend ->
+        CommitProof.batch!(:commit, backend, batch, rate, code)
+      end)
+    end
+
+    # A valid proposal shape can still name the wrong accepted definition.
+    # This failure is returned by preparation after all lines were staged.
+    [mapping] = second.mappings
+    invalid = %{second | mappings: [%{mapping | offer_component_id: UUIDv7.generate()}]}
+    assert {:error, :invalid_membership_allocation} = attempt.([first, {invalid, set, child}])
+    assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+
+    # A storage identity collision on the second child occurs after both
+    # headers and the first child. No occurrence may survive the failure.
+    error = assert_raise Postgrex.Error, fn -> attempt.([first, {second, set, child}]) end
+    assert error.postgres.pg_code == "23505"
+    assert error.postgres.table == "order_line_component_allocations"
+    assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+    assert {:ok, {:staged, [_, _]}} = attempt.(entries)
+    assert commerce_counts(repo, p.order_id) == [2, 2, 2]
+    assert {:ok, {:replay, [{%{id: ^set}, _}, _]}} = attempt.(Enum.reverse(entries))
+    assert {:error, :conflict} = attempt.([first])
+
+    # An occurrence lookup has a different scope from a complete Order retry.
+    assert {:ok, {:ok, _, [_]}} =
+             commerce_transaction(repo, fn _ -> MembershipOccurrence.resolve_for_system(p) end)
+
+    assert {:error, :conflict} =
+             attempt.([first, {%{second | occurrence_key: UUIDv7.generate()}, set, child}])
+
+    assert commerce_counts(repo, p.order_id) == [2, 2, 2]
+  end
+
+  defp commerce_transaction(repo, fun) do
+    previous = Store.Repo.put_dynamic_repo(repo)
+
+    try do
+      Store.Repo.transaction(
+        fn ->
+          Store.MembershipTransactionProof.budgets!()
+          %{rows: [[backend]]} = Store.Repo.query!("SELECT pg_backend_pid()")
+          fun.(backend)
+        end,
+        timeout: 10_000
+      )
+    after
+      Store.Repo.put_dynamic_repo(previous)
+    end
+  end
+
+  defp commerce_counts(repo, order) do
+    %{rows: [counts]} =
+      SQL.query!(
+        repo,
+        """
+        SELECT (SELECT count(*) FROM order_line_items WHERE order_id=$1),
+          (SELECT count(*) FROM order_line_component_allocation_sets WHERE order_id=$1),
+          (SELECT count(*) FROM order_line_component_allocations a JOIN order_line_items l
+            ON l.id=a.order_line_item_id WHERE l.order_id=$1)
+        """,
+        [Ecto.UUID.dump!(order)]
+      )
+
+    counts
+  end
+
+  defp commerce_fixture!(repo, country, count) do
+    fixtures = for _ <- 1..count, do: fixture!(repo)
+    first = hd(fixtures)
+
+    SQL.query!(
+      repo,
+      "UPDATE orders SET shipping_country_code=$2, items_subtotal_minor=$3, grand_total_minor=$3 WHERE id=$1",
+      [first.order, country, 100 * count]
+    )
+
+    %{rows: [[code]]} =
+      SQL.query!(repo, "UPDATE tax_rates SET country_code=$2 WHERE id=$1 RETURNING code", [
+        first.rate,
+        country
+      ])
+
+    entries =
+      for f <- fixtures do
+        %{rows: [[fingerprint]]} =
+          SQL.query!(repo, "SELECT fingerprint FROM membership_offer_revisions WHERE id=$1", [
+            f.revision
+          ])
+
+        p = %MembershipOccurrence{
+          order_id: Ecto.UUID.load!(first.order),
+          occurrence_key: Ecto.UUID.load!(f.occurrence),
+          offer_revision_id: Ecto.UUID.load!(f.revision),
+          offer_fingerprint: fingerprint,
+          target_fingerprint: String.duplicate("a", 64),
+          allocation_rule_version: "v1",
+          mappings: [
+            %MembershipOccurrence.Mapping{
+              offer_component_id: Ecto.UUID.load!(f.component),
+              component_instance_id: UUIDv7.generate(),
+              evaluation_line_id: UUIDv7.generate(),
+              order_line_item_id: Ecto.UUID.load!(f.line)
+            }
+          ]
+        }
+
+        {p, Ecto.UUID.load!(f.set), UUIDv7.generate()}
+      end
+
+    {entries, Ecto.UUID.load!(first.rate), code}
   end
 
   defp protection_inventory(repo) do
