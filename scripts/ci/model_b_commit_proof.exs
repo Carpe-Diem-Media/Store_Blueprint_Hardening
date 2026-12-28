@@ -10,57 +10,87 @@ defmodule CommitProof do
   @revision "01940000-0000-7000-8000-000000000002"
   @occurrence "01940000-0000-7000-8000-000000000003"
   @rate "01940000-0000-7000-8000-000000000004"
-  @component "01940000-0000-7000-8000-000000000005"
-  @definition "01940000-0000-7000-8000-000000000006"
-  @instance "01940000-0000-7000-8000-000000000007"
+  # Deliberately reverse the instance order. Only the instance binds a child ID.
+  @prefix "01940000-0000-7000-8000-0000000000"
+  @components [
+    %{
+      offer: @prefix <> "25",
+      definition: @prefix <> "26",
+      instance: @prefix <> "27",
+      child: @prefix <> "32",
+      gross: 15,
+      scope: "extra.two"
+    },
+    %{
+      offer: @prefix <> "15",
+      definition: @prefix <> "16",
+      instance: @prefix <> "17",
+      child: @prefix <> "22",
+      gross: 25,
+      scope: "extra.one"
+    },
+    %{
+      offer: @prefix <> "05",
+      definition: @prefix <> "06",
+      instance: @prefix <> "07",
+      child: @prefix <> "12",
+      gross: 60,
+      scope: "base"
+    }
+  ]
+  @children Map.new(@components, &{&1.instance, &1.child})
   @evaluation "01940000-0000-7000-8000-000000000008"
   @line "01940000-0000-7000-8000-000000000009"
   @subscription "01940000-0000-7000-8000-000000000010"
   @set "01940000-0000-7000-8000-000000000011"
-  @child "01940000-0000-7000-8000-000000000012"
   @boundary ~U[2026-01-01 00:00:00.123400Z]
 
   defp target(scope) do
-    component = %{
-      "component_key" => @instance,
-      "kind" => "membership_access",
-      "scope_key" => scope,
-      "valid_from_at" => DateTime.to_iso8601(@boundary),
-      "valid_until_at" => nil
-    }
+    descriptors =
+      for c <- @components do
+        %{
+          "component_key" => c.instance,
+          "kind" => "membership_access",
+          "scope_key" => scope <> "." <> c.scope,
+          "valid_from_at" => DateTime.to_iso8601(@boundary),
+          "valid_until_at" => nil
+        }
+      end
 
-    {:ok, target} = MembershipAllocationFingerprint.target(@subscription, @boundary, [component])
+    {:ok, target} = MembershipAllocationFingerprint.target(@subscription, @boundary, descriptors)
     target
   end
 
-  defp definition do
-    %{
-      id: @component,
-      revision_id: @revision,
-      definition_key: @definition,
-      gross_minor: 100,
-      discount_eligibility_key: "member",
-      tax_treatment_key: "STANDARD"
-    }
-  end
-
   def occurrence do
+    definitions =
+      for c <- @components do
+        %{
+          definition_key: c.definition,
+          gross_minor: c.gross,
+          discount_eligibility_key: "member",
+          tax_treatment_key: "STANDARD"
+        }
+      end
+
+    mappings =
+      for c <- @components do
+        %MembershipOccurrence.Mapping{
+          component_instance_id: c.instance,
+          offer_component_id: c.offer,
+          evaluation_line_id: @evaluation,
+          order_line_item_id: @line
+        }
+      end
+
     %MembershipOccurrence{
       order_id: @order,
       occurrence_key: @occurrence,
       offer_revision_id: @revision,
       offer_fingerprint:
-        MembershipOfferRevision.Fingerprint.compute("JC274", 1, "USD", [definition()]),
+        MembershipOfferRevision.Fingerprint.compute("JC274", 1, "USD", definitions),
       target_fingerprint: target("fixture"),
       allocation_rule_version: "v1",
-      mappings: [
-        %MembershipOccurrence.Mapping{
-          component_instance_id: @instance,
-          offer_component_id: @component,
-          evaluation_line_id: @evaluation,
-          order_line_item_id: @line
-        }
-      ]
+      mappings: mappings
     }
   end
 
@@ -94,13 +124,23 @@ defmodule CommitProof do
   end
 
   def construct!(mode, backend, rate_id, rate_code) do
-    case batch!(mode, backend, [{occurrence(), @set, @child}], rate_id, rate_code) do
-      {:staged, [{h, row}]} -> verify_staged!(h, row)
-      {:replay, [{%{id: @set}, [%{id: @child}]}]} = replay when mode == :commit -> replay
+    case batch!(mode, backend, [{occurrence(), @set, @children}], rate_id, rate_code) do
+      {:staged, [{header, rows}]} ->
+        verify_rows!(header, rows)
+        :staged
+
+      {:replay, evidence} = replay when mode == :commit ->
+        verify_replay!(evidence)
+        replay
     end
   end
 
-  defp verify_staged!(h, row) do
+  defp verify_replay!([{%{id: @set} = header, rows}]) do
+    verify_rows!(header, rows)
+    @children = Map.new(rows, &{&1.component_instance_id, &1.id})
+  end
+
+  defp verify_rows!(header, rows) do
     %{
       order_id: @order,
       offer_revision_id: @revision,
@@ -108,20 +148,19 @@ defmodule CommitProof do
       currency: "USD",
       allocation_rule_version: "v1",
       tax_context: %{"tax_enabled" => true, "lines" => [%{"tax_minor" => tax}]}
-    } = h
+    } = header
 
-    %{
-      order_line_item_id: @line,
-      offer_component_id: @component,
-      component_instance_id: @instance,
-      evaluation_line_id: @evaluation,
-      gross_minor: 100,
-      discount_minor: 0,
-      net_minor: 100,
-      tax_minor: ^tax
-    } = row
+    true = length(rows) == length(@components)
+    expected = Map.new(@components, &{&1.instance, {&1.offer, &1.gross}})
 
-    :staged
+    ^expected =
+      Map.new(rows, fn row ->
+        %{order_line_item_id: @line, evaluation_line_id: @evaluation, discount_minor: 0} = row
+        true = row.gross_minor == row.net_minor
+        {row.component_instance_id, {row.offer_component_id, row.net_minor}}
+      end)
+
+    ^tax = Enum.sum_by(rows, & &1.tax_minor)
   end
 
   # Only TEST calls this with multiple entries. The protected command above
@@ -132,8 +171,8 @@ defmodule CommitProof do
     case MembershipTransactionProof.stage_batch!(occurrences, rate_id, rate_code) do
       {:prepared, prepared} ->
         sets =
-          Enum.zip_with(entries, prepared, fn {_, set, child}, {header, row} ->
-            persist!(mode, backend, set, child, header, row)
+          Enum.zip_with(entries, prepared, fn {_, set, children}, {header, rows} ->
+            persist!(mode, backend, set, children, header, rows)
             dump(set)
           end)
 
@@ -160,7 +199,8 @@ defmodule CommitProof do
     end
   end
 
-  defp persist!(mode, backend, set, child, h, row) do
+  defp persist!(mode, backend, set, children, h, rows) do
+    true = map_size(children) == length(rows)
     frozen = h.tax_context
     # The negative fixture changes only a header field checked by the deferred tax trigger.
     tax = if mode == :deferred, do: Map.put(frozen, "tax_enabled", false), else: frozen
@@ -187,7 +227,9 @@ defmodule CommitProof do
         ]
       )
 
-    insert_child!(backend, set, child, row)
+    Enum.each(rows, fn row ->
+      insert_child!(backend, set, Map.fetch!(children, row.component_instance_id), row)
+    end)
   end
 
   defp insert_child!(backend, set, child, row) do
@@ -222,12 +264,25 @@ defmodule CommitProof do
 
   def replay! do
     p = occurrence()
-    {:ok, %{status: :replay, evidence: [{%{id: @set}, [%{id: @child}]}]}} = submit!(p)
+    {:ok, %{status: :replay, evidence: evidence}} = submit!(p)
+    verify_replay!(evidence)
+
+    {:ok, %{status: :replay, evidence: ^evidence}} =
+      submit!(%{p | mappings: Enum.reverse(p.mappings)})
+
     {:ok, %{status: :conflict}} = submit!(%{p | target_fingerprint: target("changed")})
 
-    [mapping] = p.mappings
-    changed = %{mapping | evaluation_line_id: "01940000-0000-7000-8000-000000000013"}
-    {:ok, %{status: :conflict}} = submit!(%{p | mappings: [changed]})
+    [first, second | rest] = p.mappings
+
+    swapped = [
+      %{first | offer_component_id: second.offer_component_id},
+      %{second | offer_component_id: first.offer_component_id} | rest
+    ]
+
+    {:ok, %{status: :conflict}} = submit!(%{p | mappings: swapped})
+    {:ok, %{status: :conflict}} = submit!(%{p | mappings: [second | rest]})
+    changed = Enum.map(p.mappings, &%{&1 | evaluation_line_id: @prefix <> "13"})
+    {:ok, %{status: :conflict}} = submit!(%{p | mappings: changed})
     {:ok, %{status: :missing}} = submit!(%{p | order_id: "01940000-0000-7000-8000-000000000014"})
   end
 

@@ -127,7 +127,7 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
                fn ->
                  MembershipTransactionProof.budgets!()
 
-                 {:prepared, [{header, row}]} =
+                 {:prepared, [{header, [row]}]} =
                    MembershipTransactionProof.stage_batch!([p], f.rate.id, f.rate.code)
 
                  assert header.target_fingerprint == p.target_fingerprint

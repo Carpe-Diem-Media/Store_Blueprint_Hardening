@@ -115,8 +115,8 @@ defmodule Store.MembershipTransactionProof do
   defp stage_lines!(occurrences, ref, backend, rate_id, {code, bps, tax}) do
     Enum.with_index(occurrences, 1)
     |> Enum.each(fn {p, number} ->
-      [mapping] = p.mappings
-      insert_line!(backend, p, mapping.order_line_item_id, number, rate_id, {code, bps, tax})
+      [line] = Enum.uniq_by(p.mappings, & &1.order_line_item_id)
+      insert_line!(backend, p, line.order_line_item_id, number, rate_id, {code, bps, tax})
       verify!(ref, backend, [:insert])
     end)
   end
@@ -141,7 +141,7 @@ defmodule Store.MembershipTransactionProof do
 
   defp prepare!(ref, backend, p, rate_id, bps, tax) do
     case MembershipAllocationPreparation.prepare_for_system(p) do
-      {:prepared, header, [row]} ->
+      {:prepared, header, [row | _] = rows} ->
         roundtrip!(header.tax_context, p.order_id, row.order_line_item_id, rate_id, bps, tax)
 
         verify!(ref, backend, [
@@ -157,7 +157,7 @@ defmodule Store.MembershipTransactionProof do
           :roundtrip
         ])
 
-        {header, row}
+        {header, rows}
 
       {:error, reason} ->
         Repo.rollback(reason)

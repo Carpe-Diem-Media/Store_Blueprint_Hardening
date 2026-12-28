@@ -105,9 +105,16 @@ zero-argument transaction command at a time. Each launch repeats the identity,
 credential, native library and cleanup checks.
 
 The fixture stages one 100-minor-unit USD line under the existing manifest
-locks with no discount. Separate clusters supply an enabled zero rate and
+locks with no discount. A base and two add-ons share one evaluation line
+and one persisted Order line. Their amounts are 60, 25 and 15 minor units.
+The proposal lists them in reverse instance order. The writer binds each
+child ID to its instance UUID before inserting the prepared rows.
+
+Separate clusters supply an enabled zero rate and
 a 750-basis-point rate. On the positive case Pricing rounds 7.5 minor units
-up to 8. Independent readback checks the line, component, frozen tax evidence
+up to 8. Proportional floors give 4, 2 and 1. The 60-unit component has the
+lowest binary instance UUID and gets the remaining unit. Independent readback
+checks all three child amounts and mappings, the line, frozen tax evidence
 and Order totals of 100 or 108. The command verifies the accepted
 offer and derives the Pricing provenance fingerprint. The target digest
 uses the synthetic subscription UUID, effective boundary in microseconds and
@@ -172,11 +179,11 @@ The deferred failure case changes only the frozen tax-enabled flag. All inserts 
 the acceptance update must succeed before the deferred tax trigger rejects
 COMMIT with the expected check violation. The harness compares all ten tables
 with their original contents. In the positive case, an independent connection
-reads the committed line, header and child.
+reads the committed line, header and three children.
 
 For each rate the operator repeats the identical commit command in a fresh
 session. Only the outer transaction result selects the fresh or retry marker.
-The fixed retry must return the original set and child through a single
+The fixed retry must return the original set and all children through a single
 immutable lookup between identity checks. The observer rejects any other
 query there, including a manifest lock, rate read or write. The harness
 compares the entire snapshot again. The ordinary TEST race still permits
@@ -184,7 +191,8 @@ manifest reads while a concurrent winner commits.
 
 A separate read-only writer compares
 the proposal with immutable evidence, returns the stored rows for an exact
-replay and rejects a changed target and a changed evaluation-line mapping.
+replay and accepts reordered mappings. It rejects a changed target, a missing
+component, swapped offer components and a changed evaluation-line mapping.
 It never consults current rates. A final snapshot must match the committed
 state. This evidence covers only the fixed synthetic case.
 
@@ -206,8 +214,8 @@ Each authorized action adds one transaction identity query.
 The acceptance fixture checks for prior evidence before and after locking
 and inside preparation. Only fresh staging reads the fixed rate snapshot
 by primary key after locking. One Order aggregate and two bounded offer reads validate the
-persisted sources. Two inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence
-lookup with its child and immutable offer revision. Full-table snapshots
+persisted sources. One header insert, three child inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence
+lookup with its children and immutable offer revision. Full-table snapshots
 are confined to the disposable one-Order fixture.
 
 ## Runtime Resource Safety Review
