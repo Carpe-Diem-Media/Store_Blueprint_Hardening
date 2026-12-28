@@ -168,14 +168,19 @@ defmodule Store.Orders.MembershipOccurrence do
   @doc false
   def replay_matches?(proposal, set, rows, offer_fingerprint, status, offer_accepted_at) do
     header = Map.put(set, :offer_fingerprint, offer_fingerprint)
-    expected = proposal |> Map.from_struct() |> Map.delete(:mappings)
 
     status == "accepted" and not is_nil(offer_accepted_at) and
-      Map.take(header, Map.keys(expected)) == expected and
-      accepted_without_discount?(set, rows) and
+      accepted_without_discount?(set, rows) and matches_allocation?(proposal, header, rows)
+  end
+
+  @doc false
+  def matches_allocation?(proposal, header, rows) do
+    expected = proposal |> Map.from_struct() |> Map.delete(:mappings)
+
+    Map.take(header, Map.keys(expected)) == expected and
       matching_mappings?(proposal.mappings, rows) and
       MembershipAllocationFingerprint.allocation(header, rows) ==
-        {:ok, set.allocation_fingerprint}
+        {:ok, header.allocation_fingerprint}
   end
 
   defp accepted_without_discount?(set, rows) do

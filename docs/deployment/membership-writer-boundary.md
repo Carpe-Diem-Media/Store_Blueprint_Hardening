@@ -159,7 +159,12 @@ compiled synthetic occurrence. Read-only sessions can only compare stored
 evidence, even on a miss. The deferred failure control runs separately inside
 the fixture so the action exposes no fault switch.
 
-The fixture stages every marked line before preparing any occurrence. It
+The fixture stages every marked line before preparing any occurrence. The
+provisioner installs `MembershipAllocationWriter` separately in the private
+release. The ordinary Store release contains neither its source nor its BEAM
+module. The writer binds every prepared header to the Order and occurrence,
+checks each component mapping and assigns child IDs by instance. Replay
+returns the stored identities and ignores proposed storage IDs. The writer
 inserts every header and child before one acceptance update because the
 immediate trigger validates the whole Order at statement end. Only the outer
 COMMIT establishes success. The protected command still supplies one fixed

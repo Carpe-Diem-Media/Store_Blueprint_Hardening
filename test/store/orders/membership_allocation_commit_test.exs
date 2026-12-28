@@ -9,6 +9,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
   alias Ecto.Adapters.SQL
 
   alias Store.Orders.{
+    MembershipAllocationWriter,
     MembershipOccurrence,
     OrderLineComponentAllocation,
     OrderLineComponentAllocationSet
@@ -19,9 +20,10 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
   alias Store.TestSupport.IsolatedMigrationDatabase
 
   @moduletag :real_connections
-  @compile {:no_warn_undefined, CommitProof}
+  @compile {:no_warn_undefined, [CommitProof, MembershipAllocationWriter]}
 
   setup_all do
+    Code.require_file("rel/membership_writer/membership_allocation_writer.exs")
     Code.require_file("scripts/ci/model_b_commit_proof.exs")
 
     db =
@@ -938,7 +940,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
   test "a later child failure rolls back both occurrences and a clean retry commits both", %{
     repo: repo
   } do
-    {[{p, _, child_ids} = first, {second, set, _}] = entries, rate, code} =
+    {[{p, first_set, child_ids} = first, {second, set, second_ids}] = entries, rate, code} =
       commerce_fixture!(repo, "GB", 2)
 
     attempt = fn batch ->
@@ -960,15 +962,64 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
     assert commerce_counts(repo, p.order_id) == [0, 0, 0]
 
+    second_child = Map.fetch!(second_ids, mapping.component_instance_id)
+    unknown_ids = %{UUIDv7.generate() => second_child}
+    extra_ids = Map.put(second_ids, UUIDv7.generate(), UUIDv7.generate())
+
+    for invalid_ids <- [unknown_ids, extra_ids] do
+      assert {:error, :invalid_membership_storage} =
+               attempt.([first, {second, set, invalid_ids}])
+
+      assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+    end
+
     # A storage identity collision on the second child occurs after both
     # headers and the first child. No occurrence may survive the failure.
     error = assert_raise Postgrex.Error, fn -> attempt.([first, {second, set, collision_ids}]) end
     assert error.postgres.pg_code == "23505"
     assert error.postgres.table == "order_line_component_allocations"
     assert commerce_counts(repo, p.order_id) == [0, 0, 0]
-    assert {:ok, {:staged, [_, _]}} = attempt.(entries)
+
+    finish = fn transform ->
+      commerce_transaction(repo, fn backend ->
+        {:prepared, [a, b]} =
+          Store.MembershipTransactionProof.stage_batch!([p, second], rate, code)
+
+        MembershipAllocationWriter.finish!(
+          backend,
+          entries,
+          {:prepared, transform.(a, b)}
+        )
+      end)
+    end
+
+    for invalid <- [
+          fn a, _ -> [a] end,
+          fn a, _ -> [a, a] end,
+          fn {h, rows}, b ->
+            [{%{h | target_fingerprint: String.duplicate("c", 64)}, rows}, b]
+          end,
+          fn {h, _}, {_, rows} = b -> [{h, rows}, b] end
+        ] do
+      assert {:error, :invalid_membership_storage} = finish.(invalid)
+      assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+    end
+
+    assert {:ok, {:staged, [_, _]}} = finish.(fn a, b -> [b, a] end)
     assert commerce_counts(repo, p.order_id) == [2, 2, 2]
-    assert {:ok, {:replay, [{%{id: ^set}, _}, _]}} = attempt.(Enum.reverse(entries))
+
+    replay_entries =
+      for {proposal, _, ids} <- Enum.reverse(entries) do
+        {proposal, UUIDv7.generate(), Map.new(ids, fn {key, _} -> {key, UUIDv7.generate()} end)}
+      end
+
+    assert {:ok,
+            {:replay,
+             [
+               {%{id: ^set}, [%{id: ^second_child}]},
+               {%{id: ^first_set}, [%{id: ^child}]}
+             ]}} = attempt.(replay_entries)
+
     assert {:error, :conflict} = attempt.([first])
 
     # An occurrence lookup has a different scope from a complete Order retry.
