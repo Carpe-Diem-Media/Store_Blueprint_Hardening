@@ -3,7 +3,15 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
 
   alias Store.MembershipTransactionProof
   alias Store.Orders.MembershipAcceptanceManifest.Proposal
-  alias Store.Orders.{MembershipTaxEvaluation, Order}
+
+  alias Store.Orders.{
+    MembershipAllocationPreparation,
+    MembershipOccurrence,
+    MembershipTaxEvaluation,
+    Order
+  }
+
+  alias Store.Orders.MembershipOccurrence.Mapping
   alias Store.Pricing.{MembershipOfferRevision, MembershipOfferRevisionComponent, TaxRate}
   alias Store.Support.ID.UUIDv7
 
@@ -19,19 +27,22 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
       )
       |> Ash.create!(domain: Store.Pricing, authorize?: false, context: @system)
 
-    MembershipOfferRevisionComponent
-    |> Ash.Changeset.for_create(
-      :create_draft,
-      %{
-        revision_id: revision.id,
-        definition_key: UUIDv7.generate(),
-        gross_minor: 100,
-        discount_eligibility_key: "member",
-        tax_treatment_key: "STANDARD"
-      },
-      context: @system
-    )
-    |> Ash.create!(domain: Store.Pricing, authorize?: false, context: @system)
+    components =
+      for {gross, category} <- Map.get(context, :definitions, [{100, "STANDARD"}]) do
+        MembershipOfferRevisionComponent
+        |> Ash.Changeset.for_create(
+          :create_draft,
+          %{
+            revision_id: revision.id,
+            definition_key: UUIDv7.generate(),
+            gross_minor: gross,
+            discount_eligibility_key: "member",
+            tax_treatment_key: category
+          },
+          context: @system
+        )
+        |> Ash.create!(domain: Store.Pricing, authorize?: false, context: @system)
+      end
 
     {:ok, revision} = Store.Pricing.accept_membership_offer_revision_for_system(revision.id)
 
@@ -65,6 +76,7 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
       order: order,
       revision: revision.id,
       fingerprint: revision.fingerprint,
+      components: components,
       line_id: line,
       occurrence: occurrence,
       rate: rate
@@ -98,6 +110,37 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
                "SELECT count(*) FROM order_line_items WHERE order_id = $1",
                [dump(f.order.id)],
                log: false
+             )
+  end
+
+  @tag :defer_line
+  test "observes preparation on the manifest transaction backend", f do
+    line = UUIDv7.generate()
+    p = occurrence(f, [{line, UUIDv7.generate()}])
+
+    proposal =
+      struct!(
+        Proposal,
+        Map.take(p, [:order_id, :occurrence_key, :offer_revision_id, :offer_fingerprint])
+      )
+
+    sql!("UPDATE orders SET items_subtotal_minor=100, grand_total_minor=100 WHERE id=$1", [
+      dump(f.order.id)
+    ])
+
+    assert {:error, :prepared} =
+             Repo.transaction(
+               fn ->
+                 MembershipTransactionProof.budgets!()
+
+                 {:ok, _, {header, row}} =
+                   MembershipTransactionProof.stage!(proposal, f.rate.id, f.rate.code, line, p)
+
+                 assert header.target_fingerprint == p.target_fingerprint
+                 assert row.order_line_item_id == line
+                 Repo.rollback(:prepared)
+               end,
+               mode: :savepoint
              )
   end
 
@@ -195,20 +238,204 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
     assert {:ok, %{region: ""}} = evaluate(f.order.id, f.occurrence)
   end
 
+  defp occurrence(f, bindings) do
+    mappings =
+      Enum.zip_with(f.components, bindings, fn component, {line, evaluation} ->
+        %Mapping{
+          offer_component_id: component.id,
+          component_instance_id: UUIDv7.generate(),
+          evaluation_line_id: evaluation,
+          order_line_item_id: line
+        }
+      end)
+
+    %MembershipOccurrence{
+      order_id: f.order.id,
+      occurrence_key: f.occurrence,
+      offer_revision_id: f.revision,
+      offer_fingerprint: f.fingerprint,
+      allocation_rule_version: "v1",
+      target_fingerprint: String.duplicate("a", 64),
+      mappings: mappings
+    }
+  end
+
+  defp prepare(p) do
+    {:ok, result} =
+      Repo.transaction(fn ->
+        sql!(
+          "SELECT public.lock_membership_acceptance_manifest($1,$2::uuid[])",
+          [dump(p.order_id), [dump(p.offer_revision_id)]]
+        )
+
+        MembershipAllocationPreparation.prepare_for_system(p)
+      end)
+
+    result
+  end
+
+  @tag definitions: [{100, "STANDARD"}, {50, "REDUCED"}, {50, "REDUCED"}]
+  test "binds all groups to persisted lines and attributes only their own tax", f do
+    rate =
+      rate!(%{
+        code: "REDUCED",
+        country_code: "US",
+        product_tax_category: "REDUCED",
+        rate_basis_points: 1250
+      })
+
+    second = insert_line!(f.order.id, f.revision, f.occurrence, 2, rate, 13)
+
+    sql!(
+      """
+      UPDATE orders SET items_subtotal_minor=200, shipping_total_minor=20,
+        shipping_cost_minor_effective=20, shipping_tax_minor=2, tax_total_minor=15, grand_total_minor=235
+      WHERE id=$1
+      """,
+      [dump(f.order.id)]
+    )
+
+    group = {second, UUIDv7.generate()}
+    p = occurrence(f, [{f.line_id, UUIDv7.generate()}, group, group])
+    assert {:prepared, header, rows} = prepare(p)
+    assert {:prepared, ^header, ^rows} = prepare(%{p | mappings: Enum.reverse(p.mappings)})
+
+    assert [%{tax_minor: 0, net_minor: 100}] =
+             Enum.filter(rows, &(&1.order_line_item_id == f.line_id))
+
+    assert [%{tax_minor: 7, net_minor: 50}, %{tax_minor: 6, net_minor: 50}] =
+             Enum.filter(rows, &(&1.order_line_item_id == second))
+
+    assert header.currency == "USD"
+    refute header.pricing_fingerprint == header.allocation_fingerprint
+    [a, b, c] = p.mappings
+    assert {:error, _} = prepare(%{p | mappings: [a, b]})
+
+    assert {:error, _} =
+             prepare(%{p | mappings: [a, b, %{c | offer_component_id: UUIDv7.generate()}]})
+
+    assert {:error, _} = prepare(%{p | offer_fingerprint: String.duplicate("b", 64)})
+
+    swapped = [
+      %{a | order_line_item_id: second},
+      %{b | order_line_item_id: f.line_id},
+      %{c | order_line_item_id: f.line_id}
+    ]
+
+    assert {:error, _} = prepare(%{p | mappings: swapped})
+    assert {:error, _} = prepare(occurrence(f, [group, group, group]))
+
+    sql!("UPDATE orders SET tax_total_minor=13, grand_total_minor=233 WHERE id=$1", [
+      dump(f.order.id)
+    ])
+
+    assert {:error, _} = prepare(p)
+  end
+
+  test "only the shipping adjustment matching the persisted Checkout quote is allowed", f do
+    p = occurrence(f, [{f.line_id, UUIDv7.generate()}])
+    order = dump(f.order.id)
+    rule = UUIDv7.bingenerate()
+
+    sql!(
+      """
+      UPDATE orders SET items_subtotal_minor=100, grand_total_minor=120,
+        shipping_total_minor=20, shipping_cost_minor_original=20, shipping_cost_minor_effective=20,
+        shipping_quote_amount_minor=20, shipping_quote_currency_code='USD',
+        shipping_quote_hash=repeat('a',64), shipping_method_code='GROUND', shipping_rule_id=$2
+      WHERE id=$1
+      """,
+      [order, rule]
+    )
+
+    sql!(
+      """
+      INSERT INTO order_adjustments(id,order_id,sequence_no,currency,kind,amount_minor,
+        source_kind,source_code,source_id,precedence_rank,reason,inserted_at,updated_at)
+      VALUES ($1,$2,1,'USD','shipping',20,'shipping_quote','GROUND',$3,0,'shipping:GROUND',now(),now())
+      """,
+      [UUIDv7.bingenerate(), order, rule]
+    )
+
+    assert {:prepared, _, [%{net_minor: 100, tax_minor: 0}]} = prepare(p)
+    sql!("UPDATE orders SET shipping_quote_currency_code='EUR' WHERE id=$1", [order])
+    assert {:error, :invalid_membership_allocation} = prepare(p)
+
+    sql!(
+      "UPDATE orders SET shipping_quote_currency_code='USD', shipping_quote_amount_minor=19 WHERE id=$1",
+      [order]
+    )
+
+    assert {:error, :invalid_membership_allocation} = prepare(p)
+
+    sql!("UPDATE orders SET shipping_quote_amount_minor=20, shipping_rule_id=NULL WHERE id=$1", [
+      order
+    ])
+
+    assert {:error, :invalid_membership_allocation} = prepare(p)
+    sql!("UPDATE orders SET shipping_rule_id=$2 WHERE id=$1", [order, rule])
+    assert {:prepared, _, _} = prepare(p)
+
+    sql!(
+      """
+      INSERT INTO order_adjustments(id,order_id,sequence_no,currency,kind,amount_minor,inserted_at,updated_at)
+      VALUES ($1,$2,2,'USD','unknown',0,now(),now())
+      """,
+      [UUIDv7.bingenerate(), order]
+    )
+
+    assert {:error, :invalid_membership_allocation} = prepare(p)
+  end
+
+  test "refuses inconsistent totals, foreign lines and discounts", f do
+    p = occurrence(f, [{f.line_id, UUIDv7.generate()}])
+    assert {:error, _} = prepare(p)
+
+    sql!("UPDATE orders SET items_subtotal_minor=100, grand_total_minor=100 WHERE id=$1", [
+      dump(f.order.id)
+    ])
+
+    assert {:error, _} = prepare(occurrence(f, [{UUIDv7.generate(), UUIDv7.generate()}]))
+
+    sql!(
+      """
+      INSERT INTO order_adjustments(id,order_id,sequence_no,currency,kind,amount_minor,inserted_at,updated_at)
+      VALUES ($1,$2,1,'USD','coupon',1,now(),now())
+      """,
+      [UUIDv7.bingenerate(), dump(f.order.id)]
+    )
+
+    assert {:error, _} = prepare(p)
+  end
+
   test "does not re-evaluate a previously accepted occurrence", f do
     # Exercise the accepted read guard with complete, rollback-only fixtures.
     id = dump(UUIDv7.generate())
 
-    assert {:ok, frozen} = freeze(f.order.id, f.occurrence)
+    sql!("UPDATE orders SET items_subtotal_minor=100, grand_total_minor=100 WHERE id=$1", [
+      dump(f.order.id)
+    ])
+
+    proposal = occurrence(f, [{f.line_id, UUIDv7.generate()}])
+    assert {:prepared, header, [row]} = prepare(proposal)
 
     sql!(
       """
       INSERT INTO order_line_component_allocation_sets
         (id,order_id,offer_revision_id,occurrence_key,target_fingerprint,allocation_fingerprint,
          pricing_fingerprint,allocation_rule_version,currency,tax_context)
-      VALUES ($1,$2,$3,$4,'target','allocation','pricing','v1','USD',$5::jsonb)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,'v1','USD',$8::jsonb)
       """,
-      [id, dump(f.order.id), dump(f.revision), dump(f.occurrence), frozen]
+      [
+        id,
+        dump(f.order.id),
+        dump(f.revision),
+        dump(f.occurrence),
+        header.target_fingerprint,
+        header.allocation_fingerprint,
+        header.pricing_fingerprint,
+        header.tax_context
+      ]
     )
 
     assert {:ok, _} = evaluate(f.order.id, f.occurrence)
@@ -225,8 +452,8 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
         UUIDv7.bingenerate(),
         id,
         dump(f.line_id),
-        UUIDv7.bingenerate(),
-        UUIDv7.bingenerate(),
+        dump(row.component_instance_id),
+        dump(row.evaluation_line_id),
         dump(f.revision)
       ]
     )
@@ -234,6 +461,17 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
     sql!("UPDATE order_line_component_allocation_sets SET accepted_at=now() WHERE id=$1", [id])
     sql!("SET CONSTRAINTS ALL IMMEDIATE", [])
     assert {:error, :invalid_membership_tax_evidence} = evaluate(f.order.id, f.occurrence)
+    sql!("UPDATE tax_rates SET active=false WHERE id=$1", [dump(f.rate.id)])
+
+    assert {:ok, {:ok, stored, [child]}} =
+             Repo.transaction(fn ->
+               MembershipAllocationPreparation.prepare_for_system(proposal)
+             end)
+
+    assert dump(stored.id) == id
+    assert stored.tax_context == header.tax_context
+    assert child.component_instance_id == row.component_instance_id
+    assert :conflict = prepare(%{proposal | target_fingerprint: String.duplicate("f", 64)})
   end
 
   test "rejects a missing marked occurrence and region mismatch", f do

@@ -113,6 +113,26 @@ A separate v1 allocation digest binds that target, Order, occurrence, offer
 revision and fingerprint, currency, rule and binary-UUID-ordered component
 amounts and mappings. No subscription or payment record is created.
 
+The fixture builds a typed Commerce proposal internally. It supplies the
+Order, occurrence, accepted offer revision and fingerprints, rule version
+and 1–16 component mappings. It accepts no external values. Every marked line
+must correspond to exactly one evaluation line, and conversely. Components
+sharing a line must share its tax category. Preparation uses persisted
+quantities, prices, timestamps and line identities. It checks the finalized
+Order totals across all lines. It permits no adjustment or a single shipping
+adjustment matching the quote already authenticated by Checkout. It rejects
+discounts and other adjustments. Shipping
+and shipping tax remain Order-level values. Each group receives only the tax
+already attributed to its own line.
+
+The Commerce functions are read-only. They do not authenticate an operator,
+take the manifest locks, authorize a target or commit an allocation. The
+protected fixture retains those transaction controls and remains the only
+writer for this proof. An accepted occurrence resolves from its stored header,
+children and immutable offer before fresh evaluation. A different mapping or
+target conflicts. A new occurrence still requires the complete manifest
+protocol. No external acceptance transport or lifecycle action is enabled.
+
 The negative case changes only the frozen tax-enabled flag. All inserts and
 the acceptance update must succeed before the deferred tax trigger rejects
 COMMIT with the expected check violation. The harness compares all ten tables
@@ -137,8 +157,9 @@ one read to check the JSONB round trip. The observer retains
 only query categories and backend identifiers. It adds no production queries,
 caches, workers or indexes.
 
-The acceptance fixture adds one offer-component read, two inserts and one
-acceptance update after staging. Replay uses a single indexed occurrence
+The acceptance fixture checks for prior evidence before staging and inside
+preparation. One Order aggregate and two bounded offer reads validate the
+persisted sources. Two inserts and one acceptance update follow preparation. Replay uses a single indexed occurrence
 lookup with its child and immutable offer revision. Full-table snapshots
 are confined to the disposable one-Order fixture.
 

@@ -1,0 +1,201 @@
+defmodule Store.Orders.MembershipOccurrence do
+  @moduledoc "Read-only identity and replay of one membership allocation occurrence."
+
+  alias Store.Orders.MembershipAllocationFingerprint
+  alias Store.Repo
+
+  defmodule Mapping do
+    @moduledoc "The proposed binding of a component to evaluation and order lines."
+    @enforce_keys [
+      :offer_component_id,
+      :component_instance_id,
+      :evaluation_line_id,
+      :order_line_item_id
+    ]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{
+            offer_component_id: String.t(),
+            component_instance_id: String.t(),
+            evaluation_line_id: String.t(),
+            order_line_item_id: String.t()
+          }
+  end
+
+  @enforce_keys [
+    :order_id,
+    :occurrence_key,
+    :offer_revision_id,
+    :offer_fingerprint,
+    :target_fingerprint,
+    :allocation_rule_version,
+    :mappings
+  ]
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          order_id: String.t(),
+          occurrence_key: String.t(),
+          offer_revision_id: String.t(),
+          offer_fingerprint: String.t(),
+          target_fingerprint: String.t(),
+          allocation_rule_version: String.t(),
+          mappings: [Mapping.t()]
+        }
+
+  @mapping_keys [
+    :offer_component_id,
+    :component_instance_id,
+    :evaluation_line_id,
+    :order_line_item_id
+  ]
+  @set_keys [
+    :id,
+    :order_id,
+    :occurrence_key,
+    :offer_revision_id,
+    :target_fingerprint,
+    :allocation_fingerprint,
+    :pricing_fingerprint,
+    :allocation_rule_version,
+    :currency,
+    :source_eligibility_key,
+    :source_rule_version,
+    :source_adjustment_id,
+    :tax_context,
+    :accepted_at
+  ]
+  @row_keys [
+    :id,
+    :allocation_set_id,
+    :offer_component_id,
+    :component_instance_id,
+    :evaluation_line_id,
+    :order_line_item_id,
+    :gross_minor,
+    :discount_minor,
+    :net_minor,
+    :tax_minor
+  ]
+
+  @doc "Validate the exact typed occurrence and its complete component mappings."
+  def validate(%__MODULE__{} = proposal) do
+    valid =
+      exact_keys?(proposal, __MODULE__) and
+        Enum.all?(
+          [proposal.order_id, proposal.occurrence_key, proposal.offer_revision_id],
+          &uuid_v7?/1
+        ) and
+        fingerprint?(proposal.offer_fingerprint) and fingerprint?(proposal.target_fingerprint) and
+        proposal.allocation_rule_version == "v1" and valid_mappings?(proposal.mappings)
+
+    if valid, do: :ok, else: {:error, :invalid_membership_occurrence}
+  end
+
+  def validate(_), do: {:error, :invalid_membership_occurrence}
+
+  @doc "Resolve immutable evidence in the caller's transaction without writing."
+  def resolve_for_system(proposal) do
+    with :ok <- validate(proposal),
+         true <- Repo.in_transaction?() do
+      lookup(proposal)
+    else
+      false -> {:error, :invalid_membership_occurrence}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp lookup(proposal) do
+    sql = """
+    /* membership_occurrence_replay */
+    SELECT to_jsonb(s), r.fingerprint, r.status, r.accepted_at,
+           COALESCE((SELECT jsonb_agg(to_jsonb(a) ORDER BY a.component_instance_id) FROM
+             (SELECT * FROM public.order_line_component_allocations
+              WHERE allocation_set_id = s.id LIMIT 17) a), '[]'::jsonb)
+    FROM public.order_line_component_allocation_sets s
+    LEFT JOIN public.membership_offer_revisions r ON r.id = s.offer_revision_id
+    WHERE s.order_id = $1 AND s.occurrence_key = $2
+    LIMIT 1
+    """
+
+    case Repo.query(
+           sql,
+           [
+             Ecto.UUID.dump!(proposal.order_id),
+             Ecto.UUID.dump!(proposal.occurrence_key)
+           ],
+           log: false
+         ) do
+      {:ok, %{rows: []}} ->
+        :new
+
+      {:ok, %{rows: [[set, offer_fingerprint, status, offer_accepted_at, rows]]}} ->
+        set = atom_keys(set, @set_keys)
+        rows = Enum.map(rows, &atom_keys(&1, @row_keys))
+
+        if replay_matches?(proposal, set, rows, offer_fingerprint, status, offer_accepted_at),
+          do: {:ok, set, rows},
+          else: :conflict
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc false
+  def replay_matches?(proposal, set, rows, offer_fingerprint, status, offer_accepted_at) do
+    header = Map.put(set, :offer_fingerprint, offer_fingerprint)
+    expected = proposal |> Map.from_struct() |> Map.delete(:mappings)
+
+    status == "accepted" and not is_nil(offer_accepted_at) and
+      Map.take(header, Map.keys(expected)) == expected and
+      accepted_without_discount?(set, rows) and
+      matching_mappings?(proposal.mappings, rows) and
+      MembershipAllocationFingerprint.allocation(header, rows) ==
+        {:ok, set.allocation_fingerprint}
+  end
+
+  defp accepted_without_discount?(set, rows) do
+    not is_nil(set.accepted_at) and is_nil(set.source_adjustment_id) and
+      is_nil(set.source_eligibility_key) and is_nil(set.source_rule_version) and
+      Enum.all?(rows, &(&1.discount_minor == 0)) and Enum.any?(rows, &(&1.net_minor > 0))
+  end
+
+  defp matching_mappings?(mappings, rows) do
+    length(mappings) == length(rows) and
+      MapSet.new(mappings, &Map.from_struct/1) == MapSet.new(rows, &Map.take(&1, @mapping_keys))
+  end
+
+  defp valid_mappings?(mappings) when is_list(mappings) and length(mappings) in 1..16 do
+    Enum.all?(mappings, fn mapping ->
+      match?(%Mapping{}, mapping) and exact_keys?(mapping, Mapping) and
+        Enum.all?(@mapping_keys, &uuid_v7?(Map.get(mapping, &1)))
+    end) and unique?(mappings, :offer_component_id) and unique?(mappings, :component_instance_id) and
+      consistent?(mappings, :evaluation_line_id, :order_line_item_id) and
+      consistent?(mappings, :order_line_item_id, :evaluation_line_id)
+  end
+
+  defp valid_mappings?(_), do: false
+  defp unique?(rows, key), do: length(Enum.uniq_by(rows, &Map.fetch!(&1, key))) == length(rows)
+
+  defp consistent?(rows, from, to) do
+    rows
+    |> Enum.group_by(&Map.fetch!(&1, from), &Map.fetch!(&1, to))
+    |> Enum.all?(fn {_, values} -> length(Enum.uniq(values)) == 1 end)
+  end
+
+  defp exact_keys?(value, module),
+    do: Map.keys(value) |> MapSet.new() == Map.keys(struct(module)) |> MapSet.new()
+
+  defp fingerprint?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{64}\z/, value)
+
+  defp uuid_v7?(value) when is_binary(value) do
+    case Ecto.UUID.dump(value) do
+      {:ok, <<_::48, 7::4, _::12, 2::2, _::62>> = raw} -> Ecto.UUID.load!(raw) == value
+      _ -> false
+    end
+  end
+
+  defp uuid_v7?(_), do: false
+  defp atom_keys(map, keys), do: Map.new(keys, &{&1, Map.get(map, Atom.to_string(&1))})
+end

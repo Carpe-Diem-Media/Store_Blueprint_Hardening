@@ -107,8 +107,13 @@ defmodule TransactionProbe do
     if mode == :rollback do
       {:ok, ^identity} = Proof.exercise!(proposal, @rate, "JC274ZERO")
     else
-      {:ok, ^identity, frozen} = Proof.stage!(proposal, @rate, "JC274ZERO", CommitProof.line_id())
-      CommitProof.construct!(mode, backend, proposal, frozen)
+      occurrence = CommitProof.occurrence()
+      true = proposal.offer_fingerprint == occurrence.offer_fingerprint
+
+      {:ok, ^identity, prepared} =
+        Proof.stage!(proposal, @rate, "JC274ZERO", CommitProof.line_id(), occurrence)
+
+      CommitProof.construct!(mode, backend, prepared)
     end
   end
 

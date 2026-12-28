@@ -20,6 +20,12 @@ defmodule Store.Orders.MembershipTaxEvaluation do
   @doc false
   @spec evaluate_for_system(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
   def evaluate_for_system(order_id, occurrence_key) do
+    with {:ok, evaluation, _, _} <- evaluate_sources(order_id, occurrence_key) do
+      {:ok, evaluation}
+    end
+  end
+
+  defp evaluate_sources(order_id, occurrence_key) do
     with true <- uuid_v7?(order_id) and uuid_v7?(occurrence_key),
          true <- Repo.in_transaction?(),
          {:ok, %Order{} = order} <-
@@ -34,8 +40,9 @@ defmodule Store.Orders.MembershipTaxEvaluation do
            Pricing.tax_rate_candidates_for_system(normalize(order.shipping_country_code)),
          input <- input(order, lines, rates),
          {:ok, output} <- TaxShippingEvaluator.evaluate(input),
-         true <- snapshots_match?(lines, output.line_taxes) do
-      evidence(order, occurrence_key, lines, output.line_taxes, rates)
+         true <- snapshots_match?(lines, output.line_taxes),
+         {:ok, evaluation} <- evidence(order, occurrence_key, lines, output.line_taxes, rates) do
+      {:ok, evaluation, order, lines}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_membership_tax_evidence}
@@ -100,9 +107,17 @@ defmodule Store.Orders.MembershipTaxEvaluation do
   """
   @spec freeze_for_system(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
   def freeze_for_system(order_id, occurrence_key) do
-    with {:ok, evidence} <- evaluate_for_system(order_id, occurrence_key),
-         {:ok, %{rows: [[frozen]]}} <- Repo.query(@freeze_query, [evidence], log: false) do
+    with {:ok, frozen, _, _} <- freeze_with_sources_for_system(order_id, occurrence_key) do
       {:ok, frozen}
+    end
+  end
+
+  # Reuse the exact Order and line snapshots used for rate selection.
+  @doc false
+  def freeze_with_sources_for_system(order_id, occurrence_key) do
+    with {:ok, evidence, order, lines} <- evaluate_sources(order_id, occurrence_key),
+         {:ok, %{rows: [[frozen]]}} <- Repo.query(@freeze_query, [evidence], log: false) do
+      {:ok, frozen, order, lines}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_membership_tax_evidence}

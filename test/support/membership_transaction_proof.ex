@@ -3,7 +3,13 @@ defmodule Store.MembershipTransactionProof do
   TEST-only routing check shared by the sandbox and the isolated writer fixtures.
   The caller owns the transaction and must authenticate the connection separately.
   """
-  alias Store.Orders.{MembershipAcceptanceManifest, MembershipTaxEvaluation}
+  alias Store.Orders.{
+    MembershipAcceptanceManifest,
+    MembershipAllocationPreparation,
+    MembershipOccurrence,
+    MembershipTaxEvaluation
+  }
+
   alias Store.Repo
   alias Store.Support.ID.UUIDv7
 
@@ -15,11 +21,11 @@ defmodule Store.MembershipTransactionProof do
   end
 
   def exercise!(proposal, rate_id, rate_code) do
-    {:ok, identity, _context} = stage!(proposal, rate_id, rate_code, UUIDv7.generate())
+    {:ok, identity, _context} = stage!(proposal, rate_id, rate_code, UUIDv7.generate(), nil)
     {:ok, identity}
   end
 
-  def stage!(proposal, rate_id, rate_code, line) do
+  def stage!(proposal, rate_id, rate_code, line, occurrence) do
     ref = make_ref()
     :ok = :telemetry.attach(ref, [:store, :repo, :query], &__MODULE__.observe/4, {self(), ref})
 
@@ -27,6 +33,12 @@ defmodule Store.MembershipTransactionProof do
       {backend, _} = identity = transaction_identity()
       order = proposal.order_id
       revision = proposal.offer_revision_id
+
+      if occurrence do
+        :new = MembershipOccurrence.resolve_for_system(occurrence)
+        verify!(ref, backend, [:replay])
+      end
+
       {:ok, manifest} = MembershipAcceptanceManifest.derive(order, [proposal])
       [^revision] = manifest.revision_ids
       verify!(ref, backend, [:orders, :lines, :headers, :offers])
@@ -70,9 +82,8 @@ defmodule Store.MembershipTransactionProof do
           ]
         )
 
-      {:ok,
-       %{"lines" => [%{"line_id" => ^line, "rate_id" => ^rate_id, "tax_minor" => 0}]} = context} =
-        MembershipTaxEvaluation.freeze_for_system(order, proposal.occurrence_key)
+      {context, result, reads} = prepare!(occurrence, order, proposal.occurrence_key)
+      %{"lines" => [%{"line_id" => ^line, "rate_id" => ^rate_id, "tax_minor" => 0}]} = context
 
       # Round-trip the actual bind value without creating an allocation header.
       %{rows: [[true]]} =
@@ -89,8 +100,37 @@ defmodule Store.MembershipTransactionProof do
         )
 
       ^identity = transaction_identity()
-      verify!(ref, backend, [:insert, :orders, :lines, :headers, :rates, :freeze, :roundtrip])
-      {:ok, identity, context}
+      verify!(ref, backend, [:insert] ++ reads ++ [:roundtrip])
+      {:ok, identity, result}
+    after
+      :telemetry.detach(ref)
+    end
+  end
+
+  defp prepare!(nil, order, occurrence) do
+    {:ok, context} = MembershipTaxEvaluation.freeze_for_system(order, occurrence)
+    {context, context, [:orders, :lines, :headers, :rates, :freeze]}
+  end
+
+  defp prepare!(
+         %MembershipOccurrence{order_id: order, occurrence_key: key} = occurrence,
+         order,
+         key
+       ) do
+    {:prepared, header, [row]} = MembershipAllocationPreparation.prepare_for_system(occurrence)
+
+    {header.tax_context, {header, row},
+     [:replay, :orders, :lines, :headers, :rates, :freeze, :totals, :offers, :components]}
+  end
+
+  def replay!(backend, occurrence) do
+    ref = make_ref()
+    :ok = :telemetry.attach(ref, [:store, :repo, :query], &__MODULE__.observe/4, {self(), ref})
+
+    try do
+      result = MembershipAllocationPreparation.prepare_for_system(occurrence)
+      verify!(ref, backend, [:replay])
+      result
     after
       :telemetry.detach(ref)
     end
@@ -110,6 +150,8 @@ defmodule Store.MembershipTransactionProof do
 
   def observe(_, _, _, _), do: :ok
 
+  defp operation("/* membership_occurrence_replay */" <> _), do: :replay
+  defp operation("/* membership_order_totals */" <> _), do: :totals
   defp operation("/* membership_tax_freeze_v1 */" <> _), do: :freeze
   defp operation("/* membership_tax_roundtrip */" <> _), do: :roundtrip
   defp operation("INSERT INTO public.order_line_items" <> _), do: :insert
@@ -119,6 +161,7 @@ defmodule Store.MembershipTransactionProof do
       String.contains?(query, "lock_membership_acceptance_manifest") -> :lock
       String.contains?(query, "order_line_component_allocation_sets") -> :headers
       String.contains?(query, "order_line_items") -> :lines
+      String.contains?(query, "membership_offer_revision_components") -> :components
       String.contains?(query, "membership_offer_revisions") -> :offers
       String.contains?(query, "tax_rates") -> :rates
       String.contains?(query, "orders") -> :orders
