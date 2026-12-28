@@ -90,7 +90,11 @@ def provision(pg, runner, sql, runtime, *, commit=False, positive=False):
         INSERT INTO public.membership_offer_revision_components(id,revision_id,definition_key,
           gross_minor,discount_eligibility_key,tax_treatment_key)
           VALUES('01940000-0000-7000-8000-000000000005','01940000-0000-7000-8000-000000000002',
-                 '01940000-0000-7000-8000-000000000006',100,'member','STANDARD');
+                 '01940000-0000-7000-8000-000000000006',60,'member','STANDARD'),
+                ('01940000-0000-7000-8000-000000000015','01940000-0000-7000-8000-000000000002',
+                 '01940000-0000-7000-8000-000000000016',25,'member','STANDARD'),
+                ('01940000-0000-7000-8000-000000000025','01940000-0000-7000-8000-000000000002',
+                 '01940000-0000-7000-8000-000000000026',15,'member','STANDARD');
         UPDATE public.membership_offer_revisions SET status='accepted',accepted_at=now(),
           fingerprint=public.membership_offer_revision_manifest_fingerprint(id)
           WHERE id='01940000-0000-7000-8000-000000000002';
@@ -143,26 +147,44 @@ def hold_order(pg, admin, *, block_child=False):
 
 
 def committed_snapshot(sql, before, *, positive):
-    """Independent psql session. Only the line, set and child may have changed."""
+    """Independent psql session. Only one line, one set and its three children may change."""
     after = snapshot(sql)
     original, current = json.loads(before), json.loads(after)
-    for index in (1, 3, 4):
-        if original[index] is not None or len(current[index] or []) != 1:
+    children = current[4]
+    for index, count in ((1, 1), (3, 1), (4, 3)):
+        if original[index] is not None or len(current[index] or []) != count:
             raise RuntimeError("unexpected acceptance cardinality")
         current[index] = None
     if original != current:
         raise RuntimeError("unrelated fixture changes")
-    # Compare every persisted amount with the independent fixture expectation.
+    # The first binary instance UUID receives the leftover unit after floors.
+    prefix = "01940000-0000-7000-8000-0000000000"
+    expected_rows = {
+        prefix + "07": (prefix + "12", prefix + "05", prefix + "06", 60, 5 if positive else 0),
+        prefix + "17": (prefix + "22", prefix + "15", prefix + "16", 25, 2 if positive else 0),
+        prefix + "27": (prefix + "32", prefix + "25", prefix + "26", 15, 1 if positive else 0),
+    }
+    definitions = {row["id"]: row["definition_key"] for row in current[6]}
+    actual = {}
+    for row in children:
+        if (row["allocation_set_id"] != prefix + "11" or row["order_line_item_id"] != prefix + "09"
+                or row["evaluation_line_id"] != prefix + "08" or row["discount_minor"] != 0
+                or row["net_minor"] != row["gross_minor"]):
+            raise RuntimeError("independent grouped line binding failed")
+        offer = row["offer_component_id"]
+        actual[row["component_instance_id"]] = (row["id"], offer, definitions[offer],
+                                                  row["gross_minor"], row["tax_minor"])
+    if actual != expected_rows:
+        raise RuntimeError("independent grouped child readback failed")
     expected = "JC274POS|750|8|108" if positive else "JC274ZERO|0|0|100"
     if sql("""
         SELECT r.code, r.rate_basis_points, l.tax_minor, o.grand_total_minor
         FROM public.order_line_component_allocation_sets s
-        JOIN public.order_line_component_allocations a ON a.allocation_set_id=s.id
-        JOIN public.order_line_items l ON l.id=a.order_line_item_id
+        JOIN public.order_line_items l ON l.order_id=s.order_id
         JOIN public.orders o ON o.id=s.order_id AND o.id=l.order_id
         JOIN public.tax_rates r ON r.id=l.tax_rate_id_snapshot
         WHERE s.id='01940000-0000-7000-8000-000000000011'
-          AND a.id='01940000-0000-7000-8000-000000000012'
+          AND l.id='01940000-0000-7000-8000-000000000009'
           AND s.accepted_at IS NOT NULL AND s.source_adjustment_id IS NULL
           AND s.source_eligibility_key IS NULL AND s.source_rule_version IS NULL
           AND s.pricing_fingerprint ~ '^[0-9a-f]{64}$'
@@ -171,7 +193,7 @@ def committed_snapshot(sql, before, *, positive):
           AND l.net_line_total_minor=100 AND l.discount_allocated_minor=0
           AND o.items_subtotal_minor=100 AND o.tax_total_minor=l.tax_minor
           AND o.shipping_total_minor=0 AND o.shipping_tax_minor=0
-          AND a.gross_minor=100 AND a.net_minor=100 AND a.discount_minor=0 AND a.tax_minor=l.tax_minor
+          AND jsonb_array_length(s.tax_context->'lines')=1
           AND l.tax_rate_bps_snapshot=r.rate_basis_points AND l.tax_rate_code_snapshot=r.code
           AND s.tax_context->'tax_enabled'='true'::jsonb
           AND s.tax_context#>'{lines,0,rate_bps}'=to_jsonb(r.rate_basis_points)
@@ -184,4 +206,5 @@ def committed_snapshot(sql, before, *, positive):
           AND s.tax_context#>>'{lines,0,line_id}'=l.id::text
     """) != expected:
         raise RuntimeError("independent acceptance readback failed")
+    print("PASS grouped child bindings, gross 60/25/15, tax", "5/2/1" if positive else "0/0/0", flush=True)
     return after

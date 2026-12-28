@@ -837,7 +837,10 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
     repo: repo
   } do
     for {country, change} <- [{"NZ", :same}, {"AU", :target}, {"CA", :unrelated}] do
-      {[{p, set, child}] = entries, rate, code} = commerce_fixture!(repo, country, 1)
+      {[{p, set, child_ids}] = entries, rate, code} = commerce_fixture!(repo, country, 1)
+
+      [mapping] = p.mappings
+      child = Map.fetch!(child_ids, mapping.component_instance_id)
 
       other =
         case change do
@@ -872,7 +875,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
             CommitProof.batch!(
               :commit,
               backend,
-              [{other, UUIDv7.generate(), UUIDv7.generate()}],
+              [{other, UUIDv7.generate(), %{mapping.component_instance_id => UUIDv7.generate()}}],
               rate,
               code
             )
@@ -902,7 +905,9 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
 
   @tag :commerce_transaction
   test "fixed positive tax survives a retry after the selected rate is retired", %{repo: repo} do
-    {[{p, set, child}] = entries, rate, _} = commerce_fixture!(repo, "IE", 1)
+    {[{p, set, child_ids}] = entries, rate, _} = commerce_fixture!(repo, "IE", 1)
+    [mapping] = p.mappings
+    child = Map.fetch!(child_ids, mapping.component_instance_id)
     rate_id = Ecto.UUID.dump!(rate)
 
     SQL.query!(repo, "UPDATE tax_rates SET code='JC274POS', rate_basis_points=750 WHERE id=$1", [
@@ -919,7 +924,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
       end)
     end
 
-    assert {:ok, {:staged, [{%{tax_context: frozen}, %{tax_minor: 8}}]}} = attempt.()
+    assert {:ok, {:staged, [{%{tax_context: frozen}, [%{tax_minor: 8}]}]}} = attempt.()
     assert %{"tax_enabled" => true, "lines" => [%{"rate_bps" => 750, "tax_minor" => 8}]} = frozen
     %{num_rows: 1} = SQL.query!(repo, "UPDATE tax_rates SET active=false WHERE id=$1", [rate_id])
 
@@ -933,7 +938,7 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
   test "a later child failure rolls back both occurrences and a clean retry commits both", %{
     repo: repo
   } do
-    {[{p, _, child} = first, {second, set, _}] = entries, rate, code} =
+    {[{p, _, child_ids} = first, {second, set, _}] = entries, rate, code} =
       commerce_fixture!(repo, "GB", 2)
 
     attempt = fn batch ->
@@ -945,13 +950,19 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
     # A valid proposal shape can still name the wrong accepted definition.
     # This failure is returned by preparation after all lines were staged.
     [mapping] = second.mappings
+    [first_mapping] = p.mappings
+    child = Map.fetch!(child_ids, first_mapping.component_instance_id)
+    collision_ids = %{mapping.component_instance_id => child}
     invalid = %{second | mappings: [%{mapping | offer_component_id: UUIDv7.generate()}]}
-    assert {:error, :invalid_membership_allocation} = attempt.([first, {invalid, set, child}])
+
+    assert {:error, :invalid_membership_allocation} =
+             attempt.([first, {invalid, set, collision_ids}])
+
     assert commerce_counts(repo, p.order_id) == [0, 0, 0]
 
     # A storage identity collision on the second child occurs after both
     # headers and the first child. No occurrence may survive the failure.
-    error = assert_raise Postgrex.Error, fn -> attempt.([first, {second, set, child}]) end
+    error = assert_raise Postgrex.Error, fn -> attempt.([first, {second, set, collision_ids}]) end
     assert error.postgres.pg_code == "23505"
     assert error.postgres.table == "order_line_component_allocations"
     assert commerce_counts(repo, p.order_id) == [0, 0, 0]
@@ -965,9 +976,120 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
              commerce_transaction(repo, fn _ -> MembershipOccurrence.resolve_for_system(p) end)
 
     assert {:error, :conflict} =
-             attempt.([first, {%{second | occurrence_key: UUIDv7.generate()}, set, child}])
+             attempt.([
+               first,
+               {%{second | occurrence_key: UUIDv7.generate()}, set, collision_ids}
+             ])
 
     assert commerce_counts(repo, p.order_id) == [2, 2, 2]
+  end
+
+  @tag :commerce_transaction
+  test "grouped child collision rolls back and retry preserves instance mappings", %{repo: repo} do
+    {[{base, set, _}], rate, code} = commerce_fixture!(repo, "FR", 1)
+    revision = UUIDv7.generate()
+    components = for _ <- 1..2, do: UUIDv7.generate()
+
+    SQL.query!(
+      repo,
+      "INSERT INTO public.membership_offer_revisions (id,offer_key,revision,currency) VALUES ($1,$2,1,'USD')",
+      [
+        Ecto.UUID.dump!(revision),
+        "offer.#{UUIDv7.generate()}"
+      ]
+    )
+
+    for {component, gross} <- Enum.zip(components, [40, 60]) do
+      SQL.query!(
+        repo,
+        "INSERT INTO public.membership_offer_revision_components (id,revision_id,definition_key,gross_minor,discount_eligibility_key,tax_treatment_key) VALUES ($1,$2,$3,$4,'member','STANDARD')",
+        [
+          Ecto.UUID.dump!(component),
+          Ecto.UUID.dump!(revision),
+          Ecto.UUID.dump!(UUIDv7.generate()),
+          gross
+        ]
+      )
+    end
+
+    %{rows: [[fingerprint]]} =
+      SQL.query!(
+        repo,
+        "UPDATE public.membership_offer_revisions SET status='accepted', accepted_at=now(), fingerprint=membership_offer_revision_manifest_fingerprint(id) WHERE id=$1 RETURNING fingerprint",
+        [Ecto.UUID.dump!(revision)]
+      )
+
+    [original] = base.mappings
+
+    mappings =
+      components
+      |> Enum.map(fn component ->
+        %{original | offer_component_id: component, component_instance_id: UUIDv7.generate()}
+      end)
+      |> Enum.sort_by(&Ecto.UUID.dump!(&1.component_instance_id), :desc)
+
+    p = %{base | offer_revision_id: revision, offer_fingerprint: fingerprint, mappings: mappings}
+    [first, later] = Enum.reverse(mappings)
+    first_child = UUIDv7.generate()
+    later_child = UUIDv7.generate()
+
+    ids = %{
+      first.component_instance_id => first_child,
+      later.component_instance_id => later_child
+    }
+
+    collision = Map.put(ids, later.component_instance_id, first_child)
+
+    attempt = fn proposal, child_ids ->
+      commerce_transaction(repo, fn backend ->
+        CommitProof.batch!(:commit, backend, [{proposal, set, child_ids}], rate, code)
+      end)
+    end
+
+    error = assert_raise Postgrex.Error, fn -> attempt.(p, collision) end
+    assert error.postgres.pg_code == "23505"
+    assert error.postgres.table == "order_line_component_allocations"
+    assert commerce_counts(repo, p.order_id) == [0, 0, 0]
+
+    assert {:ok, {:staged, [{_, rows}]}} = attempt.(p, ids)
+    assert length(rows) == 2
+    assert commerce_counts(repo, p.order_id) == [1, 1, 2]
+
+    expected =
+      Enum.zip(components, [40, 60])
+      |> Map.new()
+
+    %{rows: stored} =
+      SQL.query!(
+        repo,
+        "SELECT id, component_instance_id, offer_component_id, gross_minor, discount_minor, net_minor, tax_minor FROM public.order_line_component_allocations WHERE allocation_set_id=$1",
+        [Ecto.UUID.dump!(set)]
+      )
+
+    assert length(stored) == 2
+
+    for [child, instance, component, gross, discount, net, tax] <- stored do
+      instance = Ecto.UUID.load!(instance)
+      component = Ecto.UUID.load!(component)
+      assert Ecto.UUID.load!(child) == Map.fetch!(ids, instance)
+
+      assert Enum.any?(
+               mappings,
+               &(&1.component_instance_id == instance and &1.offer_component_id == component)
+             )
+
+      assert gross == Map.fetch!(expected, component)
+      assert {discount, net, tax} == {0, gross, 0}
+    end
+
+    assert {:ok, {:replay, [{%{id: ^set}, replayed}]}} =
+             attempt.(%{p | mappings: Enum.reverse(mappings)}, ids)
+
+    assert MapSet.new(replayed, & &1.id) == MapSet.new(Map.values(ids))
+    assert {:error, :conflict} = attempt.(%{p | mappings: [first]}, ids)
+    changed = %{first | component_instance_id: UUIDv7.generate()}
+    assert {:error, :conflict} = attempt.(%{p | mappings: [changed, later]}, ids)
+    assert commerce_counts(repo, p.order_id) == [1, 1, 2]
   end
 
   defp commerce_transaction(repo, fun) do
@@ -1043,7 +1165,8 @@ defmodule Store.Orders.MembershipAllocationCommitTest do
           ]
         }
 
-        {p, Ecto.UUID.load!(f.set), UUIDv7.generate()}
+        [mapping] = p.mappings
+        {p, Ecto.UUID.load!(f.set), %{mapping.component_instance_id => UUIDv7.generate()}}
       end
 
     {entries, Ecto.UUID.load!(first.rate), code}
