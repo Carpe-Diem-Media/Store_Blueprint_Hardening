@@ -7,6 +7,7 @@ defmodule Store.MembershipTransactionProof do
     MembershipAcceptanceLock,
     MembershipAcceptanceManifest,
     MembershipAllocationPreparation,
+    MembershipOccurrence,
     MembershipTaxEvaluation
   }
 
@@ -193,7 +194,7 @@ defmodule Store.MembershipTransactionProof do
 
   def replay!(backend, occurrence) do
     observe_queries(fn ref ->
-      result = MembershipAcceptanceLock.classify_for_system([occurrence], backend)
+      result = MembershipOccurrence.resolve_batch_for_system([occurrence])
       verify!(ref, backend, [:replay])
       result
     end)

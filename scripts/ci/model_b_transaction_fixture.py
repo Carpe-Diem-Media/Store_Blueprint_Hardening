@@ -110,8 +110,11 @@ def snapshot(sql):
 
 
 @contextmanager
-def hold_order(pg, admin):
-    """Take a real row lock in a second session. Require a positive readiness signal."""
+def hold_order(pg, admin, *, block_child=False):
+    """Block the manifest row lock or nested insert from a second session."""
+    lock = ("LOCK TABLE public.order_line_component_allocations IN SHARE MODE; SELECT 'LOCKED';"
+            if block_child else
+            "SELECT 'LOCKED' FROM public.orders WHERE id='01940000-0000-7000-8000-000000000001' FOR UPDATE;")
     command = ["docker", "exec", "-i", pg, "bash", "-ec",
                "IFS= read -r PGPASSWORD; export PGPASSWORD; "
                "exec psql -w -XqAt -v ON_ERROR_STOP=1 -U postgres -d model_b_role_proof"]
@@ -122,9 +125,7 @@ def hold_order(pg, admin):
                 BEGIN;
                 SET LOCAL ROLE model_b_owner;
                 SET LOCAL idle_in_transaction_session_timeout = '120s';
-                SELECT 'LOCKED' FROM public.orders
-                WHERE id='01940000-0000-7000-8000-000000000001' FOR UPDATE;
-            """)
+            """ + lock + "\n")
             holder.stdin.flush()
             if not select.select([holder.stdout], [], [], 10)[0] or holder.stdout.readline().strip() != "LOCKED":
                 raise RuntimeError("order lock not established")

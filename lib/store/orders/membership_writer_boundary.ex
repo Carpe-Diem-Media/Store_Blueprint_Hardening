@@ -3,10 +3,13 @@ defmodule Store.Orders.MembershipWriterBoundary do
   Read-only DEV/TEST attestation for the isolated Model B writer login.
 
   The protected OS launcher supplies the authority; this module does not grant
-  it. The probe performs one query through a temporary direct connection.
+  it. The identity probe uses a temporary direct connection. The allocation action
+  separately verifies its active transaction on the isolated writer pool.
   """
 
   @behaviour Postgrex.SimpleConnection
+
+  alias Store.Repo
 
   @credentials "/opt/store-membership-writer/credentials.json"
   @writer "model_b_allocation_writer"
@@ -20,6 +23,37 @@ defmodule Store.Orders.MembershipWriterBoundary do
     AND current_database() = 'model_b_role_proof'
     AND current_setting('transaction_read_only') = 'on'
   """
+
+  @transaction_sql """
+  SELECT pg_backend_pid(), pg_current_xact_id()::text, current_setting('transaction_read_only')
+  FROM pg_catalog.pg_roles r WHERE r.rolname=current_user AND rolcanlogin
+    AND current_user = 'model_b_allocation_writer' AND current_user = session_user
+    AND current_database()='model_b_role_proof' AND NOT EXISTS
+      (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid)
+    AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+    AND NOT pg_has_role(current_user, 'model_b_owner', 'MEMBER')
+    AND NOT pg_has_role(current_user, 'model_b_migrator', 'MEMBER')
+    AND current_setting('default_transaction_read_only')='on'
+    AND current_setting('transaction_isolation')='read committed'
+    AND current_setting('lock_timeout')='1s'
+    AND current_setting('statement_timeout')='5s'
+    AND current_setting('idle_in_transaction_session_timeout')='5s'
+    AND current_setting('transaction_timeout')='10s'
+  """
+
+  @doc false
+  def transaction_identity do
+    with pool when is_pid(pool) <- Repo.get_dynamic_repo(),
+         [^pool] <- Ecto.Repo.all_running(),
+         true <- Repo.in_transaction?(),
+         %{rows: [[backend, xid, access]], connection_id: backend} <-
+           Repo.query!(@transaction_sql, [], log: false) do
+      assert_isolated!()
+      {:ok, {backend, xid}, Map.fetch!(%{"on" => :read_only, "off" => :read_write}, access)}
+    else
+      _ -> :denied
+    end
+  end
 
   @doc false
   @spec valid_identity?(term()) :: boolean()

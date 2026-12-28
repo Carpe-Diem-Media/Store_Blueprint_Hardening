@@ -199,6 +199,16 @@ def exercise(stack, network, runner, *, profile=None):
                 raise RuntimeError("expected MANIFEST_LOCK_TIMEOUT")
         print("PASS MANIFEST_LOCK_TIMEOUT 55P03 no mutation or writer session", flush=True)
 
+    if profile == "commit":
+        # SHARE permits the reads but blocks the child INSERT inside Ash.
+        with hold_order(pg, admin, block_child=True):
+            blocked = invoke(profile)
+            if blocked.returncode != 44 or blocked.stderr != "CHILD_LOCK_TIMEOUT_55P03\n":
+                raise RuntimeError("expected CHILD_LOCK_TIMEOUT_55P03")
+        if snapshot(sql) != before:
+            raise RuntimeError("protected transaction timeout left partial data")
+        print("PASS Ash child lock timeout 44 55P03 no mutation or writer session", flush=True)
+
     def verify(mode):
         result = invoke(mode)
         if result.returncode == 43:

@@ -88,7 +88,11 @@ defmodule TransactionProbe do
     {mode, paths}
   end
 
-  defp perform!(:replay, {backend, _}), do: CommitProof.replay!(backend)
+  defp perform!(:replay, _identity), do: CommitProof.replay!()
+
+  defp perform!(:commit, _identity) do
+    {:ok, %{status: :staged}} = CommitProof.submit!(CommitProof.occurrence())
+  end
 
   defp perform!(mode, {backend, _} = identity) do
     %{rows: [[fingerprint]]} =
@@ -110,34 +114,15 @@ defmodule TransactionProbe do
       occurrence = CommitProof.occurrence()
       true = proposal.offer_fingerprint == occurrence.offer_fingerprint
 
-      :ok = CommitProof.construct!(mode, backend, @rate, "JC274ZERO")
+      :deferred = mode
+      :ok = CommitProof.construct!(:deferred, backend, @rate, "JC274ZERO")
     end
   end
 
   defp attest!(mode) do
-    %{rows: [[pid, xid]], connection_id: pid} =
-      Repo.query!(
-        """
-        SELECT pg_backend_pid(), pg_current_xact_id()::text
-        FROM pg_roles r WHERE r.rolname=current_user AND rolcanlogin
-          AND current_user = 'model_b_allocation_writer' AND current_user = session_user
-          AND current_database()='model_b_role_proof' AND NOT EXISTS
-            (SELECT FROM pg_auth_members WHERE member=r.oid)
-          AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
-          AND NOT pg_has_role(current_user, 'model_b_owner', 'MEMBER')
-          AND NOT pg_has_role(current_user, 'model_b_migrator', 'MEMBER')
-          AND current_setting('default_transaction_read_only')='on'
-          AND current_setting('transaction_read_only')=$1
-          AND current_setting('transaction_isolation')='read committed'
-          AND current_setting('lock_timeout')='1s'
-          AND current_setting('statement_timeout')='5s'
-          AND current_setting('idle_in_transaction_session_timeout')='5s'
-          AND current_setting('transaction_timeout')='10s'
-        """,
-        [if(mode == :replay, do: "on", else: "off")]
-      )
-
-    {pid, xid}
+    access = if mode == :replay, do: :read_only, else: :read_write
+    {:ok, identity, ^access} = MembershipWriterBoundary.transaction_identity()
+    identity
   end
 
   def main!(mode) do
@@ -163,6 +148,13 @@ defmodule TransactionProbe do
     case {mode, result} do
       {:rollback, {:error, {:verified, paths}}} ->
         {"WRITER_ROLLBACK_VERIFIED", paths}
+
+      {profile, {:error, :writer_transaction_timeout}} ->
+        if profile == :commit and Process.delete(:child_lock_timeout) == true do
+          IO.puts("CHILD_LOCK_TIMEOUT_55P03")
+        end
+
+        System.halt(44)
 
       {_, {:error, :manifest_lock_timeout}} ->
         {"MANIFEST_LOCK_TIMEOUT", MembershipWriterBoundary.runtime_evidence!()}

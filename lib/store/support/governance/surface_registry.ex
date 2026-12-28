@@ -7,8 +7,9 @@ defmodule Store.Support.Governance.SurfaceRegistry do
 
   @registry %{
     Store.Orders.Facade => %{
-      allowed_consumers: [:user, :admin],
+      allowed_consumers: [:user, :admin, :system],
       exports: [
+        {:accept_complete_for_system, 1},
         {:list_orders_for_user, 2},
         {:list_orders_for_admin, 2},
         {:get_order_for_user, 2},

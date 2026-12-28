@@ -1,17 +1,35 @@
 defmodule Store.Orders.Facade do
   @moduledoc """
-  Consumer-scoped read surfaces for orders.
+  Order reads and the protected DEV/TEST membership acceptance boundary.
   """
 
   import Ash.Expr
   require Ash.Query
 
   alias Store.Fulfillment.Facade, as: FulfillmentFacade
-  alias Store.Orders.Order
+  alias Store.Orders.{MembershipOccurrence, Order, OrderLineComponentAllocationSet}
   alias Store.Orders.{OrderAdjustment, OrderLineItem, PaymentStatus}
   alias Store.Orders.Queries.{OrderIndexQuery, OrderShowQuery}
   alias Store.Support.Errors.Error
   alias Store.Support.Errors.Normalize
+
+  @doc """
+  Submit the fixed synthetic occurrence within the protected writer transaction.
+  A staged result is provisional until the caller's outer COMMIT succeeds.
+  """
+  @spec accept_complete_for_system([MembershipOccurrence.t()]) :: {:ok, map()} | {:error, term()}
+  def accept_complete_for_system([%MembershipOccurrence{} = proposal] = occurrences) do
+    with :ok <- MembershipOccurrence.validate(proposal) do
+      OrderLineComponentAllocationSet
+      |> Ash.ActionInput.for_action(:accept_complete, %{occurrences: occurrences},
+        domain: Store.Orders,
+        context: %{system?: true}
+      )
+      |> Ash.run_action(domain: Store.Orders, authorize?: true)
+    end
+  end
+
+  def accept_complete_for_system(_), do: {:error, :invalid_membership_occurrence}
 
   @spec list_orders_for_user(map(), OrderIndexQuery.t()) ::
           {:ok, Ash.Page.Keyset.t()} | {:error, term()}

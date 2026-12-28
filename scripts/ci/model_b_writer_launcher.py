@@ -128,6 +128,8 @@ def main():
         transaction = LAUNCHER in PROFILES
         contention = transaction and process.returncode == 43
         if transaction and process.returncode == 44:
+            if output == b"CHILD_LOCK_TIMEOUT_55P03\n":
+                print("CHILD_LOCK_TIMEOUT_55P03", file=sys.stderr)
             sys.exit(44)
         if process.returncode and not contention:
             raise RuntimeError("writer failed")
