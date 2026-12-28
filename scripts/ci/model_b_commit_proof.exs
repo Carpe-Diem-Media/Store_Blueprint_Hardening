@@ -113,9 +113,14 @@ defmodule CommitProof do
   # No rate, mode, storage identity or function is accepted from Ash.
   def accept_complete(proposal, {backend, _}, :read_write) do
     if proposal == occurrence() do
-      case construct!(:commit, backend, @rate, :fixed) do
-        :staged -> {:ok, %{status: :staged}}
-        {:replay, evidence} -> {:ok, %{status: :replay, evidence: evidence}}
+      case batch!(backend, [{proposal, @set, @children}], @rate, :fixed) do
+        {:staged, [{header, rows}]} ->
+          verify_rows!(header, rows, true)
+          {:ok, %{status: :staged}}
+
+        {:replay, evidence} ->
+          verify_replay!(evidence)
+          {:ok, %{status: :replay, evidence: evidence}}
       end
     else
       {:error, Forbidden.exception([])}
@@ -127,20 +132,25 @@ defmodule CommitProof do
       {:replay, evidence} -> {:ok, %{status: :replay, evidence: evidence}}
       :conflict -> {:ok, %{status: :conflict}}
       :new -> {:ok, %{status: :missing}}
-      {:error, _} -> Repo.rollback(:replay_failed)
     end
   end
 
-  def construct!(mode, backend, rate_id, rate_code) do
-    case batch!(mode, backend, [{occurrence(), @set, @children}], rate_id, rate_code) do
-      {:staged, [{header, rows}]} ->
-        verify_rows!(header, rows, mode == :commit)
-        :staged
+  # Only the deferred control corrupts the frozen evidence before COMMIT.
+  def deferred!(backend) do
+    proposal = occurrence()
 
-      {:replay, evidence} = replay when mode == :commit ->
-        verify_replay!(evidence)
-        replay
-    end
+    {:prepared, [{header, rows}]} =
+      MembershipTransactionProof.stage_batch!([proposal], @rate, "JC274ZERO")
+
+    corrupted = put_in(header.tax_context["tax_enabled"], false)
+
+    {:staged, [{stored, children}]} =
+      MembershipAllocationWriter.persist_prepared!(backend, [{proposal, @set, @children}], [
+        {corrupted, rows}
+      ])
+
+    verify_rows!(stored, children, false)
+    :staged
   end
 
   defp verify_replay!([{%{id: @set} = header, rows}]) do
@@ -173,10 +183,7 @@ defmodule CommitProof do
 
   # Only TEST calls this with multiple entries. The protected command above
   # fixes the single occurrence and all storage identities.
-  def batch!(mode, backend, entries, rate_id, rate_code) do
-    occurrences = Enum.map(entries, &elem(&1, 0))
-
-    result = MembershipTransactionProof.stage_batch!(occurrences, rate_id, rate_code)
+  def batch!(backend, entries, rate_id, rate_code) do
     ref = make_ref()
 
     :ok =
@@ -188,17 +195,10 @@ defmodule CommitProof do
       )
 
     try do
-      MembershipAllocationWriter.finish!(backend, entries, fixture_result(mode, result))
+      MembershipTransactionProof.accept_batch!(backend, entries, rate_id, rate_code)
     after
       :telemetry.detach(ref)
     end
-  end
-
-  defp fixture_result(:commit, result), do: result
-
-  # Only the deferred control corrupts the frozen evidence before COMMIT.
-  defp fixture_result(:deferred, {:prepared, [{header, rows}]}) do
-    {:prepared, [{put_in(header.tax_context["tax_enabled"], false), rows}]}
   end
 
   @doc false

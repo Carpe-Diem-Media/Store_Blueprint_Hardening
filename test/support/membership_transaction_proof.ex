@@ -1,18 +1,90 @@
+defmodule Store.Orders.MembershipLineSource do
+  @moduledoc "Fixed synthetic marked lines for the installed DEV/TEST writer."
+  alias Store.Repo
+
+  @type t :: {String.t(), :fixed | String.t()}
+
+  def stage!(backend, occurrences, {rate_id, rate_code}) do
+    rate = resolve_rate!(backend, rate_id, rate_code)
+
+    Enum.with_index(occurrences, 1)
+    |> Enum.each(fn {p, number} ->
+      [line] = Enum.uniq_by(p.mappings, & &1.order_line_item_id)
+      insert_line!(backend, p, line.order_line_item_id, number, rate_id, rate)
+    end)
+  end
+
+  defp resolve_rate!(backend, rate_id, :fixed) do
+    %{connection_id: ^backend, rows: [[code, bps]]} =
+      Repo.query!(
+        "SELECT code, rate_basis_points FROM public.tax_rates WHERE id = $1",
+        [Ecto.UUID.dump!(rate_id)]
+      )
+
+    case {code, bps} do
+      {"JC274ZERO", 0} -> {code, bps, 0}
+      {"JC274POS", 750} -> {code, bps, 8}
+    end
+  end
+
+  defp resolve_rate!(_backend, _rate_id, code) when is_binary(code), do: {code, 0, 0}
+
+  def insert_line!(backend, proposal, line, number, rate_id, rate_code)
+      when is_binary(rate_code),
+      do: insert_line!(backend, proposal, line, number, rate_id, {rate_code, 0, 0})
+
+  def insert_line!(backend, proposal, line, number, rate_id, {rate_code, bps, tax}) do
+    order = proposal.order_id
+    revision = proposal.offer_revision_id
+
+    %{connection_id: ^backend, num_rows: 1} =
+      Repo.query!(
+        """
+        INSERT INTO public.order_line_items
+          (id, order_id, line_no, currency, quantity, unit_price_minor, line_total_minor,
+           sku_snapshot, product_title_snapshot, discount_allocated_minor, net_line_total_minor,
+           tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
+           tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
+           inserted_at, updated_at)
+        VALUES ($1,$2,$7,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,$8,$9,$5,$6,now(),now())
+        """,
+        [
+          Ecto.UUID.dump!(line),
+          Ecto.UUID.dump!(order),
+          Ecto.UUID.dump!(rate_id),
+          rate_code,
+          Ecto.UUID.dump!(revision),
+          Ecto.UUID.dump!(proposal.occurrence_key),
+          number,
+          bps,
+          tax
+        ]
+      )
+
+    :ok
+  end
+end
+
 defmodule Store.MembershipTransactionProof do
   @moduledoc """
   TEST-only routing check shared by the sandbox and the isolated writer fixtures.
   The caller owns the transaction and must authenticate the connection separately.
   """
   alias Store.Orders.{
-    MembershipAcceptanceLock,
     MembershipAcceptanceManifest,
-    MembershipAllocationPreparation,
-    MembershipOccurrence,
+    MembershipAllocationWriter,
+    MembershipLineSource,
     MembershipTaxEvaluation
   }
 
   alias Store.Repo
   alias Store.Support.ID.UUIDv7
+
+  # The private script is loaded explicitly in the isolated VM and TEST.
+  defp writer! do
+    {:module, writer} = Code.ensure_loaded(MembershipAllocationWriter)
+    writer
+  end
 
   def budgets! do
     %{command: :set} = Repo.query!("SET LOCAL lock_timeout = '1s'")
@@ -50,7 +122,7 @@ defmodule Store.MembershipTransactionProof do
       :ok = MembershipAcceptanceManifest.recheck(manifest)
       verify!(ref, backend, [:orders, :lines, :headers, :offers])
 
-      insert_line!(backend, proposal, line, 1, rate_id, rate_code)
+      MembershipLineSource.insert_line!(backend, proposal, line, 1, rate_id, rate_code)
       {:ok, context} = MembershipTaxEvaluation.freeze_for_system(order, proposal.occurrence_key)
       roundtrip!(context, order, line, rate_id, 0, 0)
       ^identity = transaction_identity()
@@ -59,65 +131,92 @@ defmodule Store.MembershipTransactionProof do
     end)
   end
 
-  # One fixed-price synthetic line per occurrence. Only the isolated TEST
-  # suite supplies multiple occurrences. The operator profile supplies one.
-  def stage_batch!(occurrences, rate_id, rate_code) do
-    {backend, _} = identity = transaction_identity()
+  def accept_batch!(backend, entries, rate_id, rate_code) do
+    {^backend, _} = identity = transaction_identity()
 
     result =
       observe_queries(fn ref ->
-        case MembershipAcceptanceLock.classify_for_system(occurrences, backend) do
-          :fresh ->
-            verify_fresh!(ref, backend)
+        result = run_writer!(ref, backend, entries, {rate_id, rate_code})
 
-            {code, bps, tax} = resolve_rate!(ref, backend, rate_id, rate_code)
-            stage_lines!(occurrences, ref, backend, rate_id, {code, bps, tax})
+        case result do
+          {:staged, prepared} ->
+            verify_batch!(ref, backend, prepared, rate_id, rate_code, :staged)
 
-            prepared = Enum.map(occurrences, &prepare!(ref, backend, &1, rate_id, bps, tax))
-            {:prepared, prepared}
-
-          {:error, reason} ->
-            verify_read_only!(ref, backend)
-            Repo.rollback(reason)
-
-          {:replay, _} = replay when rate_code == :fixed ->
-            # A sequential retry sees committed evidence on its very first read.
+          {:replay, _} when rate_code == :fixed ->
             verify!(ref, backend, [:replay], :strict)
-            replay
 
-          classified ->
+          {:replay, _} ->
             verify_read_only!(ref, backend)
-            classified
         end
+
+        result
       end)
 
     ^identity = transaction_identity()
     result
   end
 
-  defp resolve_rate!(ref, backend, rate_id, :fixed) do
-    %{connection_id: ^backend, rows: [[code, bps]]} =
-      Repo.query!(
-        "SELECT code, rate_basis_points FROM public.tax_rates WHERE id = $1",
-        [Ecto.UUID.dump!(rate_id)]
-      )
-
-    verify!(ref, backend, [:rates])
-
-    case {code, bps} do
-      {"JC274ZERO", 0} -> {code, bps, 0}
-      {"JC274POS", 750} -> {code, bps, 8}
-    end
+  defp run_writer!(ref, backend, entries, source) do
+    writer!().accept!(backend, entries, source)
+  catch
+    # Observe the losing transaction without consuming its rollback.
+    :throw, {DBConnection, _, :conflict} = rollback ->
+      verify_read_only!(ref, backend)
+      throw(rollback)
   end
 
-  defp resolve_rate!(_ref, _backend, _rate_id, code) when is_binary(code), do: {code, 0, 0}
+  # Only the deferred control and isolated TEST checks stop before persistence.
+  def stage_batch!(occurrences, rate_id, rate_code) do
+    {backend, _} = identity = transaction_identity()
 
-  defp stage_lines!(occurrences, ref, backend, rate_id, {code, bps, tax}) do
-    Enum.with_index(occurrences, 1)
-    |> Enum.each(fn {p, number} ->
-      [line] = Enum.uniq_by(p.mappings, & &1.order_line_item_id)
-      insert_line!(backend, p, line.order_line_item_id, number, rate_id, {code, bps, tax})
-      verify!(ref, backend, [:insert])
+    result =
+      observe_queries(fn ref ->
+        {:prepared, prepared} =
+          writer!().prepare_batch!(backend, occurrences, {rate_id, rate_code})
+
+        verify_batch!(ref, backend, prepared, rate_id, rate_code, :prepared)
+        {:prepared, prepared}
+      end)
+
+    ^identity = transaction_identity()
+    result
+  end
+
+  defp verify_batch!(ref, backend, prepared, rate_id, rate_code, phase) do
+    reads = [:orders, :lines, :headers, :offers]
+    manifest = [:replay] ++ reads ++ [:lock] ++ reads ++ [:replay]
+    rate = if rate_code == :fixed, do: [:rates], else: []
+    lines = List.duplicate(:insert, length(prepared))
+
+    preparation = [
+      :replay,
+      :orders,
+      :lines,
+      :headers,
+      :rates,
+      :freeze,
+      :totals,
+      :offers,
+      :components
+    ]
+
+    queries = Enum.flat_map(prepared, fn _ -> preparation end)
+
+    writes =
+      if phase == :staged do
+        inserts = Enum.sum_by(prepared, fn {_, rows} -> 1 + length(rows) end)
+        List.duplicate(:insert, inserts) ++ [:update]
+      else
+        []
+      end
+
+    verify!(ref, backend, manifest ++ rate ++ lines ++ queries ++ writes)
+
+    Enum.each(prepared, fn {header, [row | _]} ->
+      %{"lines" => [%{"rate_bps" => bps, "tax_minor" => tax}]} = header.tax_context
+      true = {bps, tax} == {0, 0} or (rate_code == :fixed and {bps, tax} == {750, 8})
+      roundtrip!(header.tax_context, header.order_id, row.order_line_item_id, rate_id, bps, tax)
+      verify!(ref, backend, [:roundtrip])
     end)
   end
 
@@ -134,74 +233,6 @@ defmodule Store.MembershipTransactionProof do
     end
   end
 
-  defp verify_fresh!(ref, backend) do
-    reads = [:orders, :lines, :headers, :offers]
-    verify!(ref, backend, [:replay] ++ reads ++ [:lock] ++ reads ++ [:replay])
-  end
-
-  defp prepare!(ref, backend, p, rate_id, bps, tax) do
-    case MembershipAllocationPreparation.prepare_for_system(p) do
-      {:prepared, header, [row | _] = rows} ->
-        roundtrip!(header.tax_context, p.order_id, row.order_line_item_id, rate_id, bps, tax)
-
-        verify!(ref, backend, [
-          :replay,
-          :orders,
-          :lines,
-          :headers,
-          :rates,
-          :freeze,
-          :totals,
-          :offers,
-          :components,
-          :roundtrip
-        ])
-
-        {header, rows}
-
-      {:error, reason} ->
-        Repo.rollback(reason)
-
-      _ ->
-        Repo.rollback(:unexpected_membership_evidence)
-    end
-  end
-
-  defp insert_line!(backend, proposal, line, number, rate_id, rate_code)
-       when is_binary(rate_code),
-       do: insert_line!(backend, proposal, line, number, rate_id, {rate_code, 0, 0})
-
-  defp insert_line!(backend, proposal, line, number, rate_id, {rate_code, bps, tax}) do
-    order = proposal.order_id
-    revision = proposal.offer_revision_id
-
-    %{connection_id: ^backend, num_rows: 1} =
-      Repo.query!(
-        """
-        INSERT INTO public.order_line_items
-          (id, order_id, line_no, currency, quantity, unit_price_minor, line_total_minor,
-           sku_snapshot, product_title_snapshot, discount_allocated_minor, net_line_total_minor,
-           tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
-           tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
-           inserted_at, updated_at)
-        VALUES ($1,$2,$7,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,$8,$9,$5,$6,now(),now())
-        """,
-        [
-          Ecto.UUID.dump!(line),
-          Ecto.UUID.dump!(order),
-          Ecto.UUID.dump!(rate_id),
-          rate_code,
-          Ecto.UUID.dump!(revision),
-          Ecto.UUID.dump!(proposal.occurrence_key),
-          number,
-          bps,
-          tax
-        ]
-      )
-
-    :ok
-  end
-
   defp roundtrip!(context, order, line, rate_id, bps, tax) do
     %{
       "lines" => [
@@ -209,7 +240,7 @@ defmodule Store.MembershipTransactionProof do
       ]
     } = context
 
-    # Round-trip the actual bind value without creating an allocation header.
+    # Compare the actual JSONB bind value with the transaction sources.
     %{rows: [[true]]} =
       Repo.query!(
         """
@@ -228,7 +259,7 @@ defmodule Store.MembershipTransactionProof do
 
   def replay!(backend, occurrence) do
     observe_queries(fn ref ->
-      result = MembershipOccurrence.resolve_batch_for_system([occurrence])
+      result = writer!().lookup!([occurrence])
       verify!(ref, backend, [:replay])
       result
     end)

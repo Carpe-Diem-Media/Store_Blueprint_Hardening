@@ -115,6 +115,7 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
 
   @tag :defer_line
   test "observes preparation on the manifest transaction backend", f do
+    Code.require_file("rel/membership_writer/membership_allocation_writer.exs")
     line = UUIDv7.generate()
     p = occurrence(f, [{line, UUIDv7.generate()}])
 
