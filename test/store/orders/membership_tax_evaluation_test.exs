@@ -118,12 +118,6 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
     line = UUIDv7.generate()
     p = occurrence(f, [{line, UUIDv7.generate()}])
 
-    proposal =
-      struct!(
-        Proposal,
-        Map.take(p, [:order_id, :occurrence_key, :offer_revision_id, :offer_fingerprint])
-      )
-
     sql!("UPDATE orders SET items_subtotal_minor=100, grand_total_minor=100 WHERE id=$1", [
       dump(f.order.id)
     ])
@@ -133,8 +127,8 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
                fn ->
                  MembershipTransactionProof.budgets!()
 
-                 {:ok, _, {header, row}} =
-                   MembershipTransactionProof.stage!(proposal, f.rate.id, f.rate.code, line, p)
+                 {:prepared, [{header, row}]} =
+                   MembershipTransactionProof.stage_batch!([p], f.rate.id, f.rate.code)
 
                  assert header.target_fingerprint == p.target_fingerprint
                  assert row.order_line_item_id == line

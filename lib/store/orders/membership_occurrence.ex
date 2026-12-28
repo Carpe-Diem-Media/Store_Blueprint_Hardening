@@ -96,16 +96,36 @@ defmodule Store.Orders.MembershipOccurrence do
 
   @doc "Resolve immutable evidence in the caller's transaction without writing."
   def resolve_for_system(proposal) do
-    with :ok <- validate(proposal),
-         true <- Repo.in_transaction?() do
-      lookup(proposal)
+    if Repo.in_transaction?() and validate(proposal) == :ok do
+      case lookup(proposal.order_id, [proposal], Ecto.UUID.dump!(proposal.occurrence_key)) do
+        {:replay, [{set, rows}]} -> {:ok, set, rows}
+        result -> result
+      end
     else
-      false -> {:error, :invalid_membership_occurrence}
-      {:error, _} = error -> error
+      {:error, :invalid_membership_occurrence}
     end
   end
 
-  defp lookup(proposal) do
+  @doc """
+  Resolve all keys for one Order in one statement snapshot. Separate reads
+  under READ COMMITTED could misclassify a concurrent batch as a partial replay.
+  """
+  def resolve_batch_for_system([%__MODULE__{order_id: order} | _] = proposals)
+      when is_list(proposals) do
+    if Repo.in_transaction?() and
+         Enum.all?(proposals, &(validate(&1) == :ok and &1.order_id == order)) and
+         length(Enum.uniq_by(proposals, & &1.occurrence_key)) == length(proposals) do
+      lookup(order, proposals, nil)
+    else
+      {:error, :invalid_membership_occurrence}
+    end
+  end
+
+  def resolve_batch_for_system(_), do: {:error, :invalid_membership_occurrence}
+
+  # A complete batch must account for every sibling, including occurrences
+  # omitted by the caller. Single-occurrence consumers still use the exact key.
+  defp lookup(order, proposals, key) do
     sql = """
     /* membership_occurrence_replay */
     SELECT to_jsonb(s), r.fingerprint, r.status, r.accepted_at,
@@ -114,32 +134,35 @@ defmodule Store.Orders.MembershipOccurrence do
               WHERE allocation_set_id = s.id LIMIT 17) a), '[]'::jsonb)
     FROM public.order_line_component_allocation_sets s
     LEFT JOIN public.membership_offer_revisions r ON r.id = s.offer_revision_id
-    WHERE s.order_id = $1 AND s.occurrence_key = $2
-    LIMIT 1
+    WHERE s.order_id = $1 AND ($2::uuid IS NULL OR s.occurrence_key = $2)
     """
 
-    case Repo.query(
-           sql,
-           [
-             Ecto.UUID.dump!(proposal.order_id),
-             Ecto.UUID.dump!(proposal.occurrence_key)
-           ],
-           log: false
-         ) do
+    case Repo.query(sql, [Ecto.UUID.dump!(order), key], log: false) do
       {:ok, %{rows: []}} ->
         :new
 
-      {:ok, %{rows: [[set, offer_fingerprint, status, offer_accepted_at, rows]]}} ->
-        set = atom_keys(set, @set_keys)
-        rows = Enum.map(rows, &atom_keys(&1, @row_keys))
+      {:ok, %{rows: records}} when length(records) == length(proposals) ->
+        by_key = Map.new(records, fn [set | _] = record -> {set["occurrence_key"], record} end)
+        matches = Enum.map(proposals, &match_record(&1, Map.get(by_key, &1.occurrence_key)))
+        if :conflict in matches, do: :conflict, else: {:replay, matches}
 
-        if replay_matches?(proposal, set, rows, offer_fingerprint, status, offer_accepted_at),
-          do: {:ok, set, rows},
-          else: :conflict
+      {:ok, _partial} ->
+        :conflict
 
       {:error, _} = error ->
         error
     end
+  end
+
+  defp match_record(_, nil), do: :conflict
+
+  defp match_record(proposal, [set, offer_fingerprint, status, offer_accepted_at, rows]) do
+    set = atom_keys(set, @set_keys)
+    rows = Enum.map(rows, &atom_keys(&1, @row_keys))
+
+    if replay_matches?(proposal, set, rows, offer_fingerprint, status, offer_accepted_at),
+      do: {set, rows},
+      else: :conflict
   end
 
   @doc false

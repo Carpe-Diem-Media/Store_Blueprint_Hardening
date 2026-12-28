@@ -18,8 +18,6 @@ defmodule CommitProof do
   @child "01940000-0000-7000-8000-000000000012"
   @boundary ~U[2026-01-01 00:00:00.123400Z]
 
-  def line_id, do: @line
-
   defp target(scope) do
     component = %{
       "component_key" => @instance,
@@ -64,14 +62,17 @@ defmodule CommitProof do
     }
   end
 
-  def construct!(mode, backend, {h, row}) do
+  def construct!(mode, backend, rate_id, rate_code) do
+    {:staged, [{h, row}]} =
+      batch!(mode, backend, [{occurrence(), @set, @child}], rate_id, rate_code)
+
     %{
       order_id: @order,
       offer_revision_id: @revision,
       occurrence_key: @occurrence,
       currency: "USD",
       allocation_rule_version: "v1",
-      tax_context: frozen
+      tax_context: %{"tax_enabled" => true}
     } = h
 
     %{
@@ -85,6 +86,47 @@ defmodule CommitProof do
       tax_minor: 0
     } = row
 
+    :ok
+  end
+
+  # Only TEST calls this with multiple entries. The protected command above
+  # fixes the single occurrence and all storage identities.
+  def batch!(mode, backend, entries, rate_id, rate_code) do
+    occurrences = Enum.map(entries, &elem(&1, 0))
+
+    case MembershipTransactionProof.stage_batch!(occurrences, rate_id, rate_code) do
+      {:prepared, prepared} ->
+        sets =
+          Enum.zip_with(entries, prepared, fn {_, set, child}, {header, row} ->
+            persist!(mode, backend, set, child, header, row)
+            dump(set)
+          end)
+
+        # The immediate AFTER UPDATE trigger validates the whole Order.
+        # All transitions must be visible together at statement end.
+        count = length(sets)
+
+        %{connection_id: ^backend, num_rows: ^count} =
+          Repo.query!(
+            """
+            UPDATE public.order_line_component_allocation_sets SET accepted_at=now()
+            WHERE id=ANY($1::uuid[]) AND accepted_at IS NULL
+            """,
+            [sets]
+          )
+
+        {:staged, prepared}
+
+      :conflict ->
+        Repo.rollback(:conflict)
+
+      {:replay, _} = replay ->
+        replay
+    end
+  end
+
+  defp persist!(mode, backend, set, child, h, row) do
+    frozen = h.tax_context
     # The negative fixture changes only a header field checked by the deferred tax trigger.
     tax = if mode == :deferred, do: Map.put(frozen, "tax_enabled", false), else: frozen
 
@@ -97,10 +139,10 @@ defmodule CommitProof do
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
         """,
         [
-          dump(@set),
-          dump(@order),
-          dump(@revision),
-          dump(@occurrence),
+          dump(set),
+          dump(h.order_id),
+          dump(h.offer_revision_id),
+          dump(h.occurrence_key),
           h.target_fingerprint,
           h.allocation_fingerprint,
           h.pricing_fingerprint,
@@ -120,8 +162,8 @@ defmodule CommitProof do
         """,
         Enum.map(
           [
-            @child,
-            @set,
+            child,
+            set,
             row.order_line_item_id,
             row.offer_component_id,
             row.component_instance_id,
@@ -130,20 +172,11 @@ defmodule CommitProof do
           &dump/1
         ) ++ [row.gross_minor, row.discount_minor, row.net_minor, row.tax_minor]
       )
-
-    %{connection_id: ^backend, num_rows: 1} =
-      Repo.query!(
-        """
-        UPDATE public.order_line_component_allocation_sets SET accepted_at=now()
-        WHERE id=$1 AND accepted_at IS NULL
-        """,
-        [dump(@set)]
-      )
   end
 
   def replay!(backend) do
     p = occurrence()
-    {:ok, %{id: @set}, [%{id: @child}]} = MembershipTransactionProof.replay!(backend, p)
+    {:replay, [{%{id: @set}, [%{id: @child}]}]} = MembershipTransactionProof.replay!(backend, p)
 
     :conflict =
       MembershipTransactionProof.replay!(backend, %{p | target_fingerprint: target("changed")})

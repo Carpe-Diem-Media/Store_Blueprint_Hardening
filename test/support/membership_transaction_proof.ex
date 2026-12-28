@@ -4,9 +4,9 @@ defmodule Store.MembershipTransactionProof do
   The caller owns the transaction and must authenticate the connection separately.
   """
   alias Store.Orders.{
+    MembershipAcceptanceLock,
     MembershipAcceptanceManifest,
     MembershipAllocationPreparation,
-    MembershipOccurrence,
     MembershipTaxEvaluation
   }
 
@@ -21,23 +21,11 @@ defmodule Store.MembershipTransactionProof do
   end
 
   def exercise!(proposal, rate_id, rate_code) do
-    {:ok, identity, _context} = stage!(proposal, rate_id, rate_code, UUIDv7.generate(), nil)
-    {:ok, identity}
-  end
-
-  def stage!(proposal, rate_id, rate_code, line, occurrence) do
-    ref = make_ref()
-    :ok = :telemetry.attach(ref, [:store, :repo, :query], &__MODULE__.observe/4, {self(), ref})
-
-    try do
+    observe_queries(fn ref ->
       {backend, _} = identity = transaction_identity()
       order = proposal.order_id
       revision = proposal.offer_revision_id
-
-      if occurrence do
-        :new = MembershipOccurrence.resolve_for_system(occurrence)
-        verify!(ref, backend, [:replay])
-      end
+      line = UUIDv7.generate()
 
       {:ok, manifest} = MembershipAcceptanceManifest.derive(order, [proposal])
       [^revision] = manifest.revision_ids
@@ -61,76 +49,162 @@ defmodule Store.MembershipTransactionProof do
       :ok = MembershipAcceptanceManifest.recheck(manifest)
       verify!(ref, backend, [:orders, :lines, :headers, :offers])
 
-      %{num_rows: 1} =
-        Repo.query!(
-          """
-          INSERT INTO public.order_line_items
-            (id, order_id, line_no, currency, quantity, unit_price_minor, line_total_minor,
-             sku_snapshot, product_title_snapshot, discount_allocated_minor, net_line_total_minor,
-             tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
-             tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
-             inserted_at, updated_at)
-          VALUES ($1,$2,1,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,0,0,$5,$6,now(),now())
-          """,
-          [
-            Ecto.UUID.dump!(line),
-            Ecto.UUID.dump!(order),
-            Ecto.UUID.dump!(rate_id),
-            rate_code,
-            Ecto.UUID.dump!(revision),
-            Ecto.UUID.dump!(proposal.occurrence_key)
-          ]
-        )
+      insert_line!(backend, proposal, line, 1, rate_id, rate_code)
+      {:ok, context} = MembershipTaxEvaluation.freeze_for_system(order, proposal.occurrence_key)
+      roundtrip!(context, order, line, rate_id)
+      ^identity = transaction_identity()
+      verify!(ref, backend, [:insert, :orders, :lines, :headers, :rates, :freeze, :roundtrip])
+      {:ok, identity}
+    end)
+  end
 
-      {context, result, reads} = prepare!(occurrence, order, proposal.occurrence_key)
-      %{"lines" => [%{"line_id" => ^line, "rate_id" => ^rate_id, "tax_minor" => 0}]} = context
+  # One fixed-price synthetic line per occurrence. Only the isolated TEST
+  # suite supplies multiple occurrences. The operator profile supplies one.
+  def stage_batch!(occurrences, rate_id, rate_code) do
+    observe_queries(fn ref ->
+      {backend, _} = identity = transaction_identity()
 
-      # Round-trip the actual bind value without creating an allocation header.
-      %{rows: [[true]]} =
-        Repo.query!(
-          """
-          /* membership_tax_roundtrip */
-          SELECT $1::jsonb->'as_of' = to_jsonb(o.tax_as_of)
-            AND $1::jsonb#>'{lines,0,source}' = (to_jsonb(r) - 'inserted_at' - 'updated_at')
-          FROM public.orders o JOIN public.order_line_items l ON l.order_id=o.id
-          JOIN public.tax_rates r ON r.id=l.tax_rate_id_snapshot
-          WHERE o.id=$2 AND l.id=$3
-          """,
-          [context, Ecto.UUID.dump!(order), Ecto.UUID.dump!(line)]
-        )
+      result =
+        case MembershipAcceptanceLock.classify_for_system(occurrences, backend) do
+          :fresh ->
+            verify_fresh!(ref, backend)
+
+            stage_lines!(occurrences, ref, backend, rate_id, rate_code)
+
+            prepared = Enum.map(occurrences, &prepare!(ref, backend, &1, rate_id))
+            {:prepared, prepared}
+
+          {:error, reason} ->
+            verify_read_only!(ref, backend)
+            Repo.rollback(reason)
+
+          classified ->
+            verify_read_only!(ref, backend)
+            classified
+        end
 
       ^identity = transaction_identity()
-      verify!(ref, backend, [:insert] ++ reads ++ [:roundtrip])
-      {:ok, identity, result}
+      result
+    end)
+  end
+
+  defp stage_lines!(occurrences, ref, backend, rate_id, rate_code) do
+    Enum.with_index(occurrences, 1)
+    |> Enum.each(fn {p, number} ->
+      [mapping] = p.mappings
+      insert_line!(backend, p, mapping.order_line_item_id, number, rate_id, rate_code)
+      verify!(ref, backend, [:insert])
+    end)
+  end
+
+  defp verify_read_only!(ref, backend) do
+    receive do
+      {^ref, ^backend, op}
+      when op in [:other, :replay, :orders, :lines, :headers, :offers, :lock] ->
+        verify_read_only!(ref, backend)
+
+      {^ref, _, _} ->
+        raise "unexpected operation or backend while resolving membership evidence"
     after
-      :telemetry.detach(ref)
+      0 -> :ok
     end
   end
 
-  defp prepare!(nil, order, occurrence) do
-    {:ok, context} = MembershipTaxEvaluation.freeze_for_system(order, occurrence)
-    {context, context, [:orders, :lines, :headers, :rates, :freeze]}
+  defp verify_fresh!(ref, backend) do
+    reads = [:orders, :lines, :headers, :offers]
+    verify!(ref, backend, [:replay] ++ reads ++ [:lock] ++ reads ++ [:replay])
   end
 
-  defp prepare!(
-         %MembershipOccurrence{order_id: order, occurrence_key: key} = occurrence,
-         order,
-         key
-       ) do
-    {:prepared, header, [row]} = MembershipAllocationPreparation.prepare_for_system(occurrence)
+  defp prepare!(ref, backend, p, rate_id) do
+    case MembershipAllocationPreparation.prepare_for_system(p) do
+      {:prepared, header, [row]} ->
+        roundtrip!(header.tax_context, p.order_id, row.order_line_item_id, rate_id)
 
-    {header.tax_context, {header, row},
-     [:replay, :orders, :lines, :headers, :rates, :freeze, :totals, :offers, :components]}
+        verify!(ref, backend, [
+          :replay,
+          :orders,
+          :lines,
+          :headers,
+          :rates,
+          :freeze,
+          :totals,
+          :offers,
+          :components,
+          :roundtrip
+        ])
+
+        {header, row}
+
+      {:error, reason} ->
+        Repo.rollback(reason)
+
+      _ ->
+        Repo.rollback(:unexpected_membership_evidence)
+    end
+  end
+
+  defp insert_line!(backend, proposal, line, number, rate_id, rate_code) do
+    order = proposal.order_id
+    revision = proposal.offer_revision_id
+
+    %{connection_id: ^backend, num_rows: 1} =
+      Repo.query!(
+        """
+        INSERT INTO public.order_line_items
+          (id, order_id, line_no, currency, quantity, unit_price_minor, line_total_minor,
+           sku_snapshot, product_title_snapshot, discount_allocated_minor, net_line_total_minor,
+           tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
+           tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
+           inserted_at, updated_at)
+        VALUES ($1,$2,$7,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,0,0,$5,$6,now(),now())
+        """,
+        [
+          Ecto.UUID.dump!(line),
+          Ecto.UUID.dump!(order),
+          Ecto.UUID.dump!(rate_id),
+          rate_code,
+          Ecto.UUID.dump!(revision),
+          Ecto.UUID.dump!(proposal.occurrence_key),
+          number
+        ]
+      )
+
+    :ok
+  end
+
+  defp roundtrip!(context, order, line, rate_id) do
+    %{"lines" => [%{"line_id" => ^line, "rate_id" => ^rate_id, "tax_minor" => 0}]} = context
+    # Round-trip the actual bind value without creating an allocation header.
+    %{rows: [[true]]} =
+      Repo.query!(
+        """
+        /* membership_tax_roundtrip */
+        SELECT $1::jsonb->'as_of' = to_jsonb(o.tax_as_of)
+          AND $1::jsonb#>'{lines,0,source}' = (to_jsonb(r) - 'inserted_at' - 'updated_at')
+        FROM public.orders o JOIN public.order_line_items l ON l.order_id=o.id
+        JOIN public.tax_rates r ON r.id=l.tax_rate_id_snapshot
+        WHERE o.id=$2 AND l.id=$3
+        """,
+        [context, Ecto.UUID.dump!(order), Ecto.UUID.dump!(line)]
+      )
+
+    :ok
   end
 
   def replay!(backend, occurrence) do
+    observe_queries(fn ref ->
+      result = MembershipAcceptanceLock.classify_for_system([occurrence], backend)
+      verify!(ref, backend, [:replay])
+      result
+    end)
+  end
+
+  defp observe_queries(fun) do
     ref = make_ref()
     :ok = :telemetry.attach(ref, [:store, :repo, :query], &__MODULE__.observe/4, {self(), ref})
 
     try do
-      result = MembershipAllocationPreparation.prepare_for_system(occurrence)
-      verify!(ref, backend, [:replay])
-      result
+      fun.(ref)
     after
       :telemetry.detach(ref)
     end
@@ -145,7 +219,13 @@ defmodule Store.MembershipTransactionProof do
   @doc false
   def observe(_, _, %{result: {:ok, %Postgrex.Result{connection_id: pid}}} = meta, {owner, ref})
       when owner == self() do
-    send(owner, {ref, pid, operation(meta.query)})
+    operation =
+      case meta.result do
+        {:ok, %{command: command}} when command in [:insert, :update, :delete] -> command
+        _ -> operation(meta.query)
+      end
+
+    send(owner, {ref, pid, operation})
   end
 
   def observe(_, _, _, _), do: :ok
@@ -154,7 +234,6 @@ defmodule Store.MembershipTransactionProof do
   defp operation("/* membership_order_totals */" <> _), do: :totals
   defp operation("/* membership_tax_freeze_v1 */" <> _), do: :freeze
   defp operation("/* membership_tax_roundtrip */" <> _), do: :roundtrip
-  defp operation("INSERT INTO public.order_line_items" <> _), do: :insert
 
   defp operation(query) do
     cond do
