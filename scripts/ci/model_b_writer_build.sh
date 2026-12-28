@@ -24,6 +24,7 @@ mix deps.compile
 # Prove the ordinary Dockerfile command still assembles Store.
 mix release
 test -x _build/prod/rel/store/bin/store
+test -z "$(find _build/prod/rel/store -name membership_allocation_writer.exs -o -name Elixir.Store.Orders.MembershipAllocationWriter.beam)"
 test -f _build/prod/rel/store/releases/0.1.0/runtime.exs
 # Inject a non-secret test marker only into the isolated writer build.
 export DATABASE_URL=JC381_BUILD_SENTINEL_4d0ecd6

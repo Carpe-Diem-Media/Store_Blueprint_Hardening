@@ -100,7 +100,8 @@ def provision(pg, runner, sql, runtime, *, commit=False, positive=False):
           WHERE id='01940000-0000-7000-8000-000000000002';
     """)
     transfer(["tar", "cf", "-", "-C", str(Path("scripts/ci").resolve()), "model_b_transaction_probe.exs",
-              *(["model_b_commit_proof.exs"] if commit else []),
+              *(["model_b_commit_proof.exs", "-C", str(Path("rel/membership_writer").resolve()),
+                 "membership_allocation_writer.exs"] if commit else []),
               "-C", str(Path("test/support").resolve()), "membership_transaction_proof.ex"],
              runner, PROOF + "/membership_writer")
 

@@ -138,7 +138,10 @@ defmodule TransactionProbe do
       {:ok, _} = Application.ensure_all_started(app)
     end
 
-    if mode != :rollback, do: Code.require_file("model_b_commit_proof.exs", __DIR__)
+    if mode != :rollback do
+      Code.require_file("membership_allocation_writer.exs", __DIR__)
+      Code.require_file("model_b_commit_proof.exs", __DIR__)
+    end
 
     {status, paths} = result!(mode, run!(mode))
 

@@ -200,6 +200,7 @@ def ordinary_probe_denial(store, host, runtime_password):
         version = release / 'releases/0.1.0'
         expression = """
         true = Code.ensure_loaded?(Store.Release)
+        false = Code.ensure_loaded?(Store.Orders.MembershipAllocationWriter)
         true = function_exported?(Store.Release, :membership_writer_boundary_probe, 0)
         {:error, :eacces} = File.read("/opt/store-membership-writer/credentials.json")
         IO.puts("RUNTIME_ACCESS_DENIED")
@@ -506,6 +507,7 @@ def protected_transaction(config, profile):
         denied(as_user(user, str(launcher)))
         denied(as_user(user, 'test', '-w', str(launcher)))
         denied(as_user(user, 'test', '-r', str(ROOT / 'release/model_b_transaction_probe.exs')))
+        denied(as_user(user, 'test', '-r', str(ROOT / 'release/membership_allocation_writer.exs')))
     sudo_denied('jc381_runtime', str(launcher))
     sudo_denied('jc381_operator', str(launcher), 'extra')
     outcome = positive_and_inspection(config, launcher, f'WRITER_{profile.upper()}_VERIFIED'.encode())

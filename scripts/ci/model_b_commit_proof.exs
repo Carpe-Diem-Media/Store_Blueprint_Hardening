@@ -2,7 +2,14 @@
 defmodule CommitProof do
   alias Ash.Error.Forbidden
   alias Store.MembershipTransactionProof
-  alias Store.Orders.{Facade, MembershipAllocationFingerprint, MembershipOccurrence}
+
+  alias Store.Orders.{
+    Facade,
+    MembershipAllocationFingerprint,
+    MembershipAllocationWriter,
+    MembershipOccurrence
+  }
+
   alias Store.Pricing.MembershipOfferRevision
   alias Store.Repo
 
@@ -101,7 +108,7 @@ defmodule CommitProof do
     end
   end
 
-  # Only the private proof file contains the synthetic persistence path.
+  # Only the private proof file admits the fixed synthetic proposal.
   # No rate, mode, storage identity or function is accepted from Ash.
   def accept_complete(proposal, {backend, _}, :read_write) do
     if proposal == occurrence() do
@@ -126,7 +133,7 @@ defmodule CommitProof do
   def construct!(mode, backend, rate_id, rate_code) do
     case batch!(mode, backend, [{occurrence(), @set, @children}], rate_id, rate_code) do
       {:staged, [{header, rows}]} ->
-        verify_rows!(header, rows)
+        verify_rows!(header, rows, mode == :commit)
         :staged
 
       {:replay, evidence} = replay when mode == :commit ->
@@ -136,18 +143,18 @@ defmodule CommitProof do
   end
 
   defp verify_replay!([{%{id: @set} = header, rows}]) do
-    verify_rows!(header, rows)
+    verify_rows!(header, rows, true)
     @children = Map.new(rows, &{&1.component_instance_id, &1.id})
   end
 
-  defp verify_rows!(header, rows) do
+  defp verify_rows!(header, rows, expected_enabled) do
     %{
       order_id: @order,
       offer_revision_id: @revision,
       occurrence_key: @occurrence,
       currency: "USD",
       allocation_rule_version: "v1",
-      tax_context: %{"tax_enabled" => true, "lines" => [%{"tax_minor" => tax}]}
+      tax_context: %{"tax_enabled" => ^expected_enabled, "lines" => [%{"tax_minor" => tax}]}
     } = header
 
     true = length(rows) == length(@components)
@@ -168,99 +175,46 @@ defmodule CommitProof do
   def batch!(mode, backend, entries, rate_id, rate_code) do
     occurrences = Enum.map(entries, &elem(&1, 0))
 
-    case MembershipTransactionProof.stage_batch!(occurrences, rate_id, rate_code) do
-      {:prepared, prepared} ->
-        sets =
-          Enum.zip_with(entries, prepared, fn {_, set, children}, {header, rows} ->
-            persist!(mode, backend, set, children, header, rows)
-            dump(set)
-          end)
+    result = MembershipTransactionProof.stage_batch!(occurrences, rate_id, rate_code)
+    ref = make_ref()
 
-        # The immediate AFTER UPDATE trigger validates the whole Order.
-        # All transitions must be visible together at statement end.
-        count = length(sets)
+    :ok =
+      :telemetry.attach(
+        ref,
+        [:store, :repo, :query],
+        &__MODULE__.observe_child/4,
+        {self(), backend}
+      )
 
-        %{connection_id: ^backend, num_rows: ^count} =
-          Repo.query!(
-            """
-            UPDATE public.order_line_component_allocation_sets SET accepted_at=now()
-            WHERE id=ANY($1::uuid[]) AND accepted_at IS NULL
-            """,
-            [sets]
-          )
-
-        {:staged, prepared}
-
-      :conflict ->
-        Repo.rollback(:conflict)
-
-      {:replay, _} = replay ->
-        replay
+    try do
+      MembershipAllocationWriter.finish!(backend, entries, fixture_result(mode, result))
+    after
+      :telemetry.detach(ref)
     end
   end
 
-  defp persist!(mode, backend, set, children, h, rows) do
-    true = map_size(children) == length(rows)
-    frozen = h.tax_context
-    # The negative fixture changes only a header field checked by the deferred tax trigger.
-    tax = if mode == :deferred, do: Map.put(frozen, "tax_enabled", false), else: frozen
+  defp fixture_result(:commit, result), do: result
 
-    %{connection_id: ^backend, num_rows: 1} =
-      Repo.query!(
-        """
-        INSERT INTO public.order_line_component_allocation_sets
-          (id,order_id,offer_revision_id,occurrence_key,target_fingerprint,allocation_fingerprint,
-           pricing_fingerprint,allocation_rule_version,currency,tax_context)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-        """,
-        [
-          dump(set),
-          dump(h.order_id),
-          dump(h.offer_revision_id),
-          dump(h.occurrence_key),
-          h.target_fingerprint,
-          h.allocation_fingerprint,
-          h.pricing_fingerprint,
-          h.allocation_rule_version,
-          h.currency,
-          tax
-        ]
-      )
-
-    Enum.each(rows, fn row ->
-      insert_child!(backend, set, Map.fetch!(children, row.component_instance_id), row)
-    end)
+  # Only the deferred control corrupts the frozen evidence before COMMIT.
+  defp fixture_result(:deferred, {:prepared, [{header, rows}]}) do
+    {:prepared, [{put_in(header.tax_context["tax_enabled"], false), rows}]}
   end
 
-  defp insert_child!(backend, set, child, row) do
-    %{connection_id: ^backend, num_rows: 1} =
-      Repo.query!(
-        """
-        INSERT INTO public.order_line_component_allocations
-          (id,allocation_set_id,order_line_item_id,offer_component_id,component_instance_id,evaluation_line_id,
-           gross_minor,discount_minor,net_minor,tax_minor)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-        """,
-        Enum.map(
-          [
-            child,
-            set,
-            row.order_line_item_id,
-            row.offer_component_id,
-            row.component_instance_id,
-            row.evaluation_line_id
-          ],
-          &dump/1
-        ) ++ [row.gross_minor, row.discount_minor, row.net_minor, row.tax_minor]
+  @doc false
+  def observe_child(
+        _,
+        _,
+        %{
+          options: [operation: :insert_membership_child],
+          result: {:error, %Postgrex.Error{connection_id: backend, postgres: %{pg_code: "55P03"}}}
+        },
+        {owner, backend}
       )
-  rescue
-    error in Postgrex.Error ->
-      if error.connection_id == backend and error.postgres[:pg_code] == "55P03" do
-        Process.put(:child_lock_timeout, true)
-      end
-
-      reraise error, __STACKTRACE__
+      when owner == self() do
+    Process.put(:child_lock_timeout, true)
   end
+
+  def observe_child(_, _, _, _), do: :ok
 
   def replay! do
     p = occurrence()
@@ -285,6 +239,4 @@ defmodule CommitProof do
     {:ok, %{status: :conflict}} = submit!(%{p | mappings: changed})
     {:ok, %{status: :missing}} = submit!(%{p | order_id: "01940000-0000-7000-8000-000000000014"})
   end
-
-  defp dump(id), do: Ecto.UUID.dump!(id)
 end
