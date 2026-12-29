@@ -6,6 +6,8 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
 
   alias Store.Orders.{
     MembershipAllocationPreparation,
+    MembershipAllocationWriter,
+    MembershipLinePresentation,
     MembershipOccurrence,
     MembershipTaxEvaluation,
     Order
@@ -14,6 +16,8 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
   alias Store.Orders.MembershipOccurrence.Mapping
   alias Store.Pricing.{MembershipOfferRevision, MembershipOfferRevisionComponent, TaxRate}
   alias Store.Support.ID.UUIDv7
+
+  @compile {:no_warn_undefined, MembershipAllocationWriter}
 
   @system %{system?: true}
 
@@ -137,6 +141,199 @@ defmodule Store.Orders.MembershipTaxEvaluationTest do
                end,
                mode: :savepoint
              )
+  end
+
+  @tag :defer_line
+  @tag definitions: [{75, "STANDARD"}, {40, "REDUCED"}, {60, "REDUCED"}]
+  test "writer stages grouped lines with their own presentation and winning tax", f do
+    reduced_rate =
+      rate!(%{
+        code: "WRITER_REDUCED",
+        country_code: "US",
+        product_tax_category: "REDUCED",
+        rate_basis_points: 1250
+      })
+
+    standard_line = UUIDv7.generate()
+    reduced_line = UUIDv7.generate()
+    group = {reduced_line, UUIDv7.generate()}
+    p = occurrence(f, [{standard_line, UUIDv7.generate()}, group, group])
+
+    presentations = [
+      presentation(reduced_line, 2, "RED", "Reduced membership"),
+      presentation(standard_line, 1, "STD", "Standard membership")
+    ]
+
+    sql!(
+      "UPDATE orders SET items_subtotal_minor=175, tax_total_minor=13, grand_total_minor=188 WHERE id=$1",
+      [dump(f.order.id)]
+    )
+
+    assert {:error, :prepared} =
+             writer_transaction(fn backend ->
+               assert {:prepared, [{header, rows}]} =
+                        MembershipAllocationWriter.prepare_batch!(
+                          backend,
+                          [p],
+                          presentations
+                        )
+
+               assert header.target_fingerprint == p.target_fingerprint
+               assert Enum.sum_by(rows, & &1.gross_minor) == 175
+               assert Enum.sum_by(rows, & &1.tax_minor) == 13
+
+               assert Enum.sum_by(
+                        Enum.filter(rows, &(&1.order_line_item_id == reduced_line)),
+                        & &1.gross_minor
+                      ) == 100
+
+               assert %{rows: snapshots} =
+                        Repo.query!(
+                          """
+                          SELECT id, line_no, sku_snapshot, product_title_snapshot, currency, quantity,
+                                 unit_price_minor, line_total_minor, discount_allocated_minor, net_line_total_minor,
+                                 tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot, tax_minor
+                          FROM order_line_items WHERE order_id=$1 ORDER BY line_no
+                          """,
+                          [dump(f.order.id)],
+                          log: false
+                        )
+
+               assert snapshots == [
+                        [
+                          dump(standard_line),
+                          1,
+                          "STD",
+                          "Standard membership",
+                          "USD",
+                          1,
+                          75,
+                          75,
+                          0,
+                          75,
+                          "STANDARD",
+                          dump(f.rate.id),
+                          f.rate.code,
+                          0,
+                          0
+                        ],
+                        [
+                          dump(reduced_line),
+                          2,
+                          "RED",
+                          "Reduced membership",
+                          "USD",
+                          1,
+                          100,
+                          100,
+                          0,
+                          100,
+                          "REDUCED",
+                          dump(reduced_rate.id),
+                          reduced_rate.code,
+                          1250,
+                          13
+                        ]
+                      ]
+
+               Repo.rollback(:prepared)
+             end)
+
+    assert %{rows: [[0]]} =
+             Repo.query!(
+               "SELECT count(*) FROM order_line_items WHERE order_id=$1",
+               [dump(f.order.id)],
+               log: false
+             )
+  end
+
+  @tag :defer_line
+  @tag definitions: [{100, "STANDARD"}, {50, "REDUCED"}]
+  test "writer rejects a line bound to conflicting tax categories", f do
+    line = UUIDv7.generate()
+    group = {line, UUIDv7.generate()}
+    p = occurrence(f, [group, group])
+
+    assert {:error, :invalid_membership_allocation} =
+             writer_transaction(fn backend ->
+               MembershipAllocationWriter.prepare_batch!(backend, [p], [
+                 presentation(line, 1, "SKU", "Membership")
+               ])
+             end)
+  end
+
+  @tag :defer_line
+  test "writer rejects invalid presentation bindings and extra financial fields", f do
+    line = UUIDv7.generate()
+    p = occurrence(f, [{line, UUIDv7.generate()}])
+    valid = presentation(line, 1, "SKU", "Membership")
+    extra = presentation(UUIDv7.generate(), 2, "OTHER", "Other")
+
+    for presentations <- [
+          [],
+          [valid, extra],
+          [valid, valid],
+          [Map.put(valid, :gross_minor, 100)],
+          [Map.put(valid, :tax_rate_id, f.rate.id)],
+          [
+            %{
+              order_line_item_id: line,
+              line_no: 1,
+              sku_snapshot: "SKU",
+              product_title_snapshot: "Membership"
+            }
+          ],
+          [%{valid | line_no: 0}]
+        ] do
+      assert {:error, :invalid_membership_allocation} =
+               writer_transaction(fn backend ->
+                 MembershipAllocationWriter.prepare_batch!(
+                   backend,
+                   [p],
+                   presentations
+                 )
+               end)
+    end
+  end
+
+  @tag :defer_line
+  @tag definitions: [{75, "STANDARD"}, {100, "STANDARD"}]
+  test "writer rejects duplicate line numbers for distinct mapped lines", f do
+    first = UUIDv7.generate()
+    second = UUIDv7.generate()
+    p = occurrence(f, [{first, UUIDv7.generate()}, {second, UUIDv7.generate()}])
+
+    presentations = [
+      presentation(first, 1, "ONE", "First"),
+      presentation(second, 1, "TWO", "Second")
+    ]
+
+    assert {:error, :invalid_membership_allocation} =
+             writer_transaction(fn backend ->
+               MembershipAllocationWriter.prepare_batch!(backend, [p], presentations)
+             end)
+  end
+
+  defp presentation(line, number, sku, title) do
+    %MembershipLinePresentation{
+      order_line_item_id: line,
+      line_no: number,
+      sku_snapshot: sku,
+      product_title_snapshot: title
+    }
+  end
+
+  defp writer_transaction(fun) do
+    Code.require_file("rel/membership_writer/membership_allocation_writer.exs")
+
+    Repo.transaction(
+      fn ->
+        MembershipTransactionProof.budgets!()
+        %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+        fun.(backend)
+      end,
+      mode: :savepoint
+    )
   end
 
   defp insert_line!(order_id, revision, occurrence, number, rate, tax) do

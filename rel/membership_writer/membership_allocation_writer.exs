@@ -1,3 +1,5 @@
+Code.require_file("membership_line_source.exs", __DIR__)
+
 defmodule Store.Orders.MembershipAllocationWriter do
   @moduledoc """
   Private writer release only. The caller owns fixed admission and the

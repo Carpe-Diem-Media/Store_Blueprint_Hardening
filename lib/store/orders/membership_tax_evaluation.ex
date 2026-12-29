@@ -28,24 +28,42 @@ defmodule Store.Orders.MembershipTaxEvaluation do
   defp evaluate_sources(order_id, occurrence_key) do
     with true <- uuid_v7?(order_id) and uuid_v7?(occurrence_key),
          true <- Repo.in_transaction?(),
-         {:ok, %Order{} = order} <-
-           Ash.get(Order, order_id, domain: Store.Orders, authorize?: false),
-         true <- valid_order?(order),
+         {:ok, order} <- order_for_system(order_id),
          {:ok, lines} <- read_lines(order_id, occurrence_key),
          true <- valid_lines?(lines, order.currency_code),
          # Read after the marked lines so a concurrent COMMIT cannot slip
          # previously accepted history into a fresh rate evaluation.
          {:ok, false} <- accepted?(order_id, occurrence_key),
-         {:ok, rates} <-
-           Pricing.tax_rate_candidates_for_system(normalize(order.shipping_country_code)),
-         input <- input(order, lines, rates),
-         {:ok, output} <- TaxShippingEvaluator.evaluate(input),
-         true <- snapshots_match?(lines, output.line_taxes),
-         {:ok, evaluation} <- evidence(order, occurrence_key, lines, output.line_taxes, rates) do
+         {:ok, taxes, rates} <- select_for_system(order, lines),
+         true <- snapshots_match?(lines, taxes),
+         {:ok, evaluation} <- evidence(order, occurrence_key, lines, taxes, rates) do
       {:ok, evaluation, order, lines}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_membership_tax_evidence}
+    end
+  end
+
+  @doc false
+  def order_for_system(order_id) do
+    with {:ok, %Order{} = order} <-
+           Ash.get(Order, order_id, domain: Store.Orders, authorize?: false),
+         true <- valid_order?(order) do
+      {:ok, order}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_membership_tax_evidence}
+    end
+  end
+
+  # Use the same enabled-only selection before INSERT and when independently
+  # freezing the persisted line snapshots under the acceptance lock.
+  @doc false
+  def select_for_system(order, lines) do
+    with {:ok, rates} <-
+           Pricing.tax_rate_candidates_for_system(normalize(order.shipping_country_code)),
+         {:ok, output} <- TaxShippingEvaluator.evaluate(input(order, lines, rates)) do
+      {:ok, output.line_taxes, rates}
     end
   end
 

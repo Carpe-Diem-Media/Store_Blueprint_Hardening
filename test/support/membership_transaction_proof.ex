@@ -1,70 +1,3 @@
-defmodule Store.Orders.MembershipLineSource do
-  @moduledoc "Fixed synthetic marked lines for the installed DEV/TEST writer."
-  alias Store.Repo
-
-  @type t :: {String.t(), :fixed | String.t()}
-
-  def stage!(backend, occurrences, {rate_id, rate_code}) do
-    rate = resolve_rate!(backend, rate_id, rate_code)
-
-    Enum.with_index(occurrences, 1)
-    |> Enum.each(fn {p, number} ->
-      [line] = Enum.uniq_by(p.mappings, & &1.order_line_item_id)
-      insert_line!(backend, p, line.order_line_item_id, number, rate_id, rate)
-    end)
-  end
-
-  defp resolve_rate!(backend, rate_id, :fixed) do
-    %{connection_id: ^backend, rows: [[code, bps]]} =
-      Repo.query!(
-        "SELECT code, rate_basis_points FROM public.tax_rates WHERE id = $1",
-        [Ecto.UUID.dump!(rate_id)]
-      )
-
-    case {code, bps} do
-      {"JC274ZERO", 0} -> {code, bps, 0}
-      {"JC274POS", 750} -> {code, bps, 8}
-    end
-  end
-
-  defp resolve_rate!(_backend, _rate_id, code) when is_binary(code), do: {code, 0, 0}
-
-  def insert_line!(backend, proposal, line, number, rate_id, rate_code)
-      when is_binary(rate_code),
-      do: insert_line!(backend, proposal, line, number, rate_id, {rate_code, 0, 0})
-
-  def insert_line!(backend, proposal, line, number, rate_id, {rate_code, bps, tax}) do
-    order = proposal.order_id
-    revision = proposal.offer_revision_id
-
-    %{connection_id: ^backend, num_rows: 1} =
-      Repo.query!(
-        """
-        INSERT INTO public.order_line_items
-          (id, order_id, line_no, currency, quantity, unit_price_minor, line_total_minor,
-           sku_snapshot, product_title_snapshot, discount_allocated_minor, net_line_total_minor,
-           tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
-           tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
-           inserted_at, updated_at)
-        VALUES ($1,$2,$7,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,$8,$9,$5,$6,now(),now())
-        """,
-        [
-          Ecto.UUID.dump!(line),
-          Ecto.UUID.dump!(order),
-          Ecto.UUID.dump!(rate_id),
-          rate_code,
-          Ecto.UUID.dump!(revision),
-          Ecto.UUID.dump!(proposal.occurrence_key),
-          number,
-          bps,
-          tax
-        ]
-      )
-
-    :ok
-  end
-end
-
 defmodule Store.MembershipTransactionProof do
   @moduledoc """
   TEST-only routing check shared by the sandbox and the isolated writer fixtures.
@@ -73,7 +6,7 @@ defmodule Store.MembershipTransactionProof do
   alias Store.Orders.{
     MembershipAcceptanceManifest,
     MembershipAllocationWriter,
-    MembershipLineSource,
+    MembershipLinePresentation,
     MembershipTaxEvaluation
   }
 
@@ -122,7 +55,7 @@ defmodule Store.MembershipTransactionProof do
       :ok = MembershipAcceptanceManifest.recheck(manifest)
       verify!(ref, backend, [:orders, :lines, :headers, :offers])
 
-      MembershipLineSource.insert_line!(backend, proposal, line, 1, rate_id, rate_code)
+      insert_rollback_line!(backend, proposal, line, rate_id, rate_code)
       {:ok, context} = MembershipTaxEvaluation.freeze_for_system(order, proposal.occurrence_key)
       roundtrip!(context, order, line, rate_id, 0, 0)
       ^identity = transaction_identity()
@@ -131,12 +64,57 @@ defmodule Store.MembershipTransactionProof do
     end)
   end
 
+  defp insert_rollback_line!(backend, proposal, line, rate_id, rate_code) do
+    order = proposal.order_id
+    revision = proposal.offer_revision_id
+
+    %{connection_id: ^backend, num_rows: 1} =
+      Repo.query!(
+        """
+        INSERT INTO public.order_line_items
+          (id, order_id, line_no, currency, quantity, unit_price_minor, line_total_minor,
+           sku_snapshot, product_title_snapshot, discount_allocated_minor, net_line_total_minor,
+           tax_category_snapshot, tax_rate_id_snapshot, tax_rate_code_snapshot, tax_rate_bps_snapshot,
+           tax_minor, membership_offer_revision_id_snapshot, membership_occurrence_key_snapshot,
+           inserted_at, updated_at)
+        VALUES ($1,$2,1,'USD',1,100,100,'SKU','Membership',0,100,'STANDARD',$3,$4,0,0,$5,$6,now(),now())
+        """,
+        [
+          Ecto.UUID.dump!(line),
+          Ecto.UUID.dump!(order),
+          Ecto.UUID.dump!(rate_id),
+          rate_code,
+          Ecto.UUID.dump!(revision),
+          Ecto.UUID.dump!(proposal.occurrence_key)
+        ]
+      )
+
+    :ok
+  end
+
+  defp presentations(occurrences) do
+    occurrences
+    |> Enum.flat_map(& &1.mappings)
+    |> Enum.map(& &1.order_line_item_id)
+    |> Enum.uniq()
+    |> Enum.with_index(1)
+    |> Enum.map(fn {id, number} ->
+      %MembershipLinePresentation{
+        order_line_item_id: id,
+        line_no: number,
+        sku_snapshot: "SKU",
+        product_title_snapshot: "Membership"
+      }
+    end)
+  end
+
   def accept_batch!(backend, entries, rate_id, rate_code) do
     {^backend, _} = identity = transaction_identity()
 
     result =
       observe_queries(fn ref ->
-        result = run_writer!(ref, backend, entries, {rate_id, rate_code})
+        result =
+          run_writer!(ref, backend, entries, presentations(Enum.map(entries, &elem(&1, 0))))
 
         case result do
           {:staged, prepared} ->
@@ -172,7 +150,7 @@ defmodule Store.MembershipTransactionProof do
     result =
       observe_queries(fn ref ->
         {:prepared, prepared} =
-          writer!().prepare_batch!(backend, occurrences, {rate_id, rate_code})
+          writer!().prepare_batch!(backend, occurrences, presentations(occurrences))
 
         verify_batch!(ref, backend, prepared, rate_id, rate_code, :prepared)
         {:prepared, prepared}
@@ -185,7 +163,7 @@ defmodule Store.MembershipTransactionProof do
   defp verify_batch!(ref, backend, prepared, rate_id, rate_code, phase) do
     reads = [:orders, :lines, :headers, :offers]
     manifest = [:replay] ++ reads ++ [:lock] ++ reads ++ [:replay]
-    rate = if rate_code == :fixed, do: [:rates], else: []
+    source = [:orders] ++ Enum.flat_map(prepared, fn _ -> [:offers, :components] end) ++ [:rates]
     lines = List.duplicate(:insert, length(prepared))
 
     preparation = [
@@ -210,7 +188,7 @@ defmodule Store.MembershipTransactionProof do
         []
       end
 
-    verify!(ref, backend, manifest ++ rate ++ lines ++ queries ++ writes)
+    verify!(ref, backend, manifest ++ source ++ lines ++ queries ++ writes)
 
     Enum.each(prepared, fn {header, [row | _]} ->
       %{"lines" => [%{"rate_bps" => bps, "tax_minor" => tax}]} = header.tax_context

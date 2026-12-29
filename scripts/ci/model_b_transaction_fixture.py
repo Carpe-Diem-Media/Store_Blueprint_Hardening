@@ -101,7 +101,7 @@ def provision(pg, runner, sql, runtime, *, commit=False, positive=False):
     """)
     transfer(["tar", "cf", "-", "-C", str(Path("scripts/ci").resolve()), "model_b_transaction_probe.exs",
               *(["model_b_commit_proof.exs", "-C", str(Path("rel/membership_writer").resolve()),
-                 "membership_allocation_writer.exs"] if commit else []),
+                 "membership_allocation_writer.exs", "membership_line_source.exs"] if commit else []),
               "-C", str(Path("test/support").resolve()), "membership_transaction_proof.ex"],
              runner, PROOF + "/membership_writer")
 
@@ -190,6 +190,8 @@ def committed_snapshot(sql, before, *, positive):
           AND s.source_eligibility_key IS NULL AND s.source_rule_version IS NULL
           AND s.pricing_fingerprint ~ '^[0-9a-f]{64}$'
           AND s.pricing_fingerprint NOT IN (s.target_fingerprint,s.allocation_fingerprint)
+          AND l.line_no=1 AND l.sku_snapshot='SKU' AND l.product_title_snapshot='Membership'
+          AND l.unit_price_minor=100 AND l.tax_category_snapshot='STANDARD'
           AND l.quantity=1 AND l.currency='USD' AND l.line_total_minor=100
           AND l.net_line_total_minor=100 AND l.discount_allocated_minor=0
           AND o.items_subtotal_minor=100 AND o.tax_total_minor=l.tax_minor
